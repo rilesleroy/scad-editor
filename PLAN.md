@@ -23,16 +23,16 @@ Status: planning · 2026-10-13
 
 ## 2. Starting point
 
-- `cad/` has ~1.3k lines of OpenSCAD: `chair_macropad_001…005` and `scad_tutorial/` with `print_lib.scad` (calibrated tolerances and print helpers). By frequency: `translate`, `cube`, `module`, `cylinder`, `for`, `difference`, then `hull`, `linear_extrude`, `rotate_extrude`, `offset`, `polygon`, list comprehensions with `let`/`each`, `include`/`use`, `children()`, `color()`, `minkowski` (1×), `text()` (3×, tutorials only).
-- Today's loop: Claude Code + the `openscad` skill (versioned `_00N.scad` files, PNG renders via the OpenSCAD CLI) and the `scad-view` mod (re-exports STL on every Write/Edit; a three.js page polls for it).
+- `cad/` has ~1.3k lines of OpenSCAD: `chair_macropad.scad` (5 iterations, older ones in git history) and `scad_tutorial/` with `print_lib.scad` (calibrated tolerances and print helpers). By frequency: `translate`, `cube`, `module`, `cylinder`, `for`, `difference`, then `hull`, `linear_extrude`, `rotate_extrude`, `offset`, `polygon`, list comprehensions with `let`/`each`, `include`/`use`, `children()`, `color()`, `minkowski` (1×), `text()` (3×, tutorials only).
+- Today's loop: Claude Code + the `openscad` skill (PNG renders via the OpenSCAD CLI) and the `scad-view` mod (re-exports STL on every Write/Edit; a three.js page polls for it).
 - What this project fixes:
   1. **The native `openscad` binary no longer runs on this Mac.** The installed `OpenSCAD-2021.01.app` is x86_64-only and fails with `bad CPU type in executable`, and both the skill and scad-view depend on it. A WASM kernel in the browser removes the dependency.
   2. Every edit is a full CLI render plus STL round-trip. Target: **under 100 ms from edit to pixels** for macropad-sized models.
   3. The LLM only sees PNGs. It gets no numbers (bboxes, gaps, body counts) and has no way to point at "that hole".
   4. Multi-part export needs hand-written `*_export.scad` stubs.
   5. Parameters can only be changed as text.
-- Free test oracles already exist: the exported STLs. For example, `chair_macropad_005_case.stl` has bbox `[0,0,-2.6]..[64,96,15.8]` and volume 18.65 cm³, and `_clip.stl` has 31.20 cm³. The evaluator must reproduce these numbers.
-- Side finding from those numbers: in v005 the clip bosses (r 4.6 at z = 2) reach **2.6 mm below z = 0**, the face that goes on the bed. Feedback like this should surface automatically. In this design it is one `check()` line (§4.2).
+- Free test oracles already exist: the exported STLs. For example, `chair_macropad_case.stl` has bbox `[0,0,-2.6]..[64,96,15.8]` and volume 18.65 cm³, and `chair_macropad_clip.stl` has 31.20 cm³. The evaluator must reproduce these numbers.
+- Side finding from those numbers: in the current macropad the clip bosses (r 4.6 at z = 2) reach **2.6 mm below z = 0**, the face that goes on the bed. Feedback like this should surface automatically. In this design it is one `check()` line (§4.2).
 
 ---
 
@@ -71,7 +71,7 @@ check "flat on bed": case.bbox.min.z >= 0;
 
 - **Syntax:** the full OpenSCAD grammar: statements, expressions, list comprehensions (`for`/`let`/`each`/`if`/`else`), function literals, modifiers `* ! # %`.
 - **Semantics that must match OpenSCAD exactly** (this is where naive evaluators diverge):
-  - In each scope, assignments are evaluated before module instantiations. A reassigned variable keeps its first position and takes its last value (with a warning). macropad_005 relies on this: `xiao_bay_x` is used in `case_shell()` 60 lines above its definition.
+  - In each scope, assignments are evaluated before module instantiations. A reassigned variable keeps its first position and takes its last value (with a warning). `chair_macropad.scad` relies on this: `xiao_bay_x` is used in `case_shell()` 60 lines above its definition.
   - `$`-variables are dynamically scoped and can be passed to any call (`cylinder(…, $fn=24)`, `my_module($fn=24)`).
   - Variables, functions, and modules have separate namespaces.
   - `include` is textual. `use` imports only modules and functions, and their own file's top-level variables stay visible inside them.
@@ -98,7 +98,7 @@ All three are written as ordinary OpenSCAD calls, so files still parse in stock 
 3. **Checks**: design requirements that run on every evaluation, like tests. A failing check is not an error: geometry still renders, and failures are listed in the UI and in every agent tool result.
    ```
    check("walls printable",   wall >= wall_min);
-   check("case flat on bed",  bbox("case")[0][2] >= 0);    // fails on v005 today: -2.6
+   check("case flat on bed",  bbox("case")[0][2] >= 0);    // fails today: -2.6
    check("clip is one piece", bodies("clip") == 1);
    check("lid clears case",   gap("lid", "case") >= 0.2);
    ```
@@ -111,7 +111,7 @@ Conventions (documented and taught to the agent, not enforced): units mm, Z up, 
 - AST nodes carry a `span` (file, start, end) and a stable `id` derived from the structural path (module + statement index path). Selection and expanded state survive edits that shift lines.
 - Evaluation produces an **instance tree**: the CSG tree after modules, loops, and conditionals expand. Each instance records kind, resolved args, call-site AST id, module call chain, world bbox, eval time, and cache hit/miss.
 - Refs that humans and LLMs both use: `L80` = a call site, `L80#5` = its 6th instance, `case` = a part.
-- Text form returned by `inspect` (identical siblings fold, cutters are labeled). Line numbers below are real for `chair_macropad_005.scad`:
+- Text form returned by `inspect` (identical siblings fold, cutters are labeled). Line numbers below are real for `chair_macropad.scad`:
   ```
   part case   [0,0,-2.6]..[64,96,15.8]   1 body   18.65 cm³
   └ top_case()                        L186
@@ -312,10 +312,10 @@ Each phase ends in something usable. Sizes are rough lines of TypeScript.
 *Exit:* geometry on screen, timings recorded here, and a decision: adopt or fork a candidate, or build Phase 1 from scratch.
 
 **Phase 1: language core (~2.5k LOC from scratch; much less if a candidate is adopted).** Lexer, parser, AST with spans and stable ids, statement-level error recovery; evaluator with the §4.1 semantics; builtins; Manifold mapping with exact faceting; instance tree, diagnostics, `echo`; `part()` and scalar `check()`.
-*Exit:* every `cad/**/*.scad` except the three `text()` tutorials evaluates; macropad 003/005 case, lid, and clip match the exported STLs' bbox and volume within 0.1%; a one-param edit on macropad_005 re-evaluates in under 100 ms.
+*Exit:* every `cad/**/*.scad` except the three `text()` tutorials evaluates; the macropad case, lid, and clip match the exported STLs' bbox and volume within 0.1%; a one-param edit on `chair_macropad.scad` re-evaluates in under 100 ms.
 
 **Phase 2: IDE + hot reload (~1.5k LOC).** The layout in §7; hot reload from the editor and from disk; selection sync in all directions; params panel (slider drags rewrite the literal, undoable); parts panel with STL export; `launch.json` entry.
-*Exit:* open `chair_macropad_005.scad`, drag `wall`, and watch it update live; click a key hole and the editor jumps to `choc_switch_cut`; an outside edit to the file shows up without a reload.
+*Exit:* open `chair_macropad.scad`, drag `wall`, and watch it update live; click a key hole and the editor jumps to `choc_switch_cut`; an outside edit to the file shows up without a reload.
 
 **Phase 3: in-app agent, Claude first (~1k LOC).** Tool registry and tools; geometric query functions inside `check()`; eval report on every edit; Claude adapter through the proxy; chat panel with streamed text, tool cards (diffs, render thumbnails), stop, revert turn, and a cost meter.
 *Exit:* five scripted tasks on your files finish with their checks passing. Examples: "add M3 heat-set bosses in the lid corners", "move the encoder 5 mm back and keep ≥ 2 mm to the key grid", "fix the bosses so the case sits flat".
