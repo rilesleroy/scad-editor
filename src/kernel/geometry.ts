@@ -1,0 +1,348 @@
+// Instance tree → Manifold geometry. Every node's result is cached by a content hash of
+// (op, args, child hashes), so an edit only recomputes the nodes it actually changed.
+import type { CrossSection, Manifold, ManifoldToplevel, Vec2, Vec3 } from 'manifold-3d'
+import type { Diag } from '../lang/ast'
+import type { Node } from '../lang/eval'
+import { fragmentsFor } from '../lang/eval'
+import * as M from '../lang/matrix'
+import { cosd, sind } from '../lang/values'
+
+export type Geom = { dim: 3; m: Manifold } | { dim: 2; cs: CrossSection }
+type Entry = { g: Geom | null; gen: number; owned: boolean; matrix?: M.M4 }
+export type Reg = { oid: number; world: M.M4; id: number }
+
+// ops whose results are fresh meshes (they carry their own Manifold original ID)
+const PRODUCERS = new Set(['cube', 'sphere', 'cylinder', 'polyhedron', 'hull', 'minkowski', 'linear_extrude', 'rotate_extrude'])
+
+function hash(s: string): string {
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i)
+    h1 = Math.imul(h1 ^ c, 2654435761)
+    h2 = Math.imul(h2 ^ c, 1597334677)
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
+  return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0')
+}
+
+const circle = (r: number, n: number): Vec2[] =>
+  Array.from({ length: n }, (_, i) => [r * cosd((360 * i) / n), r * sind((360 * i) / n)] as Vec2)
+
+export class Kernel {
+  private cache = new Map<string, Entry>()
+  private gen = 0
+  hits = 0
+  misses = 0
+  diags: Diag[] = []
+
+  constructor(readonly w: ManifoldToplevel) {}
+
+  /** Start a new evaluation generation. */
+  begin() { this.gen++; this.hits = this.misses = 0; this.diags = [] }
+
+  /** Free cache entries unused for two generations. */
+  sweep() {
+    for (const [k, e] of this.cache) {
+      if (e.gen >= this.gen - 1) continue
+      if (e.owned && e.g) this.free(e.g)
+      this.cache.delete(k)
+    }
+  }
+
+  free(g: Geom) { if (g.dim === 3) g.m.delete(); else g.cs.delete() }
+
+  build(n: Node): Geom | null {
+    const kids: Geom[] = []
+    const keys: string[] = []
+    for (const c of n.children) {
+      const g = this.build(c)
+      if (c.mod.includes('%')) continue // background: drawn, but not part of the model
+      keys.push(c.key!)
+      if (g) kids.push(g)
+    }
+    const key = hash(`${n.op}|${JSON.stringify(n.args)}|${keys.join(',')}`)
+    n.key = key
+    const hit = this.cache.get(key)
+    if (hit) {
+      hit.gen = this.gen
+      this.hits++
+      n.geom = hit.g
+      if (hit.matrix) n.matrix = hit.matrix
+      return hit.g
+    }
+    this.misses++
+    let g: Geom | null = null
+    let owned = true
+    try {
+      [g, owned] = this.compute(n, kids)
+    } catch (e) {
+      this.diags.push({ severity: 'error', message: `${n.label}: ${(e as Error).message ?? e}`, span: n.site })
+    }
+    this.cache.set(key, { g, gen: this.gen, owned, matrix: n.matrix })
+    n.geom = g
+    return g
+  }
+
+  /** Union of child geometries. `temp` means the caller owns the result. */
+  private union(kids: Geom[], site: Node): { g: Geom | null; temp: boolean } {
+    const d3 = kids.filter(k => k.dim === 3) as Extract<Geom, { dim: 3 }>[]
+    const d2 = kids.filter(k => k.dim === 2) as Extract<Geom, { dim: 2 }>[]
+    if (d3.length && d2.length) this.warn('mixing 2D and 3D objects; ignoring the 2D ones', site)
+    if (d3.length) return d3.length === 1 ? { g: d3[0], temp: false } : { g: { dim: 3, m: this.w.Manifold.union(d3.map(k => k.m)) }, temp: true }
+    if (d2.length) return d2.length === 1 ? { g: d2[0], temp: false } : { g: { dim: 2, cs: this.w.CrossSection.union(d2.map(k => k.cs)) }, temp: true }
+    return { g: null, temp: false }
+  }
+
+  private warn(message: string, n: Node) { this.diags.push({ severity: 'warning', message, span: n.site }) }
+
+  private compute(n: Node, kids: Geom[]): [Geom | null, boolean] {
+    const { Manifold, CrossSection } = this.w
+    const a = n.args
+    switch (n.op) {
+      case 'cube': {
+        const [x, y, z] = a.size
+        if (x <= 0 || y <= 0 || z <= 0) return [null, true]
+        return [{ dim: 3, m: Manifold.cube([x, y, z], a.center) }, true]
+      }
+      case 'sphere': {
+        if (a.r <= 0) return [null, true]
+        // OpenSCAD's layout: (n+1)/2 rings at polar angles 180*(i+0.5)/rings
+        const rings = Math.floor((a.n + 1) / 2)
+        const pts: Vec3[] = []
+        for (let i = 0; i < rings; i++) {
+          const phi = (180 * (i + 0.5)) / rings
+          for (const [x, y] of circle(a.r * sind(phi), a.n)) pts.push([x, y, a.r * cosd(phi)])
+        }
+        return [{ dim: 3, m: Manifold.hull(pts) }, true]
+      }
+      case 'cylinder': {
+        if (a.h <= 0 || (a.r1 <= 0 && a.r2 <= 0)) return [null, true]
+        const z1 = a.center ? -a.h / 2 : 0
+        const pts: Vec3[] = []
+        for (const [r, z] of [[a.r1, z1], [a.r2, z1 + a.h]]) {
+          if (r > 0) for (const [x, y] of circle(r, a.n)) pts.push([x, y, z])
+          else pts.push([0, 0, z])
+        }
+        return [{ dim: 3, m: Manifold.hull(pts) }, true]
+      }
+      case 'polyhedron': return [{ dim: 3, m: this.polyhedron(a.points, a.faces) }, true]
+      case 'square': {
+        const [x, y] = a.size
+        if (x <= 0 || y <= 0) return [null, true]
+        return [{ dim: 2, cs: CrossSection.square([x, y], a.center) }, true]
+      }
+      case 'circle':
+        if (a.r <= 0) return [null, true]
+        return [{ dim: 2, cs: new CrossSection([circle(a.r, a.n)], 'Positive') }, true]
+      case 'polygon': {
+        const polys = (a.paths as number[][]).map(p => p.map(i => a.points[i]).filter(Boolean).map(q => [q[0], q[1]] as Vec2))
+        return [{ dim: 2, cs: new CrossSection(polys, 'EvenOdd') }, true]
+      }
+      case 'transform': return this.transformed(n, kids, a.m)
+      case 'resize': {
+        const u = this.union(kids, n)
+        if (!u.g) return [null, true]
+        const lo = u.g.dim === 3 ? u.g.m.boundingBox().min : [...u.g.cs.bounds().min, 0]
+        const hi = u.g.dim === 3 ? u.g.m.boundingBox().max : [...u.g.cs.bounds().max, 1]
+        const size = [0, 1, 2].map(i => hi[i] - lo[i])
+        const k = [0, 1, 2].map(i => (a.size[i] > 0 && size[i] > 0 ? a.size[i] / size[i] : NaN))
+        const auto = Math.max(...k.filter(x => !isNaN(x)), 1)
+        const s = k.map((x, i) => (isNaN(x) ? (a.auto[i] ? auto : 1) : x))
+        n.matrix = M.scale(s)
+        const g = this.apply(u.g, n.matrix)
+        if (u.temp) this.free(u.g)
+        return [g, true]
+      }
+      case 'difference': {
+        if (!kids.length) return [null, true]
+        const [first, ...rest] = kids
+        const tools = rest.filter(k => k.dim === first.dim)
+        if (!tools.length) return [first, false]
+        const t = this.union(tools, n)
+        const g: Geom = first.dim === 3
+          ? { dim: 3, m: first.m.subtract((t.g as Extract<Geom, { dim: 3 }>).m) }
+          : { dim: 2, cs: first.cs.subtract((t.g as Extract<Geom, { dim: 2 }>).cs) }
+        if (t.temp) this.free(t.g!)
+        return [g, true]
+      }
+      case 'intersection': {
+        const d3 = kids.filter(k => k.dim === 3) as Extract<Geom, { dim: 3 }>[]
+        const d2 = kids.filter(k => k.dim === 2) as Extract<Geom, { dim: 2 }>[]
+        if (d3.length === 1 && !d2.length) return [d3[0], false]
+        if (d3.length) return [{ dim: 3, m: Manifold.intersection(d3.map(k => k.m)) }, true]
+        if (d2.length === 1) return [d2[0], false]
+        if (d2.length) return [{ dim: 2, cs: CrossSection.intersection(d2.map(k => k.cs)) }, true]
+        return [null, true]
+      }
+      case 'hull': {
+        const d3 = kids.filter(k => k.dim === 3) as Extract<Geom, { dim: 3 }>[]
+        if (d3.length) return [{ dim: 3, m: Manifold.hull(d3.map(k => k.m)) }, true]
+        const d2 = kids.filter(k => k.dim === 2) as Extract<Geom, { dim: 2 }>[]
+        if (d2.length) return [{ dim: 2, cs: CrossSection.hull(d2.map(k => k.cs)) }, true]
+        return [null, true]
+      }
+      case 'minkowski': {
+        const d3 = kids.filter(k => k.dim === 3) as Extract<Geom, { dim: 3 }>[]
+        if (!d3.length) {
+          if (kids.length) this.warn('2D minkowski() is not supported yet', n)
+          return [null, true]
+        }
+        let acc = d3[0].m
+        for (const k of d3.slice(1)) {
+          const next = acc.minkowskiSum(k.m)
+          if (acc !== d3[0].m) acc.delete()
+          acc = next
+        }
+        const m = acc.asOriginal()
+        if (acc !== d3[0].m) acc.delete()
+        return [{ dim: 3, m }, true]
+      }
+      case 'linear_extrude': {
+        const u = this.union(kids.filter(k => k.dim === 2), n)
+        if (!u.g || u.g.dim !== 2 || a.height <= 0) return [null, true]
+        const cs = u.g.cs
+        let slices = a.slices
+        if (slices === null) {
+          if (!a.twist) slices = 1
+          else {
+            const b = cs.bounds()
+            const r = Math.max(...[b.min, b.max].flatMap(p => [Math.hypot(p[0], p[1])]))
+            slices = Math.max(1, Math.ceil((fragmentsFor(r, a.fn, a.fs, a.fa) * Math.abs(a.twist)) / 360))
+          }
+        }
+        const m = cs.extrude(a.height, Math.max(0, slices - 1), -a.twist, a.scale as Vec2, a.center)
+        if (u.temp) this.free(u.g)
+        return [{ dim: 3, m }, true]
+      }
+      case 'rotate_extrude': {
+        const u = this.union(kids.filter(k => k.dim === 2), n)
+        if (!u.g || u.g.dim !== 2) return [null, true]
+        const maxX = u.g.cs.bounds().max[0]
+        const segs = fragmentsFor(maxX, a.fn, a.fs, a.fa)
+        const m = u.g.cs.revolve(segs, a.angle)
+        if (u.temp) this.free(u.g)
+        return [{ dim: 3, m }, true]
+      }
+      case 'offset': {
+        const u = this.union(kids.filter(k => k.dim === 2), n)
+        if (!u.g || u.g.dim !== 2) return [null, true]
+        const cs = a.r !== null
+          ? u.g.cs.offset(a.r, 'Round', 2, a.n)
+          : u.g.cs.offset(a.delta, a.chamfer ? 'Square' : 'Miter', 1000)
+        if (u.temp) this.free(u.g)
+        return [{ dim: 2, cs }, true]
+      }
+      default: { // root, group, module, part, color, union
+        const u = this.union(kids, n)
+        return [u.g, u.temp]
+      }
+    }
+  }
+
+  private transformed(n: Node, kids: Geom[], m: M.M4): [Geom | null, boolean] {
+    const u = this.union(kids, n)
+    if (!u.g) return [null, true]
+    const g = this.apply(u.g, m)
+    if (u.temp) this.free(u.g)
+    return [g, true]
+  }
+
+  private apply(g: Geom, m: M.M4): Geom {
+    if (g.dim === 3) return { dim: 3, m: g.m.transform(m as any) }
+    return { dim: 2, cs: g.cs.transform([m[0], m[1], 0, m[4], m[5], 0, m[12], m[13], 1] as any) }
+  }
+
+  private polyhedron(points: number[][], faces: number[][]): Manifold {
+    const vert = new Float32Array(points.length * 3)
+    points.forEach((p, i) => vert.set([p[0], p[1], p[2] ?? 0], i * 3))
+    const build = (flip: boolean) => {
+      const tris: number[] = []
+      for (const f of faces) for (let i = 1; i + 1 < f.length; i++)
+        flip ? tris.push(f[0], f[i + 1], f[i]) : tris.push(f[0], f[i], f[i + 1])
+      const mesh = new this.w.Mesh({ numProp: 3, vertProperties: vert, triVerts: Uint32Array.from(tris) })
+      mesh.merge()
+      return new this.w.Manifold(mesh)
+    }
+    // OpenSCAD faces are clockwise seen from outside; Manifold wants counter-clockwise
+    let m = build(true)
+    if (m.status() !== 'NoError' || m.volume() < 0) { m.delete(); m = build(false) }
+    if (m.status() !== 'NoError') { const s = m.status(); m.delete(); throw new Error(`polyhedron is not a closed solid (${s})`) }
+    return m
+  }
+
+  /** Top-down pass: world transforms, world-space bboxes, and the provenance registry. */
+  annotate(n: Node, world: M.M4, reg: Reg[]) {
+    n.world = world
+    const g = n.geom as Geom | null | undefined
+    n.bbox = g ? worldBox(g, world) : null
+    if (g?.dim === 3 && PRODUCERS.has(n.op)) reg.push({ oid: g.m.originalID(), world, id: n.id })
+    const cw = (n.op === 'transform' || n.op === 'resize') && (n.matrix || n.args.m) ? M.mul(world, n.matrix ?? n.args.m) : world
+    for (const c of n.children) this.annotate(c, cw, reg)
+  }
+
+  /** World-space 3D manifold for a node (2D gets a thin slab). Caller must delete. */
+  worldSolid(n: Node): Manifold | null {
+    const g = n.geom as Geom | null | undefined
+    if (!g) return null
+    const w = n.world ?? M.I4
+    if (g.dim === 3) return g.m.transform(w as any)
+    const slab = g.cs.extrude(0.02)
+    const out = slab.transform(w as any)
+    slab.delete()
+    return out
+  }
+}
+
+function worldBox(g: Geom, w: M.M4): [number[], number[]] | null {
+  let lo: number[], hi: number[]
+  if (g.dim === 3) {
+    if (g.m.isEmpty()) return null
+    const b = g.m.boundingBox()
+    lo = b.min; hi = b.max
+  } else {
+    if (g.cs.isEmpty()) return null
+    const b = g.cs.bounds()
+    lo = [...b.min, 0]; hi = [...b.max, 0]
+  }
+  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity]
+  for (let i = 0; i < 8; i++) {
+    const p = M.apply(w, [i & 1 ? hi[0] : lo[0], i & 2 ? hi[1] : lo[1], i & 4 ? hi[2] : lo[2]])
+    for (let k = 0; k < 3; k++) { min[k] = Math.min(min[k], p[k]); max[k] = Math.max(max[k], p[k]) }
+  }
+  return [min, max]
+}
+
+/** Flatten a manifold to non-indexed triangles, tagging each triangle with the instance
+ *  that produced it (Manifold keeps original IDs + transforms per run through booleans). */
+export function triangles(m: Manifold, reg: Reg[]): { positions: Float32Array; tri: Int32Array } {
+  const mesh = m.getMesh()
+  const { numProp, vertProperties: vp, triVerts: tv } = mesh
+  const nTri = tv.length / 3
+  const positions = new Float32Array(nTri * 9)
+  for (let t = 0; t < nTri; t++)
+    for (let k = 0; k < 3; k++) {
+      const v = tv[3 * t + k] * numProp, o = 9 * t + 3 * k
+      positions[o] = vp[v]; positions[o + 1] = vp[v + 1]; positions[o + 2] = vp[v + 2]
+    }
+  const tri = new Int32Array(nTri).fill(-1)
+  const { runIndex, runOriginalID, runTransform } = mesh
+  if (runIndex && runOriginalID) {
+    for (let r = 0; r + 1 < runIndex.length; r++) {
+      const cands = reg.filter(x => x.oid === runOriginalID[r])
+      if (!cands.length) continue
+      let best = cands[0]
+      if (cands.length > 1 && runTransform) {
+        const T = runTransform.subarray(12 * r, 12 * r + 12)
+        const diff = (x: Reg) => {
+          const W = x.world
+          const cols = [W[0], W[1], W[2], W[4], W[5], W[6], W[8], W[9], W[10], W[12], W[13], W[14]]
+          return cols.reduce((s, c, i) => s + Math.abs(c - T[i]), 0)
+        }
+        best = cands.reduce((a, b) => (diff(b) < diff(a) ? b : a))
+      }
+      for (let t = runIndex[r] / 3; t < runIndex[r + 1] / 3; t++) tri[t] = best.id
+    }
+  }
+  return { positions, tri }
+}

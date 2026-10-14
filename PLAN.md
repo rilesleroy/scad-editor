@@ -2,7 +2,16 @@
 
 A browser IDE where a CAD model is a program, the program's AST is visible and navigable, and an LLM agent edits it in a tight **edit → evaluate → inspect → fix** loop. The same tools are exposed over MCP, so Claude Code (or any MCP client) can drive the open IDE too.
 
-Status: planning · 2026-10-13
+Status (2026-10-13): **Phases 0–2 built, plus a first cut of Phase 3.** Done: evaluator, Manifold kernel, IDE with hot reload, `part()` and `check()` with geometric queries, and an LLM chat agent with tools. Next: an eval suite (Phase 5) and the MCP bridge (Phase 4).
+
+Decisions taken while building:
+- Skipped the Phase 0 bake-off and wrote the evaluator (~1k lines). The candidates didn't advertise the per-node hooks needed for the instance tree and provenance; the corpus and STL oracles passed on the first run.
+- **Chat agent (Phase 3, first cut):** a chat column with a provider and model picker.
+  - Providers: Claude via the official SDK, plus OpenAI, Grok, Gemini, OpenRouter, DeepSeek, Mistral, Groq and Ollama through the OpenAI-compatible API.
+  - Tools: edit_file, render, inspect and status. Claude gets the Anthropic-defined text editor tool.
+  - Keys: pasted in the UI and stored by the dev server in `~/.config/scad-editor/keys.json` (0600, outside the served folder), or taken from environment variables. Requests go through a `/llm/<provider>` proxy, so keys never reach the browser.
+  - Verified end to end against a scripted mock of both APIs. A one-file build was tried and dropped in favor of the dev server.
+- Open question 4 (saving): explicit ⌘S. Disk edits from other tools reload a clean buffer; if the buffer is dirty, a banner offers keep mine / take disk.
 
 ---
 
@@ -15,7 +24,7 @@ Status: planning · 2026-10-13
 | Hot reload | Re-parse + re-evaluate on every edit and every disk change; only changed subtrees recompute geometry | Interpreter alone exceeds ~20 ms → incremental interpretation |
 | AST explorer | Two linked trees: **syntax tree** (what you wrote) and **instance tree** (what it evaluated to, with resolved args and bounding boxes), linked to editor and viewport both ways | — |
 | Agent harness | **One tool registry, two surfaces**: an in-app agent loop (Claude via the official SDK, other models via OpenAI-compatible APIs) and an MCP endpoint for Claude Code / Claude Desktop / any MCP client | — |
-| Server | Vite dev server + **one plugin**: project files (read/write/watch), LLM key proxy, MCP endpoint | Distributing to other people → standalone server |
+| Server | Vite dev server + **one plugin**: project files (read/write/watch), LLM key store + proxy, MCP endpoint (Phase 4) | Distributing to other people → standalone server |
 | UI | TypeScript, Preact + signals, CodeMirror 6, three.js | — |
 | History | git (repo initialized 2026-10-13). Files are edited in place, with no `_00N` copies; diffs and earlier versions come from git | — |
 
@@ -293,7 +302,7 @@ House style comes from `print_lib.scad`: `wall_min`, fit clearances, EPS oversho
 scad-editor/
   PLAN.md
   package.json  vite.config.ts  index.html  .env.example
-  server/plugin.ts        fs + watch, LLM proxy, MCP bridge
+  server/plugin.ts        fs + watch, key store, LLM proxy (MCP bridge in Phase 4)
   src/lang/               lexer, parser, ast, evaluator, builtins
   src/kernel/             worker, Manifold mapping, cache
   src/ui/                 shell, editor, viewport, trees, params, chat
@@ -355,7 +364,7 @@ Each phase ends in something usable. Sizes are rough lines of TypeScript.
 
 ## 13. Out of scope for v1
 
-New language · B-rep/STEP/arbitrary fillets · `text()`, `import()`, BOSL2 · 3MF · AST-level edit tools (add if evals show `str_replace` failing) · multi-agent setups · MCP without an open tab (headless rendering) · hosted/multi-user deployment · server-less mode (File System Access + `FileSystemObserver`; Chromium 133+ only, so a static build could watch local folders without the dev server).
+New language · B-rep/STEP/arbitrary fillets · `text()`, `import()`, BOSL2 · 3MF · AST-level edit tools (add if evals show `str_replace` failing) · multi-agent setups · MCP without an open tab (headless rendering) · hosted/multi-user deployment.
 
 ---
 

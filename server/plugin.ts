@@ -1,0 +1,182 @@
+// Vite plugin: serves the CAD project folder to the browser, pushes file changes, stores
+// LLM API keys, and proxies LLM requests so keys never reach the browser.
+//   GET /api/files · GET|PUT /api/file?path= (.scad / .stl only)
+//   GET /api/keys · PUT /api/keys {provider, key}  (key "" removes it)
+//   ANY /llm/<provider>/<path> → <provider base>/<path> with the key added
+import fs from 'node:fs'
+import path from 'node:path'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { Plugin } from 'vite'
+import { PROVIDERS, provider, type KeyStatus } from '../src/agent/providers.ts'
+
+const LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/
+const SKIP_DIRS = new Set(['node_modules', '.git'])
+const FORWARD = ['content-type', 'accept', 'anthropic-version', 'anthropic-beta']
+
+/** Only the editor page may call us: blocks DNS rebinding (Host) and other sites (Origin). */
+function allowed(req: IncomingMessage) {
+  const host = req.headers.host ?? ''
+  const origin = req.headers.origin
+  return LOCAL_HOST.test(host) && (!origin || origin === `http://${host}`)
+}
+
+async function body(req: IncomingMessage) {
+  const chunks: Buffer[] = []
+  for await (const c of req) chunks.push(c as Buffer)
+  return Buffer.concat(chunks)
+}
+
+export function scadFiles(rootDir: string, keyFile: string): Plugin {
+  const ROOT = fs.realpathSync(path.resolve(rootDir))
+  const inside = (p: string) => p === ROOT || p.startsWith(ROOT + path.sep)
+  const rel = (abs: string) => path.relative(ROOT, abs).split(path.sep).join('/')
+
+  // resolve a client path, refusing anything (including symlinks) that leaves ROOT
+  const safe = (p: string) => {
+    const abs = path.resolve(ROOT, p)
+    if (!inside(abs)) throw new Error('path is outside the project')
+    let real: string
+    try { real = fs.realpathSync(abs) } catch { real = path.join(fs.realpathSync(path.dirname(abs)), path.basename(abs)) }
+    if (!inside(real)) throw new Error('path is outside the project')
+    return abs
+  }
+
+  const list = (dir: string, out: string[] = []) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (e.name.startsWith('.') || SKIP_DIRS.has(e.name)) continue
+      const p = path.join(dir, e.name)
+      if (e.isDirectory()) list(p, out)
+      else if (/\.(scad|stl)$/i.test(e.name)) out.push(rel(p))
+    }
+    return out
+  }
+
+  // Pasted keys live outside anything Vite serves, readable only by this user. Only a missing
+  // file means "no keys": a corrupt one is an error, so a save can't silently wipe the others.
+  const readKeys = (): Record<string, string> => {
+    let text: string
+    try { text = fs.readFileSync(keyFile, 'utf8') } catch { return {} }
+    const k = JSON.parse(text)
+    if (!k || typeof k !== 'object' || Array.isArray(k)) throw new Error(`${keyFile} is not a JSON object`)
+    return k
+  }
+  const writeKeys = (k: Record<string, string>) => {
+    fs.mkdirSync(path.dirname(keyFile), { recursive: true, mode: 0o700 })
+    const tmp = `${keyFile}.${process.pid}.tmp`
+    fs.writeFileSync(tmp, JSON.stringify(k, null, 2), { mode: 0o600 })
+    fs.renameSync(tmp, keyFile) // atomic, and the new file is 0600 even if the old one wasn't
+  }
+  const keyFor = (id: string): [string | undefined, KeyStatus['source']] => {
+    const pasted = readKeys()[id]
+    if (pasted) return [pasted, 'pasted']
+    const env = process.env[provider(id)?.env ?? '']
+    return env ? [env, 'env'] : [undefined, null]
+  }
+
+  const json = (res: ServerResponse, status: number, data: unknown) => {
+    res.statusCode = status
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify(data))
+  }
+
+  async function proxy(req: IncomingMessage, res: ServerResponse) {
+    const url = new URL(req.url ?? '/', 'http://local')
+    const [, id, ...rest] = url.pathname.split('/')
+    const p = provider(id)
+    if (!p) return json(res, 404, { error: { message: `unknown provider ${id}` } })
+    const [key] = keyFor(id)
+    if (p.needsKey && !key) return json(res, 401, { error: { message: `No API key for ${p.label}. Paste one in the chat panel (Keys).` } })
+    // <NAME>_BASE_URL overrides the upstream, as it does for the providers' own SDKs
+    const base = (process.env[`${p.env.replace(/_API_KEY$/, '')}_BASE_URL`] ?? p.base).replace(/\/+$/, '')
+    const headers: Record<string, string> = {}
+    for (const h of FORWARD) { const v = req.headers[h]; if (typeof v === 'string') headers[h] = v }
+    if (key) {
+      if (p.kind === 'anthropic') headers['x-api-key'] = key
+      else headers.authorization = `Bearer ${key}`
+    }
+    const abort = new AbortController()
+    res.on('close', () => { if (!res.writableEnded) abort.abort() })
+    let up: Response
+    try {
+      up = await fetch(`${base}/${rest.join('/')}${url.search}`, {
+        method: req.method,
+        headers,
+        body: req.method === 'GET' || req.method === 'HEAD' ? undefined : await body(req),
+        signal: abort.signal,
+      })
+    } catch (e) {
+      if (abort.signal.aborted) return
+      return json(res, 502, { error: { message: `${p.label} is unreachable: ${(e as Error).message}` } })
+    }
+    res.statusCode = up.status
+    for (const h of ['content-type', 'request-id', 'x-request-id', 'retry-after']) {
+      const v = up.headers.get(h)
+      if (v) res.setHeader(h, v)
+    }
+    if (!up.body) return res.end()
+    try { for await (const chunk of up.body) res.write(chunk) } catch { /* client went away */ }
+    res.end()
+  }
+
+  return {
+    name: 'scad-files',
+    configureServer(server) {
+      server.watcher.add(ROOT)
+      const notify = (kind: string) => (file: string) => {
+        if (inside(file) && file.endsWith('.scad')) server.ws.send({ type: 'custom', event: 'scad:file', data: { path: rel(file), kind } })
+      }
+      server.watcher.on('change', notify('change')).on('add', notify('add')).on('unlink', notify('unlink'))
+
+      server.middlewares.use('/llm', (req, res) => {
+        if (!allowed(req)) { res.statusCode = 403; return res.end('forbidden') }
+        proxy(req, res).catch(e => {
+          if (res.headersSent) return res.end()
+          json(res, 500, { error: { message: (e as Error).message } })
+        })
+      })
+
+      server.middlewares.use('/api', async (req, res) => {
+        if (!allowed(req)) { res.statusCode = 403; return res.end('forbidden') }
+        try {
+          const url = new URL(req.url ?? '/', 'http://local')
+          if (url.pathname === '/files' && req.method === 'GET') return json(res, 200, { root: ROOT, files: list(ROOT).sort() })
+          if (url.pathname === '/keys') {
+            if (req.method === 'PUT') {
+              const { provider: id, key } = JSON.parse(String(await body(req))) as { provider: string; key: string }
+              if (!provider(id)) throw new Error(`unknown provider ${id}`)
+              const keys = readKeys()
+              if (key?.trim()) keys[id] = key.trim()
+              else delete keys[id]
+              writeKeys(keys)
+            }
+            const status: KeyStatus[] = PROVIDERS.map(p => {
+              const [k, source] = keyFor(p.id)
+              return { id: p.id, hasKey: !!k, hint: k ? `…${k.slice(-4)}` : '', source }
+            })
+            return json(res, 200, status)
+          }
+          if (url.pathname === '/file') {
+            const p = url.searchParams.get('path') ?? ''
+            const abs = safe(p)
+            if (req.method === 'GET') {
+              res.setHeader('content-type', 'text/plain; charset=utf-8')
+              return res.end(fs.readFileSync(abs))
+            }
+            if (req.method === 'PUT') {
+              if (!/\.(scad|stl)$/i.test(p)) throw new Error('only .scad and .stl files can be written')
+              const data = await body(req)
+              fs.mkdirSync(path.dirname(abs), { recursive: true })
+              fs.writeFileSync(abs, data)
+              return res.end('ok')
+            }
+          }
+          res.statusCode = 404
+          res.end('not found')
+        } catch (e) {
+          res.statusCode = 400
+          res.end((e as Error).message)
+        }
+      })
+    },
+  }
+}
