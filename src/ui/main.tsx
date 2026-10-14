@@ -44,17 +44,51 @@ function App() {
   useEffect(() => { loadProject().catch(e => flash(`load failed: ${e.message}`)) }, [])
   const [chat, setChat] = useState(() => { try { return localStorage.getItem('scad.chat') !== 'closed' } catch { return true } })
   const toggle = () => { setChat(!chat); try { localStorage.setItem('scad.chat', chat ? 'closed' : 'open') } catch { /* private mode */ } }
+  const [size, setSize] = useState<Sizes>(() => { try { return { ...SIZES, ...JSON.parse(localStorage.getItem('scad.sizes') ?? '{}') } } catch { return SIZES } })
+  useEffect(() => { try { localStorage.setItem('scad.sizes', JSON.stringify(size)) } catch { /* private mode */ } }, [size])
+  const chatW = chat ? size.chat : 0
+  const middle = () => innerWidth - size.side - chatW
+  const style = {
+    gridTemplateColumns: `${size.side}px minmax(120px, ${size.editor}fr) minmax(120px, ${1 - size.editor}fr)${chat ? ` ${size.chat}px` : ''}`,
+    gridTemplateRows: `36px minmax(80px, 1fr) ${size.panel}px`,
+  }
   return (
-    <div class={`app ${chat ? 'with-chat' : ''}`}>
+    <div class={`app ${chat ? 'with-chat' : ''}`} style={style}>
       <Header chat={chat} toggleChat={toggle} />
       <aside class="side"><FileList /><Params /></aside>
       <section class="editor"><EditorPane /></section>
       <section class="view"><ViewPane /></section>
       <section class="panel"><Tabs /></section>
       {chat && <section class="chat"><Chat /></section>}
+      <Splitter area="side" edge="right" onDrag={(x) => setSize(s => ({ ...s, side: clamp(x, 140, 480) }))} />
+      <Splitter area="editor" edge="right" onDrag={(x) => setSize(s => ({ ...s, editor: clamp((x - s.side) / middle(), 0.15, 0.85) }))} />
+      <Splitter area="panel" edge="top" onDrag={(_, y) => setSize(s => ({ ...s, panel: clamp(innerHeight - y, 80, innerHeight - 160) }))} />
+      {chat && <Splitter area="chat" edge="left" onDrag={(x) => setSize(s => ({ ...s, chat: clamp(innerWidth - x, 260, innerWidth * 0.6) }))} />}
       {toast.value && <div class="toast">{toast.value}</div>}
     </div>
   )
+}
+
+type Sizes = { side: number; editor: number; panel: number; chat: number }
+const SIZES: Sizes = { side: 230, editor: 0.48, panel: 300, chat: 380 }
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
+
+/** Drag handle on one edge of a grid area; reports the pointer position while dragging. */
+function Splitter({ area, edge, onDrag }: { area: string; edge: 'left' | 'right' | 'top'; onDrag: (x: number, y: number) => void }) {
+  const down = (e: PointerEvent) => {
+    const el = e.currentTarget as HTMLElement
+    el.setPointerCapture(e.pointerId)
+    document.body.classList.add('dragging')
+    const move = (m: PointerEvent) => onDrag(m.clientX, m.clientY)
+    const up = () => {
+      el.removeEventListener('pointermove', move)
+      el.removeEventListener('pointerup', up)
+      document.body.classList.remove('dragging')
+    }
+    el.addEventListener('pointermove', move)
+    el.addEventListener('pointerup', up)
+  }
+  return <div class={`split ${edge}`} style={{ gridArea: area }} onPointerDown={down} />
 }
 
 function Header({ chat, toggleChat }: { chat: boolean; toggleChat: () => void }) {
