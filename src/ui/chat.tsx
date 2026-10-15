@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import {
-  PROVIDERS, chatError, keys, messages, model, modelList, modelListError, newChat, providerId,
-  refreshKeys, refreshModels, running, saveKey, send, setModel, setProvider, stop, streaming,
+  PROVIDERS, chatError, chatId, chats, deleteChat, keys, lastEdit, loadChat, messages, model, modelList, modelListError,
+  newChat, providerId, refreshChats, refreshKeys, refreshModels, running, saveKey, send, setModel, setProvider, stop,
+  streaming, undoLast,
 } from '../agent/chat'
-import type { Call, Msg, Result } from '../agent/llm'
+import { inputTokens, tally, type Call, type Msg, type Result } from '../agent/llm'
 import { provider } from '../agent/providers'
+import { flash } from './store'
 
 export function Chat() {
   const [showKeys, setShowKeys] = useState(false)
-  useEffect(() => { refreshKeys().then(refreshModels).catch(() => {}) }, [])
+  useEffect(() => { refreshKeys().then(refreshModels).catch(() => {}); refreshChats().catch(() => {}) }, [])
   const p = provider(providerId.value)!
   const k = keys.value.find(x => x.id === p.id)
   const needsKey = p.needsKey && !k?.hasKey
@@ -30,11 +32,59 @@ export function Chat() {
         <button class={showKeys || needsKey || keyRejected ? 'on' : ''} onClick={() => setShowKeys(!showKeys)} title="paste or remove an API key">Keys</button>
         <button onClick={newChat} disabled={running.value} title="start a new conversation">New</button>
       </div>
+      <History />
       {(showKeys || needsKey || keyRejected) && <KeyPanel rejected={keyRejected} />}
       {modelListError.value && <div class="chat-note bad">couldn't list models: {modelListError.value}</div>}
       <Messages />
+      <Footer />
       <Composer disabled={needsKey} />
     </div>
+  )
+}
+
+const fail = (e: unknown) => { chatError.value = (e as Error).message }
+
+function History() {
+  const id = chatId.value
+  const list = chats.value
+  if (!list.length) return null
+  return (
+    <div class="chat-hist">
+      <select value={id ?? ''} disabled={running.value} title="past conversations (saved automatically)"
+        onChange={e => { const v = (e.target as HTMLSelectElement).value; if (v) loadChat(v).catch(fail); else newChat() }}>
+        <option value="">{id ? '— new conversation —' : `history (${list.length})`}</option>
+        {list.map(c => <option key={c.id} value={c.id}>{new Date(c.updated).toLocaleDateString()} · {c.title}</option>)}
+      </select>
+      {id && <button disabled={running.value} title="delete this conversation"
+        onClick={() => { if (confirm('Delete this conversation? This cannot be undone.')) deleteChat(id).catch(fail) }}>Delete</button>}
+    </div>
+  )
+}
+
+const k = (n: number) => (n < 1000 ? String(n) : n < 1e6 ? `${(n / 1000).toFixed(1)}k` : `${(n / 1e6).toFixed(2)}M`)
+
+function Footer() {
+  const edit = lastEdit.value
+  const t = tally(messages.value)
+  const undo = () => {
+    const names = [...edit!.keys()].join(', ')
+    if (confirm(`Undo the agent's last changes to ${names}? Any edits you made to them since will be lost too.`))
+      undoLast().then(() => flash(`reverted ${names}`)).catch(fail)
+  }
+  return (
+    <>
+      {edit && !running.value && (
+        <div class="undo-bar">
+          <span class="grow">agent changed {[...edit.keys()].join(', ')}</span>
+          <button onClick={undo}>Undo</button>
+        </div>
+      )}
+      {t.output > 0 && (
+        <div class="meter" title={t.priced ? 'estimated from list prices; cache writes billed at 1.25× input' : 'no price on file for at least one model in this chat'}>
+          {k(t.input)} in{t.cached ? ` (${k(t.cached)} cached)` : ''} · {k(t.output)} out{t.priced ? ` · ≈ $${t.dollars.toFixed(2)}` : ''}
+        </div>
+      )}
+    </>
   )
 }
 
@@ -105,7 +155,7 @@ function MessageView({ m, results }: { m: Msg; results: Map<string, Result> }) {
     <>
       {m.text && <div class="msg assistant">{m.text}</div>}
       {m.calls.map(c => <ToolCard key={c.id} call={c} result={results.get(c.id)} />)}
-      {m.usage && <div class="usage">{m.model} · {m.usage.input.toLocaleString()} in{m.usage.cacheRead ? ` (${m.usage.cacheRead.toLocaleString()} cached)` : ''} · {m.usage.output.toLocaleString()} out</div>}
+      {m.usage && <div class="usage">{m.model} · {inputTokens(m).toLocaleString()} in{m.usage.cacheRead ? ` (${m.usage.cacheRead.toLocaleString()} cached)` : ''} · {m.usage.output.toLocaleString()} out</div>}
     </>
   )
 }

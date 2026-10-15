@@ -96,16 +96,35 @@ describe('customizer params', async () => {
 
 import { findDef } from '../src/lang/defs'
 
-test('findDef: own file first, then used files, then anywhere', () => {
+test('findDef: innermost scope, own file, include/use, then anywhere', () => {
   const files = {
-    'a/main.scad': 'use <lib.scad>\nw = 3;\nmodule box() cube(w);\nbox(); peg();',
-    'a/lib.scad': 'module peg() cylinder(1);\nmodule box() sphere(1);',
+    'a/main.scad': [
+      'use <lib.scad>',
+      'include <vars.scad>',
+      'w = 3;',
+      'module box(h) { x = 2; for (i = [0:3]) translate([i * x, 0, 0]) cube([w, h, i]); }',
+      'module other() { x = 9; cube(x); }',
+      'box(); peg(); cube(depth); cube(libvar);',
+    ].join('\n'),
+    'a/lib.scad': 'libvar = 1;\nmodule peg() cylinder(1);\nmodule box() sphere(1);',
+    'a/vars.scad': 'depth = 4;',
     'b/other.scad': 'function far() = 1;',
   }
-  const at = (s: ReturnType<typeof findDef>) => s && `${s.file}:${files[s.file as keyof typeof files].slice(s.start, Math.min(s.end, s.start + 10))}`
-  expect(at(findDef('box', 'a/main.scad', files))).toBe('a/main.scad:module box')
-  expect(at(findDef('peg', 'a/main.scad', files))).toBe('a/lib.scad:module peg')
-  expect(at(findDef('w', 'a/main.scad', files))).toBe('a/main.scad:w = 3;')
-  expect(at(findDef('far', 'a/main.scad', files))).toBe('b/other.scad:function f')
-  expect(findDef('nope', 'a/main.scad', files)).toBeNull()
+  const src = files['a/main.scad']
+  const use = (name: string, nth = 0) => { let at = -1; for (let k = 0; k <= nth; k++) at = src.indexOf(name, at + 1); return at }
+  const def = (name: string, at: number) => {
+    const s = findDef(name, 'a/main.scad', at, files)
+    return s && `${s.file}:${files[s.file as keyof typeof files].slice(s.start, Math.min(s.end, s.start + 12))}`
+  }
+  expect(def('box', use('box();'))).toBe('a/main.scad:module box(h')
+  expect(def('peg', use('peg();'))).toBe('a/lib.scad:module peg()')
+  expect(def('w', use('w, h'))).toBe('a/main.scad:w = 3;')
+  expect(def('h', use('h, i'))).toBe('a/main.scad:h')
+  expect(def('i', use('i * x'))).toBe('a/main.scad:i = [0:3]')
+  expect(def('x', use('i * x') + 4)).toBe('a/main.scad:x = 2;') // box's local, not other()'s
+  expect(def('x', use('cube(x)') + 5)).toBe('a/main.scad:x = 9;')
+  expect(def('depth', use('depth)'))).toBe('a/vars.scad:depth = 4;') // include brings variables
+  expect(def('libvar', use('libvar)'))).toBeNull() // use doesn't
+  expect(def('far', 0)).toBe('b/other.scad:function far')
+  expect(def('nope', 0)).toBeNull()
 })

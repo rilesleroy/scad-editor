@@ -29,6 +29,17 @@ export type EditorHooks = {
   onChange: (doc: string, external: boolean) => void
   onCursor: (pos: number) => void
   onSave: () => void
+  /** Go to the definition of the identifier `name` used at `pos` (Cmd/Ctrl-click or F12). */
+  onGoto: (name: string, pos: number) => void
+}
+
+/** On a Mac, Ctrl-click is the context-menu gesture and Ctrl-P moves the cursor: use Cmd there. */
+export const MAC = /Mac|iP(hone|ad)/.test(navigator.platform)
+
+function goto(view: EditorView, pos: number, hooks: EditorHooks) {
+  const w = view.state.wordAt(pos)
+  if (w) hooks.onGoto(view.state.sliceDoc(w.from, w.to), pos)
+  return !!w
 }
 
 export function createEditor(parent: HTMLElement, hooks: EditorHooks) {
@@ -36,9 +47,21 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks) {
   const extensions = [
     basicSetup,
     openscad,
+    openscad.data.of({ wordChars: '$' }), // so $fn, $fa … are whole words
     oneDark,
     lintGutter(),
-    Prec.highest(keymap.of([{ key: 'Mod-s', preventDefault: true, run: () => { hooks.onSave(); return true } }])),
+    Prec.highest(keymap.of([
+      { key: 'Mod-s', preventDefault: true, run: () => { hooks.onSave(); return true } },
+      { key: 'F12', run: v => goto(v, v.state.selection.main.head, hooks) },
+    ])),
+    // Cmd/Ctrl-click jumps to a definition instead of adding a cursor
+    Prec.highest(EditorView.domEventHandlers({
+      mousedown(e, view) {
+        if (!(MAC ? e.metaKey : e.ctrlKey) || e.button !== 0) return false
+        const pos = view.posAtCoords({ x: e.clientX, y: e.clientY })
+        return pos !== null && goto(view, pos, hooks) // true: CodeMirror then cancels the event
+      },
+    })),
     EditorView.updateListener.of(u => {
       if (u.docChanged) hooks.onChange(u.state.doc.toString(), u.transactions.some(t => t.annotation(External)))
       if (u.selectionSet && !silent) hooks.onCursor(u.state.selection.main.head)
@@ -49,6 +72,7 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks) {
 
   return {
     view,
+    focus: () => view.focus(),
     setDoc(doc: string, external = false) {
       if (!external) {
         view.setState(EditorState.create({ doc, extensions }))

@@ -3,7 +3,7 @@ import { signal } from '@preact/signals'
 import type { Span } from '../lang/ast'
 import type { EvalResult, TreeNode } from '../kernel/run'
 import type { EvalRequest, MeshRequest, WorkerReply } from '../kernel/worker'
-import { binaryStl } from './stl'
+import { binaryStl, parseStl } from './stl'
 
 export const files = signal<string[]>([])
 export const dirs = signal<string[]>([])
@@ -16,12 +16,16 @@ export const shown = signal<{ result: EvalResult; seq: number } | null>(null) //
 export const highlight = signal<number[]>([]) // selected instance ids
 export const busy = signal(false)
 export const toast = signal<string | null>(null)
+/** An .stl shown in the viewport instead of the model (read-only). */
+export const preview = signal<{ path: string; positions: Float32Array; size: number[] } | null>(null)
+export const autosave = signal(stored('scad.autosave', 'on') !== 'off')
 
 /** Disk contents of every .scad in the project (the active file's buffer may differ). */
 export const disk = new Map<string, string>()
 
 /** Set by the Editor component. */
 export const editor = {
+  focus: () => {},
   setDoc: (_text: string, _external?: boolean) => {},
   select: (_span: Span) => {},
   replace: (_span: Span, _text: string) => {},
@@ -30,6 +34,10 @@ export const editor = {
 /** Set by the viewport: base64 PNG of the model from the given views. */
 export const view = {
   snapshot: (_views: string[]): string | null => null,
+}
+
+function stored(key: string, fallback: string) {
+  try { return localStorage.getItem(key) ?? fallback } catch { return fallback }
 }
 
 // --- kernel worker -----------------------------------------------------------
@@ -95,9 +103,18 @@ export async function readFile(p: string) {
   return (await r.text()).replace(/\r\n?/g, '\n')
 }
 
-export async function writeFile(p: string, body: string | Blob) {
-  const r = await fetch(url(p), { method: 'PUT', body })
-  if (!r.ok) throw new Error(await r.text())
+/** Text being written by this page, so the watcher's echo of our own write isn't taken for an outside edit. */
+const writing = new Map<string, string>()
+
+/** `create`: refuse to overwrite an existing file. */
+export async function writeFile(p: string, body: string | Blob, create = false) {
+  if (typeof body === 'string') writing.set(p, body)
+  try {
+    const r = await fetch(url(p) + (create ? '&create=1' : ''), { method: 'PUT', body })
+    if (!r.ok) throw new Error(await r.text())
+  } finally {
+    if (writing.get(p) === body) writing.delete(p)
+  }
 }
 
 /** Re-read the file tree; load new .scad files, forget deleted ones. */
@@ -107,6 +124,7 @@ export async function refreshTree() {
   dirs.value = r.dirs
   const scad = new Set(r.files.filter(f => f.endsWith('.scad')))
   for (const f of [...disk.keys()]) if (!scad.has(f)) disk.delete(f)
+  if (preview.value && !r.files.includes(preview.value.path)) preview.value = null
   await Promise.all([...scad].filter(f => !disk.has(f)).map(async f => disk.set(f, await readFile(f))))
 }
 
@@ -124,9 +142,18 @@ async function api(path: string, method: string) {
 export async function createFile(p: string) {
   if (disk.has(p)) throw new Error(`${p} already exists`)
   const name = p.split('/').pop()!.replace(/\.scad$/, '')
-  await writeFile(p, `// ${name}\n$fn = 48;\n\npart("${name}") cube([20, 20, 10]);\n`)
+  await writeFile(p, `// ${name}\n$fn = 48;\n\npart("${name}") cube([20, 20, 10]);\n`, true)
   await refreshTree()
   open(p)
+}
+
+/** Copy a .scad file (with any unsaved edits) and open the copy. */
+export async function duplicate(from: string, to: string) {
+  const src = fileText(from)
+  if (src === undefined) throw new Error(`no such file: ${from}`)
+  await writeFile(to, src, true)
+  await refreshTree()
+  open(to)
 }
 
 export async function createFolder(p: string) {
@@ -148,6 +175,8 @@ export async function move(from: string, to: string) {
 }
 
 export async function remove(p: string) {
+  // a pending autosave would write the file straight back
+  if (active.value === p || active.value?.startsWith(p + '/')) clearTimeout(saveTimer)
   await api(`/api/file?path=${encodeURIComponent(p)}`, 'DELETE')
   const wasOpen = active.value === p
   await refreshTree()
@@ -175,14 +204,22 @@ export async function exportStl(only?: string): Promise<string[]> {
     written.push(out)
   }
   await refreshTree()
+  if (preview.value && written.includes(preview.value.path)) await previewStl(preview.value.path) // show the new mesh
   return written
 }
 
-export function open(p: string | null) {
-  if (p === active.value) return
-  if (dirty.value && !confirm(`Discard unsaved changes to ${active.value}?`)) {
-    history.replaceState(null, '', `#${active.value ?? ''}`)
-    return
+/** Make `p` the open file. Resolves false if it stayed on the current one (the user kept unsaved
+ *  edits, or autosaving them failed). Switches synchronously when nothing needs saving. */
+export function open(p: string | null): Promise<boolean> {
+  if (p === active.value) return Promise.resolve(true)
+  if (dirty.value) {
+    const from = active.value
+    const stay = () => { history.replaceState(null, '', `#${from ?? ''}`); return false }
+    // with autosave, switch only once the edits are safely on disk
+    if (autosave.value && !conflict.value) {
+      return save().then(() => open(p), e => { flash(`autosave failed, staying on ${from}: ${(e as Error).message}`); return stay() })
+    }
+    if (!confirm(`Discard unsaved changes to ${from}?`)) return Promise.resolve(stay())
   }
   active.value = p
   text.value = p ? disk.get(p) ?? '' : ''
@@ -192,6 +229,7 @@ export function open(p: string | null) {
   history.replaceState(null, '', p ? `#${p}` : '#')
   editor.setDoc(text.value)
   evaluate()
+  return Promise.resolve(true)
 }
 
 addEventListener('hashchange', () => {
@@ -202,9 +240,48 @@ addEventListener('hashchange', () => {
 export async function save() {
   const p = active.value
   if (!p) return
-  await writeFile(p, text.value)
-  disk.set(p, text.value)
-  dirty.value = conflict.value = false
+  const t = text.value
+  await writeFile(p, t)
+  disk.set(p, t)
+  // the user may have typed, or opened another file, while the write was in flight
+  if (active.value === p && text.value === t) dirty.value = conflict.value = false
+  else if (active.value !== p) scheduleEval(30) // the open file may include this one
+}
+
+let saveTimer: ReturnType<typeof setTimeout> | undefined
+/** Save shortly after the last edit, if autosave is on (never over a disk conflict). */
+export function scheduleSave(ms = 800) {
+  clearTimeout(saveTimer)
+  if (!autosave.value) return
+  saveTimer = setTimeout(() => {
+    if (dirty.value && !conflict.value) save().catch(e => flash(`autosave failed: ${e.message}`))
+  }, ms)
+}
+
+export function setAutosave(on: boolean) {
+  autosave.value = on
+  try { localStorage.setItem('scad.autosave', on ? 'on' : 'off') } catch { /* private mode */ }
+  scheduleSave(0)
+}
+
+addEventListener('beforeunload', e => { if (dirty.value) e.preventDefault() })
+
+let previewSeq = 0 // the newest choice wins, however long an earlier STL takes to load
+
+export function clearPreview() {
+  previewSeq++
+  preview.value = null
+}
+
+export async function previewStl(p: string) {
+  const seq = ++previewSeq
+  const r = await fetch(url(p))
+  if (!r.ok) throw new Error(await r.text())
+  const positions = parseStl(await r.arrayBuffer())
+  if (seq !== previewSeq) return
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity]
+  for (let i = 0; i < positions.length; i++) { lo[i % 3] = Math.min(lo[i % 3], positions[i]); hi[i % 3] = Math.max(hi[i % 3], positions[i]) }
+  preview.value = { path: p, positions, size: positions.length ? hi.map((h, i) => h - lo[i]) : [0, 0, 0] }
 }
 
 /** Current text of a project file: the editor buffer for the open file, else the saved copy. */
@@ -214,15 +291,35 @@ export function fileText(p: string): string | undefined {
 
 /** Write a .scad file on behalf of the agent: saved immediately, shown in the editor if open
  *  (as one undoable change), and re-evaluated. `edit` narrows the change to one span. */
+// --- agent edits ---------------------------------------------------------------
+
+let journal: Map<string, string | null> | null = null
+/** Start recording the agent's writes: path → its text before the first write (null = new file). */
+export function beginJournal() { journal = new Map() }
+export function endJournal() { const j = journal ?? new Map<string, string | null>(); journal = null; return j }
+
+/** Put files back the way a journal recorded them. */
+export async function revert(j: Map<string, string | null>) {
+  for (const [p, before] of j) {
+    if (before !== null) await applyFile(p, before)
+    else if (disk.has(p)) await remove(p)
+  }
+  await evalNow()
+}
+
 export async function applyFile(p: string, next: string, edit?: { span: Span; text: string }) {
+  if (p === active.value && conflict.value) throw new Error(`${p} changed on disk while the editor had unsaved edits; ask the user to choose "Load disk version" or "Keep mine" first`)
+  const before = fileText(p)
   if (p === active.value) {
-    if (conflict.value) throw new Error(`${p} changed on disk while the editor had unsaved edits; ask the user to choose "Load disk version" or "Keep mine" first`)
     // update the editor before awaiting anything, while the offsets still match its document
     if (edit) editor.replace(edit.span, edit.text)
     else editor.setDoc(next, true)
     text.value = next
   }
-  await writeFile(p, next)
+  // a file we hold no copy of is only ever created, never overwritten: its old text couldn't be undone
+  // (e.g. "Foo.scad" naming an existing foo.scad on a case-insensitive disk)
+  await writeFile(p, next, before === undefined)
+  if (journal && !journal.has(p)) journal.set(p, before ?? null) // only writes that happened can be undone
   disk.set(p, next)
   if (!files.value.includes(p)) files.value = [...files.value, p].sort()
   if (p === active.value) dirty.value = text.value !== next // stays set if the user typed during the save
@@ -242,7 +339,7 @@ import.meta.hot?.on('scad:file', async ({ path, kind }: { path: string; kind: st
   }
   const t = await readFile(path)
   if (!files.value.includes(path)) files.value = [...files.value, path].sort()
-  if (disk.get(path) === t) return
+  if (disk.get(path) === t || writing.get(path) === t) return // nothing new, or our own write landing
   disk.set(path, t)
   if (path === active.value) {
     if (!dirty.value) { if (t !== text.value) editor.setDoc(t, true) }

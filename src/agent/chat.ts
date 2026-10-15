@@ -5,6 +5,7 @@ import { callModel, listModels, type AssistantMsg, type Msg, type Result } from 
 import { ideContext, systemPrompt } from './prompt'
 import { PROVIDERS, provider, type KeyStatus } from './providers'
 import { TOOLS, runTool, type ToolOutput } from './tools'
+import { beginJournal, endJournal, revert } from '../ui/store'
 
 const MAX_STEPS = 30
 
@@ -22,9 +23,15 @@ export const providerId = signal<string>(stored('scad.provider', 'anthropic'))
 export const chosenModels = signal<Record<string, string>>(stored('scad.models', {}))
 export const modelList = signal<string[]>([])
 export const modelListError = signal<string | null>(null)
+export type ChatMeta = { id: string; title: string; updated: number }
+export const chats = signal<ChatMeta[]>([]) // saved conversations, newest first
+export const chatId = signal<string | null>(null) // the open conversation, once saved
+/** Files changed by the agent's most recent run that changed any, with their earlier text (null = it created the file). */
+export const lastEdit = signal<Map<string, string | null> | null>(null)
 
 let system: string | null = null
 let abort: AbortController | null = null
+let pendingNote = '' // told to the model with the next message (e.g. that the user undid its edits)
 
 // no silent pick from the model list: its first entry may not do chat or tools
 export const model = () => chosenModels.value[providerId.value] || provider(providerId.value)?.defaultModel || ''
@@ -71,6 +78,69 @@ export function newChat() {
   messages.value = []
   chatError.value = null
   system = null
+  chatId.value = null
+  lastEdit.value = null
+  pendingNote = ''
+}
+
+// --- history -------------------------------------------------------------------
+
+export async function refreshChats() {
+  const r = await fetch('/api/chats')
+  if (r.ok) chats.value = await r.json()
+}
+
+let saving: Promise<unknown> = Promise.resolve()
+/** Save the conversation as it is now. Saves run in order, so the last one written is the newest. */
+function persist() {
+  const id = (chatId.value ??= crypto.randomUUID())
+  const history = messages.value
+  const sys = system
+  const first = history.find(m => m.role === 'user')
+  saving = saving.then(async () => {
+    // title first: the server reads it from the head of the file
+    const body = JSON.stringify({ title: first?.role === 'user' ? first.shown.slice(0, 80) : 'chat', system: sys, messages: history })
+    const r = await fetch(`/api/chat?id=${id}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body })
+    if (!r.ok) throw new Error(await r.text())
+    await refreshChats()
+  }).catch(e => { chatError.value = `couldn't save this chat: ${(e as Error).message}` })
+}
+
+const append = (...m: Msg[]) => {
+  messages.value = [...messages.value, ...m]
+  persist()
+}
+
+export async function loadChat(id: string) {
+  if (running.value) return
+  const r = await fetch(`/api/chat?id=${encodeURIComponent(id)}`)
+  if (!r.ok) throw new Error(await r.text())
+  const c: { system: string | null; messages: Msg[] } = await r.json()
+  newChat()
+  // the saved system prompt, not today's: Claude checks earlier thinking against the exact prefix
+  system = c.system
+  // saved mid-run (the page closed while a tool ran): every tool call still needs a result
+  const last = c.messages[c.messages.length - 1]
+  messages.value = last?.role === 'assistant' && last.calls.length
+    ? [...c.messages, { role: 'tool', results: last.calls.map(x => ({ id: x.id, name: x.name, text: 'not run: the editor was closed while this tool ran', isError: true })) }]
+    : c.messages
+  chatId.value = id
+}
+
+export async function deleteChat(id: string) {
+  const r = await fetch(`/api/chat?id=${encodeURIComponent(id)}`, { method: 'DELETE' })
+  if (!r.ok) throw new Error(await r.text())
+  if (chatId.value === id) newChat()
+  await refreshChats()
+}
+
+/** Put back every file the agent changed in its last run. */
+export async function undoLast() {
+  const j = lastEdit.value
+  if (!j || running.value) return
+  await revert(j)
+  lastEdit.value = null
+  pendingNote = `[The user undid your last edits: ${[...j.keys()].join(', ')} ${j.size > 1 ? 'are' : 'is'} back to how ${j.size > 1 ? 'they were' : 'it was'} before those edits.]\n\n`
 }
 
 export function stop() { abort?.abort() }
@@ -83,7 +153,9 @@ export async function send(text: string) {
   if (!m) { chatError.value = 'Pick a model first.'; return }
   chatError.value = null
   system ??= systemPrompt() // frozen for the conversation
-  messages.value = [...messages.value, { role: 'user', text: prompt + ideContext(), shown: prompt }]
+  append({ role: 'user', text: pendingNote + prompt + ideContext(), shown: prompt })
+  pendingNote = ''
+  beginJournal()
   running.value = true
   abort = new AbortController()
   const { signal: aborted } = abort
@@ -97,7 +169,7 @@ export async function send(text: string) {
       streaming.value = ''
       // a refused turn is discarded, not replayed: it may hold an unpaired tool call or unsigned thinking
       if (turn.stop === 'refusal') { chatError.value = 'The model declined this request.'; break }
-      messages.value = [...messages.value, turn]
+      append(turn)
       if (turn.stop === 'pause_turn') continue
       if (!turn.calls.length) {
         if (turn.stop === 'max_tokens' || turn.stop === 'length') chatError.value = 'The reply was cut off at the output limit. Send "continue" to let it finish.'
@@ -112,7 +184,7 @@ export async function send(text: string) {
         else if ('__invalid_json' in c.input) results.push({ id: c.id, name: c.name, text: 'not run: the arguments were not valid JSON', isError: true })
         else results.push({ id: c.id, name: c.name, ...(await Promise.race([runTool(c.name, c.input as Record<string, any>), stopped])) })
       }
-      messages.value = [...messages.value, { role: 'tool', results }]
+      append({ role: 'tool', results })
       if (aborted.aborted) break
       if (step === MAX_STEPS - 1) chatError.value = `Stopped after ${MAX_STEPS} steps. Send a message to let it continue.`
     }
@@ -122,6 +194,8 @@ export async function send(text: string) {
     streaming.value = ''
     running.value = false
     abort = null
+    const j = endJournal()
+    if (j.size) lastEdit.value = j
   }
 }
 

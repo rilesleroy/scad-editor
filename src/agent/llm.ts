@@ -10,7 +10,8 @@ export type ToolSpec = { name: string; description: string; schema: Record<strin
 /** `extra`: provider fields that must be echoed back, e.g. Gemini's per-call thought signature */
 export type Call = { id: string; name: string; input: Record<string, unknown>; extra?: Record<string, unknown> }
 export type Result = { id: string; name: string; text: string; image?: string; isError?: boolean }
-export type Usage = { input: number; output: number; cacheRead: number }
+/** Claude: `input` excludes cache reads and writes. OpenAI-style: `input` includes cached tokens. */
+export type Usage = { input: number; output: number; cacheRead: number; cacheWrite?: number }
 export type AssistantMsg = {
   role: 'assistant'
   text: string
@@ -110,7 +111,7 @@ export async function callClaude(model: string, system: string, history: Msg[], 
     stop: msg.stop_reason,
     model: msg.model,
     provider: 'anthropic',
-    usage: { input: msg.usage.input_tokens, output: msg.usage.output_tokens, cacheRead: msg.usage.cache_read_input_tokens ?? 0 },
+    usage: { input: msg.usage.input_tokens, output: msg.usage.output_tokens, cacheRead: msg.usage.cache_read_input_tokens ?? 0, cacheWrite: msg.usage.cache_creation_input_tokens ?? 0 },
     raw: content,
   }
 }
@@ -218,4 +219,36 @@ export async function listModels(providerId: string): Promise<string[]> {
   const data: { id: string; created?: number }[] = (await r.json()).data ?? []
   const chat = data.filter(m => !/embed|tts|whisper|dall-e|moderation|transcribe|audio|realtime|image|search|davinci|babbage|sora|rerank/i.test(m.id))
   return (p.kind === 'anthropic' ? chat : chat.sort((a, b) => (b.created ?? 0) - (a.created ?? 0) || a.id.localeCompare(b.id))).map(m => m.id)
+}
+
+// --- usage ---------------------------------------------------------------------------
+
+// $ per million tokens: [model id prefix, input, output, cache read]; cache writes bill 1.25× input (5-minute TTL).
+// ponytail: Claude only, rates from Anthropic's model docs as of 2026-10; other models show tokens without a cost.
+const PRICES: [string, number, number, number][] = [
+  ['claude-fable-5-1', 10, 50, 0.25],
+  ['claude-fable-5', 10, 50, 1],
+  ['claude-opus-5-5', 4, 20, 0.2],
+  ['claude-sonnet-5-5', 2, 10, 0.2],
+]
+
+/** Total input tokens of one turn, whatever the provider's convention. */
+export const inputTokens = (m: AssistantMsg) =>
+  !m.usage ? 0 : m.provider === 'anthropic' ? m.usage.input + m.usage.cacheRead + (m.usage.cacheWrite ?? 0) : m.usage.input
+
+/** Tokens over a conversation, and its cost when every turn's model has a known price. */
+export function tally(history: Msg[]) {
+  const t = { input: 0, cached: 0, output: 0, dollars: 0, priced: true }
+  for (const m of history) {
+    if (m.role !== 'assistant') continue
+    if (!m.usage) { t.priced = false; continue } // e.g. a provider that streams without usage
+    const u = m.usage
+    t.input += inputTokens(m)
+    t.cached += u.cacheRead
+    t.output += u.output
+    const p = m.provider === 'anthropic' ? PRICES.find(([id]) => m.model.startsWith(id)) : undefined
+    if (p) t.dollars += (u.input * p[1] + (u.cacheWrite ?? 0) * p[1] * 1.25 + u.cacheRead * p[3] + u.output * p[2]) / 1e6
+    else t.priced = false
+  }
+  return t
 }

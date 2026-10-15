@@ -1,19 +1,24 @@
+import { signal } from '@preact/signals'
 import { render } from 'preact'
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks'
 import type { Diag, Expr, Span, Stmt } from '../lang/ast'
+import { findDef } from '../lang/defs'
 import { extractParams, formatParam, type Param } from '../lang/params'
 import { parse } from '../lang/parser'
 import type { TreeNode } from '../kernel/run'
-import { createEditor } from './editor'
+import { MAC, createEditor } from './editor'
 import { Chat } from './chat'
+import { rank } from './fuzzy'
 import {
-  active, busy, conflict, createFile, createFolder, dirs, dirty, disk, editor, exportStl, files, flash, highlight,
-  instancesAt, loadProject, meshFor, move, open, remove, result, save, scheduleEval, shown, takeDisk, text, toast, view,
+  active, autosave, busy, clearPreview, conflict, createFile, createFolder, dirs, dirty, disk, duplicate, editor, exportStl, files, flash,
+  highlight, instancesAt, loadProject, meshFor, move, open, preview, previewStl, remove, result, save, scheduleEval,
+  scheduleSave, setAutosave, shown, takeDisk, text, toast, view,
 } from './store'
-import { Viewport, type View } from './viewport'
+import { Viewport, type Display, type Section, type View } from './viewport'
 import './style.css'
 
 let viewport: Viewport | null = null
+const quickOpen = signal(false)
 
 const lineOf = (file: string, pos: number) => ((file === active.value ? text.value : disk.get(file)) ?? '').slice(0, pos).split('\n').length
 const parsed = (src: string, file: string) => parse(src, file)
@@ -37,10 +42,42 @@ function goto(span: Span | null) {
   if (span && span.file === active.value) editor.select(span)
 }
 
+/** Jump to where `name` (used at `pos`) is defined, opening its file if needed, and select the name there. */
+function goToDef(name: string, pos: number) {
+  const from = active.value
+  if (!from) return
+  const all = { ...Object.fromEntries(disk), [from]: text.value }
+  const def = findDef(name, from, pos, all)
+  if (!def) return flash(`no definition of ${name} found`)
+  const re = new RegExp(`(?<![\\w$])${name.replace(/\$/g, '\\$')}(?![\\w$])`, 'g')
+  re.lastIndex = def.start
+  const at = re.exec(all[def.file])?.index ?? def.start
+  const select = () => editor.select({ file: def.file, start: at, end: at + name.length })
+  if (def.file === from) return select()
+  clearPreview()
+  // false: the user kept their unsaved edits, or autosaving them failed
+  void open(def.file).then(ok => { if (ok && active.value === def.file) select() })
+}
+
+/** Open a project file: .scad in the editor, .stl as a preview in the viewport. */
+function showFile(f: string) {
+  if (f.toLowerCase().endsWith('.stl')) return act(() => previewStl(f))()
+  clearPreview()
+  void open(f)
+}
+
 // --- layout -----------------------------------------------------------------
 
 function App() {
   useEffect(() => { loadProject().catch(e => flash(`load failed: ${e.message}`)) }, [])
+  useEffect(() => {
+    // capture phase, so it wins over the editor and the browser's print shortcut
+    const key = (e: KeyboardEvent) => {
+      if ((MAC ? e.metaKey : e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'p') { e.preventDefault(); quickOpen.value = true }
+    }
+    addEventListener('keydown', key, true)
+    return () => removeEventListener('keydown', key, true)
+  }, [])
   const [chat, setChat] = useState(() => { try { return localStorage.getItem('scad.chat') !== 'closed' } catch { return true } })
   const toggle = () => { setChat(!chat); try { localStorage.setItem('scad.chat', chat ? 'closed' : 'open') } catch { /* private mode */ } }
   const [size, setSize] = useState<Sizes>(() => { try { return { ...SIZES, ...JSON.parse(localStorage.getItem('scad.sizes') ?? '{}') } } catch { return SIZES } })
@@ -64,6 +101,42 @@ function App() {
       <Splitter area="panel" edge="top" onDrag={(_, y) => setSize(s => ({ ...s, panel: clamp(innerHeight - y, 80, innerHeight - 160) }))} />
       {chat && <Splitter area="chat" edge="left" onDrag={(x) => setSize(s => ({ ...s, chat: clamp(innerWidth - x, 260, innerWidth * 0.6) }))} />}
       {toast.value && <div class="toast">{toast.value}</div>}
+      {quickOpen.value && <QuickOpen close={() => { quickOpen.value = false }} />}
+    </div>
+  )
+}
+
+function QuickOpen({ close }: { close: () => void }) {
+  const [q, setQ] = useState('')
+  const [sel, setSel] = useState(0)
+  const input = useRef<HTMLInputElement>(null)
+  const list = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => input.current?.focus(), []) // autofocus is ignored for inputs added after page load; focus before the next keystroke
+  useEffect(() => { (list.current?.children[sel] as HTMLElement | undefined)?.scrollIntoView({ block: 'nearest' }) }, [sel])
+  const hits = rank(q, files.value).slice(0, 50)
+  const done = () => { close(); editor.focus() }
+  const choose = (f: string | undefined) => { done(); if (f) showFile(f) }
+  const key = (e: KeyboardEvent) => {
+    if (e.key === 'Escape') done()
+    else if (e.key === 'Enter') { e.preventDefault(); choose(hits[sel]) }
+    else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault()
+      setSel(i => Math.max(0, Math.min(hits.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1))))
+    }
+  }
+  return (
+    <div class="modal-bg" onClick={done}>
+      <div class="quick" onKeyDown={key} onClick={e => { e.stopPropagation(); input.current?.focus() }}>
+        <input ref={input} placeholder="open file…" value={q}
+          onInput={e => { setQ((e.target as HTMLInputElement).value); setSel(0) }} />
+        <div class="quick-list" ref={list}>
+          {hits.map((f, i) => (
+            <div key={f} class={`quick-row ${i === sel ? 'sel' : ''} ${f.toLowerCase().endsWith('.stl') ? 'dim' : ''}`}
+              onMouseMove={() => setSel(i)} onClick={() => choose(f)}>{f}</div>
+          ))}
+          {!hits.length && <div class="dim quick-row">no matching files</div>}
+        </div>
+      </div>
     </div>
   )
 }
@@ -100,6 +173,9 @@ function Header({ chat, toggleChat }: { chat: boolean; toggleChat: () => void })
       <b>scad-editor</b>
       <span class="file">{active.value ?? 'no file'}{dirty.value && <span class="dot" title="unsaved">●</span>}</span>
       <button disabled={!dirty.value} onClick={() => save().catch(e => flash(e.message))}>Save ⌘S</button>
+      <label class="check-label" title="save automatically a moment after you stop typing, and when switching files">
+        <input type="checkbox" checked={autosave.value} onChange={e => setAutosave((e.target as HTMLInputElement).checked)} /> autosave
+      </label>
       <button disabled={!result.value?.ok} title="write an STL for every part next to the .scad file"
         onClick={act(async () => { const w = await exportStl(); flash(`wrote ${w.join(', ')}`) })}>Export STL</button>
       <span class="status">
@@ -128,6 +204,12 @@ function newFolder(dir: string) {
   const name = prompt(`New folder in ${dir || 'the project root'}:`, 'parts')?.trim()
   if (name) act(() => createFolder(join(dir, name)))()
 }
+function dup(p: string) {
+  let to = prompt(`Duplicate ${p} as (path from the project root):`, p.replace(/\.scad$/, '_copy.scad'))?.trim()
+  if (!to) return
+  if (!to.endsWith('.scad')) to += '.scad'
+  act(() => duplicate(p, to!), `created ${to}`)()
+}
 function rename(p: string) {
   const to = prompt(`Rename or move ${p} to (path from the project root):`, p)?.trim()
   if (to && to !== p) act(() => move(p, to), `moved to ${to}`)()
@@ -148,6 +230,7 @@ function FileList() {
         <span class="tree-actions">
           <button title="new .scad file" onClick={() => newFile('')}>+ file</button>
           <button title="new folder" onClick={() => newFolder('')}>+ folder</button>
+          <button title="quick open (⌘P)" onClick={() => { quickOpen.value = true }}>⌘P</button>
         </span>
       </h3>
       {folders.map(dir => {
@@ -167,11 +250,12 @@ function FileList() {
             {inside.map(f => {
               const stl = f.toLowerCase().endsWith('.stl')
               return (
-                <div key={f} class={`file-row tree-row ${f === active.value ? 'on' : ''} ${stl ? 'stl' : ''}`}
+                <div key={f} class={`file-row tree-row ${f === (preview.value?.path ?? active.value) ? 'on' : ''} ${stl ? 'stl' : ''}`}
                   style={{ paddingLeft: 18 + Math.max(0, depth(dir)) * 12 }}
-                  onClick={() => { if (!stl) open(f) }} title={stl ? 'exported mesh' : f}>
+                  onClick={() => showFile(f)} title={stl ? `${f} (click to preview)` : f}>
                   <span class="grow">{f.split('/').pop()}</span>
                   <span class="row-actions" onClick={e => e.stopPropagation()}>
+                    {!stl && <button title="duplicate" onClick={() => dup(f)}>⧉</button>}
                     <button title="rename / move" onClick={() => rename(f)}>✎</button>
                     <button title="delete" onClick={() => del(f, false)}>✕</button>
                   </span>
@@ -196,11 +280,14 @@ function EditorPane() {
         text.value = doc
         dirty.value = !external && doc !== disk.get(active.value ?? '')
         scheduleEval()
+        if (dirty.value) scheduleSave()
       },
       onCursor: pos => { highlight.value = instancesAt(shown.value?.result.tree, active.value ?? '', pos) },
       onSave: () => { save().catch(err => flash(err.message)) },
+      onGoto: goToDef,
     })
     ed.current = e
+    editor.focus = e.focus
     editor.setDoc = e.setDoc
     editor.select = e.select
     editor.replace = e.replace
@@ -250,11 +337,43 @@ function ViewPane() {
     meshFor(ids).then(p => { if (live) viewport?.setHighlight(p) })
     return () => { live = false }
   }, [ids, s])
+  const [display, setDisplay] = useState<Display>('solid')
+  const [section, setSection] = useState<Section | null>(null)
+  useEffect(() => { viewport?.setDisplay(display) }, [display])
+  useEffect(() => { viewport?.setSection(section) }, [section])
+  const pv = preview.value
+  useEffect(() => { viewport?.showPreview(pv?.positions ?? null) }, [pv])
   return (
     <div class="viewport" ref={host}>
       <div class="view-tools">
         {(['iso', 'front', 'top', 'right'] as View[]).map(v => <button key={v} onClick={() => viewport?.view(v)}>{v}</button>)}
+        <span class="sep" />
+        {(['solid', 'wire', 'xray'] as Display[]).map(d => (
+          <button key={d} class={display === d ? 'on' : ''} disabled={!!pv} onClick={() => setDisplay(d)} title={`${d} display`}>{d}</button>
+        ))}
+        <span class="sep" />
+        <select value={section?.axis ?? ''} title="cut the model with a plane"
+          onChange={e => { const axis = (e.target as HTMLSelectElement).value as Section['axis'] | ''; setSection(axis ? { axis, at: section?.at ?? 0.5, flip: section?.flip ?? false } : null) }}>
+          <option value="">no section</option>
+          <option value="x">section X</option>
+          <option value="y">section Y</option>
+          <option value="z">section Z</option>
+        </select>
+        {section && (
+          <>
+            <input type="range" min={0} max={1} step={0.002} value={section.at} title="section position"
+              onInput={e => setSection({ ...section, at: Number((e.target as HTMLInputElement).value) })} />
+            <button title="keep the other side" onClick={() => setSection({ ...section, flip: !section.flip })}>flip</button>
+          </>
+        )}
       </div>
+      {pv && (
+        <div class="preview-banner">
+          <span class="mono">{pv.path}</span>
+          <span class="dim">{(pv.positions.length / 9).toLocaleString()} triangles · {pv.size.map(n => +n.toFixed(2)).join(' × ')} mm</span>
+          <button onClick={clearPreview}>back to model</button>
+        </div>
+      )}
     </div>
   )
 }

@@ -1,8 +1,11 @@
 // Vite plugin: serves the CAD project folder to the browser, pushes file changes, stores
 // LLM API keys, and proxies LLM requests so keys never reach the browser.
-//   GET /api/files · GET|PUT /api/file?path= (.scad / .stl only)
+//   GET /api/files · GET|PUT|DELETE /api/file?path= (.scad / .stl only; PUT &create=1 won't overwrite)
+//   POST /api/mkdir?path= · POST /api/move?from=&to=
+//   GET /api/chats · GET|PUT|DELETE /api/chat?id=  (chat history, kept beside the keys)
 //   GET /api/keys · PUT /api/keys {provider, key}  (key "" removes it)
 //   ANY /llm/<provider>/<path> → <provider base>/<path> with the key added
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -74,6 +77,22 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
     if (pasted) return [pasted, 'pasted']
     const env = process.env[provider(id)?.env ?? '']
     return env ? [env, 'env'] : [undefined, null]
+  }
+
+  // Chats live per project, outside anything Vite serves. Writes are atomic so a crash can't truncate one.
+  const chatDir = path.join(path.dirname(keyFile), 'chats', createHash('sha1').update(ROOT).digest('hex').slice(0, 12))
+  const chatFile = (id: string) => {
+    if (!/^[\w-]{1,64}$/.test(id)) throw new Error(`invalid chat id: ${id}`)
+    return path.join(chatDir, `${id}.json`)
+  }
+  // the title is near the start of each file, so listing doesn't parse whole chats (renders make them big)
+  const chatTitle = (file: string) => {
+    const fd = fs.openSync(file, 'r')
+    try {
+      const head = Buffer.alloc(4096)
+      const m = /"title":("(?:[^"\\]|\\.)*")/.exec(head.toString('utf8', 0, fs.readSync(fd, head, 0, head.length, 0)))
+      return m ? String(JSON.parse(m[1])) : 'untitled'
+    } finally { fs.closeSync(fd) }
   }
 
   const json = (res: ServerResponse, status: number, data: unknown) => {
@@ -170,6 +189,33 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
             fs.renameSync(a, b)
             return res.end('ok')
           }
+          if (url.pathname === '/chats' && req.method === 'GET') {
+            let names: string[] = []
+            try { names = fs.readdirSync(chatDir).filter(n => n.endsWith('.json')) } catch { /* no chats yet */ }
+            const list = names.map(n => {
+              const f = path.join(chatDir, n)
+              return { id: n.slice(0, -5), title: chatTitle(f), updated: fs.statSync(f).mtimeMs }
+            })
+            return json(res, 200, list.sort((a, b) => b.updated - a.updated))
+          }
+          if (url.pathname === '/chat') {
+            const f = chatFile(url.searchParams.get('id') ?? '')
+            if (req.method === 'GET') {
+              res.setHeader('content-type', 'application/json')
+              return res.end(fs.readFileSync(f))
+            }
+            if (req.method === 'DELETE') { fs.rmSync(f, { force: true }); return res.end('ok') }
+            if (req.method === 'PUT') {
+              const data = await body(req)
+              const c = JSON.parse(String(data))
+              if (!c || typeof c.title !== 'string' || !Array.isArray(c.messages)) throw new Error('not a chat')
+              fs.mkdirSync(chatDir, { recursive: true, mode: 0o700 })
+              const tmp = `${f}.${process.pid}.tmp`
+              fs.writeFileSync(tmp, data, { mode: 0o600 })
+              fs.renameSync(tmp, f)
+              return res.end('ok')
+            }
+          }
           if (url.pathname === '/keys') {
             if (req.method === 'PUT') {
               const { provider: id, key } = JSON.parse(String(await body(req))) as { provider: string; key: string }
@@ -205,7 +251,9 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
             }
             if (req.method === 'PUT') {
               if (!PROJECT_FILE.test(p)) throw new Error('only .scad and .stl files can be written')
-              if (!fs.existsSync(abs) && !validName(p)) throw new Error(`invalid file name: ${p}`) // existing files may keep odd names
+              const exists = fs.existsSync(abs)
+              if (exists && url.searchParams.has('create')) throw new Error(`${p} already exists`)
+              if (!exists && !validName(p)) throw new Error(`invalid file name: ${p}`) // existing files may keep odd names
               const data = await body(req)
               fs.mkdirSync(path.dirname(abs), { recursive: true })
               fs.writeFileSync(abs, data)

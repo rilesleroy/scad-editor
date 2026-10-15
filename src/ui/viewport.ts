@@ -5,6 +5,10 @@ import type { EvalResult, TreeNode } from '../kernel/run'
 
 const PALETTE = ['#f2c14e', '#5fa8d3', '#e07a5f', '#81b29a', '#b388eb', '#f4a261']
 export type View = 'iso' | 'front' | 'top' | 'right'
+export type Display = 'solid' | 'wire' | 'xray'
+export type Section = { axis: 'x' | 'y' | 'z'; at: number; flip: boolean }
+const OFF = 1e9 // a section plane this far away clips nothing
+const CUT = 0xc8553d // back faces seen through a section read as the cut surface
 
 function parseColor(c: unknown): THREE.Color | null {
   if (typeof c === 'string') {
@@ -33,13 +37,20 @@ export class Viewport {
   parts = new THREE.Group()
   overlays = new THREE.Group()
   highlightMesh: THREE.Mesh | null = null
-  meshes: { mesh: THREE.Mesh; tri: Int32Array; name: string }[] = []
+  meshes: { mesh: THREE.Mesh; edges: THREE.LineSegments; cap: THREE.Mesh; tri: Int32Array; name: string }[] = []
   hidden = new Set<string>()
+  /** Shared by every material, so moving it never needs a shader rebuild. */
+  clip = new THREE.Plane(new THREE.Vector3(0, 0, -1), OFF)
+  display: Display = 'solid'
+  section: Section | null = null
+  /** An .stl shown instead of the model. */
+  preview: THREE.Mesh | null = null
   private fitted = false
   private down = { x: 0, y: 0 }
 
   constructor(private el: HTMLElement, private onPick: (id: number | null) => void) {
     this.renderer.setPixelRatio(devicePixelRatio)
+    this.renderer.localClippingEnabled = true
     el.appendChild(this.renderer.domElement)
     this.scene.background = new THREE.Color(0x1b1d21)
     this.camera.up.set(0, 0, 1) // OpenSCAD is Z-up
@@ -94,19 +105,80 @@ export class Viewport {
         for (let k = 0; k < 3; k++) col.set([c.r, c.g, c.b], 9 * t + 3 * k)
       }
       geo.setAttribute('color', new THREE.BufferAttribute(col, 3))
-      const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 0.75, metalness: 0.05 }))
-      mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo, 25), new THREE.LineBasicMaterial({ color: 0x15171a, transparent: true, opacity: 0.55 })))
+      const clippingPlanes = [this.clip]
+      const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 0.75, metalness: 0.05, clippingPlanes }))
+      const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo, 25), new THREE.LineBasicMaterial({ color: 0x15171a, transparent: true, opacity: 0.55, clippingPlanes }))
+      const cap = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: CUT, side: THREE.BackSide, clippingPlanes }))
+      mesh.add(edges, cap)
       mesh.visible = !this.hidden.has(p.name)
       this.parts.add(mesh)
-      this.meshes.push({ mesh, tri: p.tri, name: p.name })
+      this.meshes.push({ mesh, edges, cap, tri: p.tri, name: p.name })
     })
     for (const g of r.ghosts) {
       const mat = g.mod === '%'
-        ? new THREE.MeshBasicMaterial({ color: 0x9aa0a6, transparent: true, opacity: 0.18, depthWrite: false })
-        : new THREE.MeshBasicMaterial({ color: 0xff5fa2, transparent: true, opacity: 0.3, depthWrite: false })
+        ? new THREE.MeshBasicMaterial({ color: 0x9aa0a6, transparent: true, opacity: 0.18, depthWrite: false, clippingPlanes: [this.clip] })
+        : new THREE.MeshBasicMaterial({ color: 0xff5fa2, transparent: true, opacity: 0.3, depthWrite: false, clippingPlanes: [this.clip] })
       this.overlays.add(new THREE.Mesh(triGeometry(g.positions), mat))
     }
+    this.applyDisplay()
     if (!this.fitted && r.parts.length) { this.fitted = true; this.view('iso') }
+    this.placeSection()
+  }
+
+  setDisplay(d: Display) {
+    this.display = d
+    this.applyDisplay()
+  }
+
+  private applyDisplay() {
+    const d = this.display
+    for (const { mesh, edges, cap } of this.meshes) {
+      const m = mesh.material as THREE.MeshStandardMaterial
+      m.wireframe = d === 'wire'
+      m.transparent = d === 'xray'
+      m.opacity = d === 'xray' ? 0.3 : 1
+      m.depthWrite = d !== 'xray'
+      m.side = d === 'xray' ? THREE.DoubleSide : THREE.FrontSide // x-ray shows inner walls too
+      m.needsUpdate = true
+      edges.visible = d !== 'wire'
+      cap.visible = d === 'solid' && !!this.section // only needed where the model is cut open
+    }
+  }
+
+  /** Cut the model with a plane across `axis`, `at` 0..1 of the way through its bounds. */
+  setSection(s: Section | null) {
+    this.section = s
+    this.placeSection()
+    this.applyDisplay()
+  }
+
+  private placeSection() {
+    const s = this.section
+    if (!s) { this.clip.set(new THREE.Vector3(0, 0, -1), OFF); return }
+    const i = 'xyz'.indexOf(s.axis)
+    const box = this.bounds()
+    const lo = box.min.getComponent(i), hi = box.max.getComponent(i)
+    const at = lo + (hi - lo) * s.at
+    // three keeps points where n·p + c ≥ 0: n = -axis keeps what's below `at`, flipped keeps what's above
+    const n = new THREE.Vector3()
+    n.setComponent(i, s.flip ? 1 : -1)
+    this.clip.set(n, s.flip ? -at : at)
+  }
+
+  /** Show an .stl instead of the model; null goes back to the model. */
+  showPreview(positions: Float32Array | null) {
+    if (!positions && !this.preview) return
+    if (this.preview) { dispose(this.preview); this.scene.remove(this.preview); this.preview = null }
+    this.parts.visible = this.overlays.visible = !positions
+    if (positions) {
+      const geo = triGeometry(positions)
+      const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0x9fb4c8, flatShading: true, roughness: 0.7, side: THREE.DoubleSide, clippingPlanes: [this.clip] }))
+      mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo, 25), new THREE.LineBasicMaterial({ color: 0x15171a, transparent: true, opacity: 0.55, clippingPlanes: [this.clip] })))
+      this.preview = mesh
+      this.scene.add(mesh)
+    }
+    this.view('iso')
+    this.placeSection()
   }
 
   /** Fit the camera to the next result (after opening another file). */
@@ -116,8 +188,8 @@ export class Viewport {
     if (this.highlightMesh) { dispose(this.highlightMesh); this.overlays.remove(this.highlightMesh); this.highlightMesh = null }
     if (!positions?.length) return
     const geo = triGeometry(positions)
-    const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: 0xff9f1c, transparent: true, opacity: 0.35, depthTest: false, depthWrite: false }))
-    mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo, 25), new THREE.LineBasicMaterial({ color: 0xff9f1c, depthTest: false })))
+    const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: 0xff9f1c, transparent: true, opacity: 0.35, depthTest: false, depthWrite: false, clippingPlanes: [this.clip] }))
+    mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo, 25), new THREE.LineBasicMaterial({ color: 0xff9f1c, depthTest: false, clippingPlanes: [this.clip] })))
     mesh.renderOrder = 10
     this.highlightMesh = mesh
     this.overlays.add(mesh)
@@ -129,6 +201,7 @@ export class Viewport {
   }
 
   bounds() {
+    if (this.preview) return new THREE.Box3().setFromObject(this.preview)
     const box = new THREE.Box3()
     for (const m of this.meshes) if (m.mesh.visible) box.expandByObject(m.mesh)
     return box.isEmpty() ? new THREE.Box3(new THREE.Vector3(-10, -10, 0), new THREE.Vector3(10, 10, 10)) : box
@@ -153,14 +226,23 @@ export class Viewport {
   /** Labeled grid of views (iso, front, top, right) as base64 PNG, for the agent. */
   snapshot(views: string[]): string | null {
     if (!this.meshes.length) return null
-    // the agent sees the model, not the user's view state: all parts, no selection overlay
+    // the agent sees the model, not the user's view state: all parts, solid, uncut, no selection or preview
+    const { display, section, preview } = this
     for (const m of this.meshes) m.mesh.visible = true
     if (this.highlightMesh) this.highlightMesh.visible = false
+    this.setDisplay('solid')
+    this.preview = null
+    this.setSection(null)
+    if (preview) { preview.visible = false; this.parts.visible = this.overlays.visible = true }
     try {
       return this.drawViews(views)
     } finally {
       for (const m of this.meshes) m.mesh.visible = !this.hidden.has(m.name)
       if (this.highlightMesh) this.highlightMesh.visible = true
+      if (preview) { preview.visible = true; this.parts.visible = this.overlays.visible = false }
+      this.preview = preview
+      this.setDisplay(display)
+      this.setSection(section)
     }
   }
 
@@ -212,14 +294,17 @@ export class Viewport {
   }
 
   private pick(e: PointerEvent) {
+    if (this.preview) return
     const rect = this.renderer.domElement.getBoundingClientRect()
     const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1)
     const ray = new THREE.Raycaster()
     ray.setFromCamera(ndc, this.camera)
     const visible = this.meshes.filter(m => m.mesh.visible)
-    const hit = ray.intersectObjects(visible.map(m => m.mesh), false)[0]
+    // ignore geometry the section plane has cut away; the red cut faces (back faces) pick their part
+    const targets = visible.flatMap(m => (this.section ? [m.mesh, m.cap] : [m.mesh]))
+    const hit = ray.intersectObjects(targets, false).find(h => this.clip.distanceToPoint(h.point) >= 0)
     if (!hit || hit.faceIndex == null) return this.onPick(null)
-    const owner = visible.find(m => m.mesh === hit.object)!
+    const owner = visible.find(m => m.mesh === hit.object || m.cap === hit.object)!
     const id = owner.tri[hit.faceIndex]
     this.onPick(id >= 0 ? id : null)
   }
