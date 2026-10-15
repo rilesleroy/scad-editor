@@ -93,3 +93,19 @@ describe('customizer params', async () => {
     expect(ps[1].description).toBe('bolt size')
   })
 })
+
+import { findDef } from '../src/lang/defs'
+
+test('findDef: own file first, then used files, then anywhere', () => {
+  const files = {
+    'a/main.scad': 'use <lib.scad>\nw = 3;\nmodule box() cube(w);\nbox(); peg();',
+    'a/lib.scad': 'module peg() cylinder(1);\nmodule box() sphere(1);',
+    'b/other.scad': 'function far() = 1;',
+  }
+  const at = (s: ReturnType<typeof findDef>) => s && `${s.file}:${files[s.file as keyof typeof files].slice(s.start, Math.min(s.end, s.start + 10))}`
+  expect(at(findDef('box', 'a/main.scad', files))).toBe('a/main.scad:module box')
+  expect(at(findDef('peg', 'a/main.scad', files))).toBe('a/lib.scad:module peg')
+  expect(at(findDef('w', 'a/main.scad', files))).toBe('a/main.scad:w = 3;')
+  expect(at(findDef('far', 'a/main.scad', files))).toBe('b/other.scad:function f')
+  expect(findDef('nope', 'a/main.scad', files)).toBeNull()
+})

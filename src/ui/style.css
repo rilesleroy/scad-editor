@@ -102,3 +102,11 @@ button.link { background: none; border: none; color: var(--dim); padding: 0; tex
 .split:hover, body.dragging .split:active { background: var(--accent); opacity: 0.5; }
 body.dragging { user-select: none; cursor: col-resize; }
 body.dragging canvas, body.dragging .cm-editor { pointer-events: none; }
+.side h3 { display: flex; align-items: center; }
+.tree-actions { margin-left: auto; display: flex; gap: 3px; text-transform: none; letter-spacing: 0; }
+.tree-actions button, .row-actions button { padding: 0 5px; font-size: 11px; line-height: 16px; }
+.tree-row { display: flex; align-items: center; gap: 4px; }
+.tree-row .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-actions { display: none; gap: 2px; flex: none; }
+.tree-row:hover .row-actions { display: flex; }
+.file-row.stl { color: var(--dim); cursor: default; }

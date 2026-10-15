@@ -2,7 +2,7 @@
 // so every agent edit shows up in the editor and the 3D view immediately.
 import type { Span } from '../lang/ast'
 import type { EvalResult, TreeNode } from '../kernel/run'
-import { active, applyFile, dirty, disk, evalNow, fileText, files, open, result, shown, view } from '../ui/store'
+import { active, applyFile, dirty, disk, evalNow, exportStl, fileText, files, open, result, shown, view } from '../ui/store'
 
 import { EDIT, type ToolSpec } from './llm'
 
@@ -56,6 +56,17 @@ export const TOOLS: ToolSpec[] = [
         line: { type: 'integer', description: 'only instances created by the call on this line of the open file' },
         depth: { type: 'integer', description: 'levels to show (default 4)' },
         path: { type: 'string', description: 'file to inspect; switches the editor to it (default: the open file)' },
+      },
+    },
+  },
+  {
+    name: 'export_stl',
+    description: 'Write binary STL files for the parts of the open file, next to it (<file>_<part>.stl, or <file>.stl for a single unnamed part). Only works when the file evaluates without errors.',
+    schema: {
+      type: 'object',
+      properties: {
+        part: { type: 'string', description: 'export only this part (default: every part)' },
+        path: { type: 'string', description: 'file to export; switches the editor to it (default: the open file)' },
       },
     },
   },
@@ -189,6 +200,11 @@ export async function runTool(name: string, input: Record<string, any>): Promise
   try {
     if (name === EDIT) return await edit(input)
     if (name === 'status') return { text: report(await ensure(input.path)) }
+    if (name === 'export_stl') {
+      await ensure(input.path)
+      const written = await exportStl(typeof input.part === 'string' && input.part ? input.part : undefined)
+      return { text: `wrote ${written.join(', ')}` }
+    }
     if (name === 'inspect') {
       const r = await ensure(input.path)
       // never outline a stale tree: its source offsets belong to older text

@@ -3,8 +3,10 @@ import { signal } from '@preact/signals'
 import type { Span } from '../lang/ast'
 import type { EvalResult, TreeNode } from '../kernel/run'
 import type { EvalRequest, MeshRequest, WorkerReply } from '../kernel/worker'
+import { binaryStl } from './stl'
 
 export const files = signal<string[]>([])
+export const dirs = signal<string[]>([])
 export const active = signal<string | null>(null)
 export const text = signal('') // editor buffer of the active file
 export const dirty = signal(false)
@@ -98,12 +100,82 @@ export async function writeFile(p: string, body: string | Blob) {
   if (!r.ok) throw new Error(await r.text())
 }
 
-export async function loadProject() {
-  const r: { files: string[] } = await fetch('/api/files').then(x => x.json())
+/** Re-read the file tree; load new .scad files, forget deleted ones. */
+export async function refreshTree() {
+  const r: { files: string[]; dirs: string[] } = await fetch('/api/files').then(x => x.json())
   files.value = r.files
-  await Promise.all(r.files.filter(f => f.endsWith('.scad')).map(async f => disk.set(f, await readFile(f))))
+  dirs.value = r.dirs
+  const scad = new Set(r.files.filter(f => f.endsWith('.scad')))
+  for (const f of [...disk.keys()]) if (!scad.has(f)) disk.delete(f)
+  await Promise.all([...scad].filter(f => !disk.has(f)).map(async f => disk.set(f, await readFile(f))))
+}
+
+export async function loadProject() {
+  await refreshTree()
   const want = decodeURIComponent(location.hash.slice(1))
-  open(disk.has(want) ? want : r.files.find(f => f.endsWith('.scad')) ?? null)
+  open(disk.has(want) ? want : files.value.find(f => f.endsWith('.scad')) ?? null)
+}
+
+async function api(path: string, method: string) {
+  const r = await fetch(path, { method })
+  if (!r.ok) throw new Error(await r.text())
+}
+
+export async function createFile(p: string) {
+  if (disk.has(p)) throw new Error(`${p} already exists`)
+  const name = p.split('/').pop()!.replace(/\.scad$/, '')
+  await writeFile(p, `// ${name}\n$fn = 48;\n\npart("${name}") cube([20, 20, 10]);\n`)
+  await refreshTree()
+  open(p)
+}
+
+export async function createFolder(p: string) {
+  await api(`/api/mkdir?path=${encodeURIComponent(p)}`, 'POST')
+  await refreshTree()
+}
+
+/** Rename or move a file or folder; the open file follows if it moved. */
+export async function move(from: string, to: string) {
+  if (active.value && (active.value === from || active.value.startsWith(from + '/')) && dirty.value) await save()
+  await api(`/api/move?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`, 'POST')
+  const was = active.value
+  await refreshTree()
+  if (was && (was === from || was.startsWith(from + '/'))) {
+    active.value = null // force a reload under the new name
+    dirty.value = false
+    open(to + was.slice(from.length))
+  }
+}
+
+export async function remove(p: string) {
+  await api(`/api/file?path=${encodeURIComponent(p)}`, 'DELETE')
+  const wasOpen = active.value === p
+  await refreshTree()
+  if (wasOpen) {
+    dirty.value = false
+    active.value = null
+    open(files.value.find(f => f.endsWith('.scad')) ?? null)
+  }
+}
+
+/** Write STL files for the open file's parts next to it: <name>.stl for a single unnamed
+ *  part, else <name>_<part>.stl. Uses only a successful, current evaluation. */
+export async function exportStl(only?: string): Promise<string[]> {
+  const r = result.value
+  const file = active.value
+  if (!file || !r) throw new Error('no file is open')
+  if (!r.ok) throw new Error(`${file} has errors; fix them before exporting`)
+  const parts = r.parts.filter(p => !only || p.name === only)
+  if (!parts.length) throw new Error(only ? `no part named "${only}" (parts: ${r.parts.map(p => p.name).join(', ')})` : 'nothing to export')
+  const base = file.replace(/\.scad$/, '')
+  const written: string[] = []
+  for (const p of parts) {
+    const out = r.parts.length === 1 && p.name === 'main' ? `${base}.stl` : `${base}_${p.name.replace(/[^\w.-]+/g, '_')}.stl`
+    await writeFile(out, new Blob([binaryStl(p.positions)]))
+    written.push(out)
+  }
+  await refreshTree()
+  return written
 }
 
 export function open(p: string | null) {
@@ -178,6 +250,8 @@ import.meta.hot?.on('scad:file', async ({ path, kind }: { path: string; kind: st
   }
   scheduleEval(30)
 })
+
+import.meta.hot?.on('scad:tree', () => { void refreshTree() })
 
 export function takeDisk() {
   const p = active.value

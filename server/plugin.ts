@@ -41,15 +41,18 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
     return abs
   }
 
-  const list = (dir: string, out: string[] = []) => {
+  const list = (dir: string, out = { files: [] as string[], dirs: [] as string[] }) => {
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       if (e.name.startsWith('.') || SKIP_DIRS.has(e.name)) continue
       const p = path.join(dir, e.name)
-      if (e.isDirectory()) list(p, out)
-      else if (/\.(scad|stl)$/i.test(e.name)) out.push(rel(p))
+      if (e.isDirectory()) { out.dirs.push(rel(p)); list(p, out) }
+      else if (/\.(scad|stl)$/i.test(e.name)) out.files.push(rel(p))
     }
     return out
   }
+  const PROJECT_FILE = /\.(scad|stl)$/i
+  // names the UI may create: no dot-files, no separators beyond '/', nothing odd
+  const validName = (p: string) => p.split('/').every(seg => /^[\w][\w .()+-]*$/.test(seg))
 
   // Pasted keys live outside anything Vite serves, readable only by this user. Only a missing
   // file means "no keys": a corrupt one is an error, so a save can't silently wipe the others.
@@ -126,6 +129,9 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
         if (inside(file) && file.endsWith('.scad')) server.ws.send({ type: 'custom', event: 'scad:file', data: { path: rel(file), kind } })
       }
       server.watcher.on('change', notify('change')).on('add', notify('add')).on('unlink', notify('unlink'))
+      // anything appearing or disappearing (files, folders, STLs) refreshes the file tree
+      const tree = (p: string) => { if (inside(p) && p !== ROOT) server.ws.send({ type: 'custom', event: 'scad:tree', data: {} }) }
+      for (const ev of ['add', 'unlink', 'addDir', 'unlinkDir'] as const) server.watcher.on(ev, tree)
 
       server.middlewares.use('/llm', (req, res) => {
         if (!allowed(req)) { res.statusCode = 403; return res.end('forbidden') }
@@ -139,7 +145,31 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
         if (!allowed(req)) { res.statusCode = 403; return res.end('forbidden') }
         try {
           const url = new URL(req.url ?? '/', 'http://local')
-          if (url.pathname === '/files' && req.method === 'GET') return json(res, 200, { root: ROOT, files: list(ROOT).sort() })
+          if (url.pathname === '/files' && req.method === 'GET') {
+            const t = list(ROOT)
+            return json(res, 200, { root: ROOT, files: t.files.sort(), dirs: t.dirs.sort() })
+          }
+          if (url.pathname === '/mkdir' && req.method === 'POST') {
+            const p = url.searchParams.get('path') ?? ''
+            if (!validName(p)) throw new Error(`invalid folder name: ${p}`)
+            const abs = safe(p)
+            if (fs.existsSync(abs)) throw new Error(`${p} already exists`)
+            fs.mkdirSync(abs, { recursive: true })
+            return res.end('ok')
+          }
+          if (url.pathname === '/move' && req.method === 'POST') {
+            const from = url.searchParams.get('from') ?? '', to = url.searchParams.get('to') ?? ''
+            const a = safe(from), b = safe(to)
+            if (a === ROOT) throw new Error('cannot move the project root')
+            if (!validName(to)) throw new Error(`invalid name: ${to}`)
+            const isDir = fs.statSync(a).isDirectory()
+            if (!isDir && !PROJECT_FILE.test(to)) throw new Error('files must stay .scad or .stl')
+            if (fs.existsSync(b)) throw new Error(`${to} already exists`)
+            if (isDir && (b + path.sep).startsWith(a + path.sep)) throw new Error('cannot move a folder into itself')
+            fs.mkdirSync(path.dirname(b), { recursive: true })
+            fs.renameSync(a, b)
+            return res.end('ok')
+          }
           if (url.pathname === '/keys') {
             if (req.method === 'PUT') {
               const { provider: id, key } = JSON.parse(String(await body(req))) as { provider: string; key: string }
@@ -162,8 +192,20 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
               res.setHeader('content-type', 'text/plain; charset=utf-8')
               return res.end(fs.readFileSync(abs))
             }
+            if (req.method === 'DELETE') {
+              if (abs === ROOT) throw new Error('cannot delete the project root')
+              if (fs.statSync(abs).isDirectory()) {
+                if (fs.readdirSync(abs).some(n => n !== '.DS_Store')) throw new Error(`${p} is not empty`)
+                fs.rmSync(abs, { recursive: true }) // only a stray .DS_Store can be inside
+              } else {
+                if (!PROJECT_FILE.test(p)) throw new Error('only .scad and .stl files can be deleted')
+                fs.unlinkSync(abs)
+              }
+              return res.end('ok')
+            }
             if (req.method === 'PUT') {
-              if (!/\.(scad|stl)$/i.test(p)) throw new Error('only .scad and .stl files can be written')
+              if (!PROJECT_FILE.test(p)) throw new Error('only .scad and .stl files can be written')
+              if (!fs.existsSync(abs) && !validName(p)) throw new Error(`invalid file name: ${p}`) // existing files may keep odd names
               const data = await body(req)
               fs.mkdirSync(path.dirname(abs), { recursive: true })
               fs.writeFileSync(abs, data)

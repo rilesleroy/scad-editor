@@ -5,11 +5,10 @@ import { extractParams, formatParam, type Param } from '../lang/params'
 import { parse } from '../lang/parser'
 import type { TreeNode } from '../kernel/run'
 import { createEditor } from './editor'
-import { binaryStl } from './stl'
 import { Chat } from './chat'
 import {
-  active, busy, conflict, dirty, disk, editor, files, flash, highlight, instancesAt, loadProject, meshFor, open,
-  result, save, scheduleEval, shown, takeDisk, text, toast, view, writeFile,
+  active, busy, conflict, createFile, createFolder, dirs, dirty, disk, editor, exportStl, files, flash, highlight,
+  instancesAt, loadProject, meshFor, move, open, remove, result, save, scheduleEval, shown, takeDisk, text, toast, view,
 } from './store'
 import { Viewport, type View } from './viewport'
 import './style.css'
@@ -101,6 +100,8 @@ function Header({ chat, toggleChat }: { chat: boolean; toggleChat: () => void })
       <b>scad-editor</b>
       <span class="file">{active.value ?? 'no file'}{dirty.value && <span class="dot" title="unsaved">●</span>}</span>
       <button disabled={!dirty.value} onClick={() => save().catch(e => flash(e.message))}>Save ⌘S</button>
+      <button disabled={!result.value?.ok} title="write an STL for every part next to the .scad file"
+        onClick={act(async () => { const w = await exportStl(); flash(`wrote ${w.join(', ')}`) })}>Export STL</button>
       <span class="status">
         {busy.value ? 'evaluating…'
           : errors ? <span class="bad">{errors} error{errors > 1 ? 's' : ''} · showing last good model</span>
@@ -112,23 +113,74 @@ function Header({ chat, toggleChat }: { chat: boolean; toggleChat: () => void })
   )
 }
 
+/** Run a file operation, reporting failures as a toast. */
+const act = (f: () => Promise<unknown>, done?: string) => () => { f().then(() => { if (done) flash(done) }).catch(e => flash((e as Error).message)) }
+const parentOf = (p: string) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '')
+const join = (dir: string, name: string) => (dir ? `${dir}/${name}` : name)
+
+function newFile(dir: string) {
+  let name = prompt(`New .scad file in ${dir || 'the project root'}:`, 'untitled.scad')?.trim()
+  if (!name) return
+  if (!name.endsWith('.scad')) name += '.scad'
+  act(() => createFile(join(dir, name!)))()
+}
+function newFolder(dir: string) {
+  const name = prompt(`New folder in ${dir || 'the project root'}:`, 'parts')?.trim()
+  if (name) act(() => createFolder(join(dir, name)))()
+}
+function rename(p: string) {
+  const to = prompt(`Rename or move ${p} to (path from the project root):`, p)?.trim()
+  if (to && to !== p) act(() => move(p, to), `moved to ${to}`)()
+}
+function del(p: string, isDir: boolean) {
+  const what = isDir ? `the empty folder ${p}` : p
+  if (confirm(`Delete ${what}? This can't be undone from here (but committed files are in git).`)) act(() => remove(p), `deleted ${p}`)()
+}
+
 function FileList() {
-  const groups = new Map<string, string[]>()
-  for (const f of files.value.filter(f => f.endsWith('.scad'))) {
-    const dir = f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '.'
-    groups.set(dir, [...(groups.get(dir) ?? []), f])
-  }
+  const all = files.value
+  const folders = ['', ...dirs.value]
+  const depth = (p: string) => (p ? p.split('/').length : 0)
   return (
     <div class="files">
-      <h3>Files</h3>
-      {[...groups].map(([dir, fs]) => (
-        <div key={dir}>
-          <div class="dir">{dir}</div>
-          {fs.map(f => (
-            <div key={f} class={`file-row ${f === active.value ? 'on' : ''}`} onClick={() => open(f)}>{f.split('/').pop()}</div>
-          ))}
-        </div>
-      ))}
+      <h3>
+        Files
+        <span class="tree-actions">
+          <button title="new .scad file" onClick={() => newFile('')}>+ file</button>
+          <button title="new folder" onClick={() => newFolder('')}>+ folder</button>
+        </span>
+      </h3>
+      {folders.map(dir => {
+        const inside = all.filter(f => parentOf(f) === dir)
+        return (
+          <div key={dir || '.'}>
+            {dir && (
+              <div class="dir tree-row" style={{ paddingLeft: 10 + (depth(dir) - 1) * 12 }}>
+                <span class="grow">{dir.split('/').pop()}/</span>
+                <span class="row-actions">
+                  <button title="new file here" onClick={() => newFile(dir)}>+</button>
+                  <button title="rename / move" onClick={() => rename(dir)}>✎</button>
+                  <button title="delete (empty folders only)" onClick={() => del(dir, true)}>✕</button>
+                </span>
+              </div>
+            )}
+            {inside.map(f => {
+              const stl = f.toLowerCase().endsWith('.stl')
+              return (
+                <div key={f} class={`file-row tree-row ${f === active.value ? 'on' : ''} ${stl ? 'stl' : ''}`}
+                  style={{ paddingLeft: 18 + Math.max(0, depth(dir)) * 12 }}
+                  onClick={() => { if (!stl) open(f) }} title={stl ? 'exported mesh' : f}>
+                  <span class="grow">{f.split('/').pop()}</span>
+                  <span class="row-actions" onClick={e => e.stopPropagation()}>
+                    <button title="rename / move" onClick={() => rename(f)}>✎</button>
+                    <button title="delete" onClick={() => del(f, false)}>✕</button>
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+        )
+      })}
     </div>
   )
 }
@@ -396,12 +448,7 @@ function PartsPanel() {
   const latest = result.value?.ok ? result.value : r // during an error, keep the last good checks
   const [hidden, setHidden] = useState<Set<string>>(new Set())
   if (!r) return <div class="empty">No geometry yet.</div>
-  const file = active.value ?? ''
-  const base = file.replace(/\.scad$/, '')
-  const exportPart = async (name: string, positions: Float32Array) => {
-    const out = r.parts.length === 1 && name === 'main' ? `${base}.stl` : `${base}_${name}.stl`
-    try { await writeFile(out, new Blob([binaryStl(positions)])); flash(`wrote ${out}`) } catch (e) { flash((e as Error).message) }
-  }
+  const exportPart = (name: string) => act(async () => flash(`wrote ${(await exportStl(name)).join(', ')}`))()
   return (
     <div class="parts">
       <table>
@@ -420,7 +467,7 @@ function PartsPanel() {
               <td>{fmtBox(p.bbox)}</td>
               <td>{(p.volume / 1000).toFixed(2)} cm³</td>
               <td class={p.bodies > 1 ? 'bad' : ''}>{p.bodies}</td>
-              <td><button onClick={() => exportPart(p.name, p.positions)}>Export STL</button></td>
+              <td><button onClick={() => exportPart(p.name)}>Export STL</button></td>
             </tr>
           ))}
         </tbody>
