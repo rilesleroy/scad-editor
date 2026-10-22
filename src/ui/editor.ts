@@ -1,9 +1,9 @@
-// CodeMirror 6 editor for OpenSCAD.
-import { StreamLanguage } from '@codemirror/language'
+// CodeMirror 6 editor for OpenSCAD (and, through hooks.language, other text files such as SPICE netlists).
+import { HighlightStyle, StreamLanguage, syntaxHighlighting } from '@codemirror/language'
+import { tags as t } from '@lezer/highlight'
 import { clike } from '@codemirror/legacy-modes/mode/clike'
 import { lintGutter, setDiagnostics, type Diagnostic } from '@codemirror/lint'
-import { Annotation, EditorState, Prec } from '@codemirror/state'
-import { oneDark } from '@codemirror/theme-one-dark'
+import { Annotation, Compartment, EditorState, Prec, type Extension } from '@codemirror/state'
 import { EditorView, keymap } from '@codemirror/view'
 import { basicSetup } from 'codemirror'
 import type { Diag, Span } from '../lang/ast'
@@ -22,6 +22,33 @@ const openscad = StreamLanguage.define(clike({
   },
 }))
 
+// Colours come from the theme's CSS variables, so switching themes needs no editor rebuild.
+const themed = EditorView.theme({
+  '&': { color: 'var(--text)', backgroundColor: 'var(--cm-bg)' },
+  '.cm-content': { caretColor: 'var(--cm-cursor)' },
+  '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--cm-cursor)' },
+  '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': { backgroundColor: 'var(--cm-selection)' },
+  '.cm-gutters': { backgroundColor: 'var(--cm-gutter)', color: 'var(--dim)', border: 'none' },
+  '.cm-activeLine': { backgroundColor: 'var(--cm-active)' },
+  '.cm-activeLineGutter': { backgroundColor: 'var(--cm-active)', color: 'var(--text)' },
+  '.cm-matchingBracket, .cm-nonmatchingBracket': { backgroundColor: 'var(--cm-selection)', outline: '1px solid var(--dim)' },
+  '.cm-searchMatch': { backgroundColor: 'var(--select)' },
+  '.cm-tooltip': { backgroundColor: 'var(--panel)', color: 'var(--text)', border: '1px solid var(--line)' },
+  '.cm-panels': { backgroundColor: 'var(--head)', color: 'var(--text)' },
+  '.cm-foldPlaceholder': { backgroundColor: 'var(--button)', color: 'var(--dim)', border: 'none' },
+})
+
+const highlight = HighlightStyle.define([
+  { tag: [t.keyword, t.controlKeyword, t.definitionKeyword, t.moduleKeyword], color: 'var(--syn-keyword)' },
+  { tag: [t.standard(t.variableName), t.standard(t.name)], color: 'var(--syn-builtin)' },
+  { tag: [t.number], color: 'var(--syn-number)' },
+  { tag: [t.string], color: 'var(--syn-string)' },
+  { tag: [t.comment, t.lineComment, t.blockComment], color: 'var(--syn-comment)', fontStyle: 'italic' },
+  { tag: [t.atom, t.bool, t.special(t.variableName)], color: 'var(--syn-atom)' },
+  { tag: [t.definition(t.variableName), t.function(t.variableName)], color: 'var(--syn-def)' },
+  { tag: [t.operator, t.punctuation, t.bracket], color: 'var(--syn-operator)' },
+])
+
 /** Marks programmatic changes (file load, disk reload) so they don't count as user edits. */
 export const External = Annotation.define<boolean>()
 
@@ -31,7 +58,12 @@ export type EditorHooks = {
   onSave: () => void
   /** Go to the definition of the identifier `name` used at `pos` (Cmd/Ctrl-click or F12). */
   onGoto: (name: string, pos: number) => void
+  /** Language for the file being opened (asked whenever a new document is loaded); OpenSCAD if absent. */
+  language?: () => Extension | null
 }
+
+/** OpenSCAD: $fn is one word; ⌘/ toggles // comments. */
+const scad = [openscad, openscad.data.of({ wordChars: '$', commentTokens: { line: '//', block: { open: '/*', close: '*/' } } })]
 
 /** On a Mac, Ctrl-click is the context-menu gesture and Ctrl-P moves the cursor: use Cmd there. */
 export const MAC = /Mac|iP(hone|ad)/.test(navigator.platform)
@@ -44,11 +76,15 @@ function goto(view: EditorView, pos: number, hooks: EditorHooks) {
 
 export function createEditor(parent: HTMLElement, hooks: EditorHooks) {
   let silent = false
-  const extensions = [
+  // dark or light decides CodeMirror's own defaults (search panel, tooltips) under our colours
+  const scheme = new Compartment()
+  let dark = true
+  const extensions = () => [
+    scheme.of(EditorView.darkTheme.of(dark)),
     basicSetup,
-    openscad,
-    openscad.data.of({ wordChars: '$' }), // so $fn, $fa … are whole words
-    oneDark,
+    hooks.language?.() ?? scad,
+    themed,
+    syntaxHighlighting(highlight),
     lintGutter(),
     Prec.highest(keymap.of([
       { key: 'Mod-s', preventDefault: true, run: () => { hooks.onSave(); return true } },
@@ -68,14 +104,18 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks) {
     }),
     EditorView.theme({ '&': { height: '100%' }, '.cm-scroller': { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: '13px' } }),
   ]
-  const view = new EditorView({ parent, state: EditorState.create({ doc: '', extensions }) })
+  const view = new EditorView({ parent, state: EditorState.create({ doc: '', extensions: extensions() }) })
 
   return {
     view,
     focus: () => view.focus(),
+    setDark(d: boolean) {
+      dark = d
+      view.dispatch({ effects: scheme.reconfigure(EditorView.darkTheme.of(d)) })
+    },
     setDoc(doc: string, external = false) {
       if (!external) {
-        view.setState(EditorState.create({ doc, extensions }))
+        view.setState(EditorState.create({ doc, extensions: extensions() }))
         view.scrollDOM.scrollTo(0, 0)
         return
       }

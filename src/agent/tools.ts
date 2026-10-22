@@ -2,7 +2,13 @@
 // so every agent edit shows up in the editor and the 3D view immediately.
 import type { Span } from '../lang/ast'
 import type { EvalResult, TreeNode } from '../kernel/run'
-import { active, applyFile, dirty, disk, evalNow, exportStl, fileText, files, open, result, shown, view } from '../ui/store'
+import { board, type Board } from '../lang/kicad'
+import { eng } from '../electronics/calc'
+import { boardRules, bom, connectivity, DEFAULT_RULES, drc, traceCapacity, type Rules } from '../electronics/checks'
+import { erc, netlist, parseSchematic } from '../electronics/schematic'
+import { simulate, type SimResult } from '../electronics/sim'
+import { parseNetlist, type Problem } from '../electronics/spice'
+import { active, applyFile, boards, dirty, disk, evalNow, exportStl, fileText, files, isModel, open, result, schematics, shown, view } from '../ui/store'
 
 import { EDIT, type ToolSpec } from './llm'
 
@@ -13,9 +19,10 @@ export const TOOLS: ToolSpec[] = [
     name: EDIT,
     description:
       'View, create and edit project files (paths relative to the project root, e.g. "chair_macropad/chair_macropad.scad"). ' +
-      'Commands: view (a file with line numbers, or a directory listing), create (write a whole .scad file), ' +
+      'Commands: view (a file with line numbers, or a directory listing), create (write a whole .scad model or .cir/.sp SPICE netlist), ' +
       'str_replace (replace exactly one occurrence of old_str with new_str), insert (insert_text after line insert_line; 0 = top). ' +
-      'Every change is saved, shown in the editor, re-evaluated, and answered with an eval report.',
+      'Every change is saved and shown in the editor; a .scad change is re-evaluated and answered with an eval report, a netlist change is simulated and answered with a simulation summary. ' +
+      'KiCad .kicad_pcb/.kicad_sch files are read-only and too big to view: use board_info / schematic_info.',
     schema: {
       type: 'object',
       properties: {
@@ -75,6 +82,56 @@ export const TOOLS: ToolSpec[] = [
     description: 'The current eval report for the open file: errors, warnings, parts (bbox, size, bodies, volume), checks, echo output.',
     schema: { type: 'object', properties: { path: { type: 'string', description: 'file to evaluate; switches the editor to it' } } },
   },
+  {
+    name: 'board_info',
+    description:
+      'Read a KiCad board (.kicad_pcb, read-only). Coordinates are mm, Y up, the outline starting at [0, 0] (the frame pcb_*() use). ' +
+      'summary: size, thickness, copper layers, counts, components (ref, value, footprint, side, position, rotation, height, dissipated power), ' +
+      'nets with pad counts, design-rule check and unrouted connections, current capacity of power nets\' narrowest tracks, BOM. ' +
+      'Other details give one of those sections in full: components, nets (with every pad), drc, bom.',
+    schema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'project-relative .kicad_pcb path' },
+        detail: { type: 'string', enum: ['summary', 'components', 'nets', 'drc', 'bom'], description: 'default: summary' },
+        offset: { type: 'integer', description: 'line to start from, for a list cut at 8000 characters' },
+      },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'schematic_info',
+    description:
+      'Read a KiCad schematic (.kicad_sch, read-only; one sheet, hierarchical sheets are not descended into). ' +
+      'summary: title, counts and the parts, nets and ERC sections, shortened; parts: every part with value, library symbol, footprint and pins; ' +
+      'nets: every net (KiCad\'s board names, e.g. "/SDA") with its ref.pin list; erc: electrical-rule issues.',
+    schema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'project-relative .kicad_sch path' },
+        detail: { type: 'string', enum: ['summary', 'nets', 'erc', 'parts'], description: 'default: summary' },
+        offset: { type: 'integer', description: 'line to start from, for a list cut at 8000 characters' },
+      },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'simulate',
+    description:
+      'Simulate a SPICE netlist (.cir/.sp, its current text) and summarise every analysis: errors and warnings with line numbers, ' +
+      '.op values; per probed trace, .dc/.tran min, max, final and average (time-weighted for .tran) plus values at `at`; ' +
+      '.ac gain at the lowest frequency, peak gain and its frequency, -3 dB frequencies (relative to the peak) and the phase there. ' +
+      'AC gains are dB re 1 V (or 1 A), so they are gains when the input source is AC 1.',
+    schema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'project-relative .cir or .sp path' },
+        probes: { type: 'array', items: { type: 'string' }, description: 'traces, e.g. ["out", "v(X1.int)", "i(V1)"]; a bare name means v(name). Default: node voltages (at most 12)' },
+        at: { type: 'array', items: { type: 'number' }, description: 'sample points: times in s (.tran), sweep values (.dc), frequencies in Hz (.ac)' },
+      },
+      required: ['path'],
+    },
+  },
 ]
 
 // --- helpers -------------------------------------------------------------------
@@ -89,6 +146,7 @@ const norm = (p: unknown) => {
   }
   return out.join('/')
 }
+const VIEW_MAX = 100_000
 const r3 = (x: number) => +x.toFixed(3)
 const box = (b: [number[], number[]] | null) => (b ? `[${b[0].map(r3).join(', ')}]..[${b[1].map(r3).join(', ')}]` : 'empty')
 
@@ -99,7 +157,8 @@ function lineOf(span: Span) {
 const where = (s: Span | null) => (!s ? '' : s.file === active.value ? `L${lineOf(s)}` : `${s.file}:${lineOf(s)}`)
 
 export function report(r: EvalResult | null): string {
-  if (!r) return 'no file is open'
+  // evalNow() also returns null while a netlist is open, which is not "nothing open"
+  if (!r) return active.value ? `${active.value} is not a .scad model; pass a .scad path (or use simulate for a netlist)` : 'no file is open'
   const errs = r.diags.filter(d => d.severity === 'error')
   const warns = r.diags.filter(d => d.severity === 'warning')
   const out = [r.ok
@@ -112,7 +171,7 @@ export function report(r: EvalResult | null): string {
     out.push(`part "${p.name}": bbox ${box(p.bbox)} · size ${size} mm · ${p.bodies} bod${p.bodies === 1 ? 'y' : 'ies'} · ${(p.volume / 1000).toFixed(2)} cm³`)
   }
   for (const c of r.checks) out.push(`check ${c.pass ? '✓' : '✗'} ${c.label}${c.detail ? ` (${c.detail})` : ''}`)
-  for (const e of r.echo.slice(0, 20)) out.push(e)
+  for (const e of r.echo.slice(0, 20)) out.push(e.length > 500 ? `${e.slice(0, 500)}…` : e)
   return out.join('\n')
 }
 
@@ -132,6 +191,7 @@ function outline(nodes: TreeNode[], depth: number, maxDepth: number, out: string
 function switchTo(p: string) {
   if (!p || p === active.value) return
   if (!disk.has(p)) throw new Error(`no such file: ${p}`)
+  if (!isModel(p)) throw new Error(`${p} is not a model${NETLIST.test(p) ? '; use simulate' : ''}`)
   if (dirty.value) throw new Error(`${active.value} has unsaved edits by the user; ask them to save before switching files`)
   open(p)
 }
@@ -141,9 +201,12 @@ async function ensure(path: unknown): Promise<EvalResult | null> {
   return evalNow()
 }
 
+const NETLIST = /\.(cir|sp)$/i
+const KICAD = /\.kicad_(pcb|sch)$/i
+
 function listing(prefix: string) {
-  const all = files.value.filter(f => f.endsWith('.scad') && (!prefix || f.startsWith(prefix + '/')))
-  return all.length ? all.join('\n') : `no .scad files under "${prefix}"`
+  const all = files.value.filter(f => (isModel(f) || NETLIST.test(f) || KICAD.test(f)) && (!prefix || f.startsWith(prefix + '/')))
+  return all.length ? all.map(f => (KICAD.test(f) ? `${f} (KiCad, read-only)` : f)).join('\n') : `no design files under "${prefix}"`
 }
 
 // --- the tools -----------------------------------------------------------------
@@ -151,6 +214,10 @@ function listing(prefix: string) {
 async function edit(input: Record<string, any>): Promise<ToolOutput> {
   const path = norm(input.path)
   const cmd = input.command
+  if (KICAD.test(path)) {
+    const tool = /pcb$/i.test(path) ? 'board_info' : 'schematic_info'
+    return { text: `${path} is a KiCad file: read-only here (edit it in KiCad) and a huge s-expression; use ${tool} to read it`, isError: true }
+  }
   const current = path ? fileText(path) : undefined
   if (cmd === 'view') {
     if (current === undefined) return { text: listing(path) }
@@ -159,9 +226,13 @@ async function edit(input: Record<string, any>): Promise<ToolOutput> {
     const first = Math.max(1, Number(a) || 1)
     const last = b === -1 || b === undefined ? lines.length : Math.min(Number(b), lines.length)
     if (first > last) return { text: `view_range [${a}, ${b}] is outside ${path} (${lines.length} lines)`, isError: true }
-    return { text: lines.slice(first - 1, last).map((l, i) => `${String(i + first).padStart(5)}\t${l}`).join('\n') }
+    const text = lines.slice(first - 1, last).map((l, i) => `${String(i + first).padStart(5)}\t${l}`).join('\n')
+    // the result is resent with every later request, so one huge file must not overflow the chat
+    if (text.length <= VIEW_MAX) return { text }
+    const at = first + text.slice(0, VIEW_MAX).split('\n').length - 1
+    return { text: `${text.slice(0, VIEW_MAX)}\n… cut at ${VIEW_MAX} characters, in line ${at} of ${lines.length}; use view_range to see more` }
   }
-  if (!path.endsWith('.scad')) return { text: 'only .scad files can be written', isError: true }
+  if (!isModel(path) && !NETLIST.test(path)) return { text: 'only .scad models and .cir/.sp netlists can be written', isError: true }
   let next: string
   let span: { span: Span; text: string } | undefined
   if (cmd === 'create') {
@@ -190,15 +261,264 @@ async function edit(input: Record<string, any>): Promise<ToolOutput> {
     return { text: `unknown command ${cmd}`, isError: true }
   }
   await applyFile(path, next, span)
-  // evaluate the file that was just written, so its errors come back (switching only if that's safe)
+  const done = `${cmd === 'create' ? 'created' : 'edited'} ${path}\n\n`
+  // show the file that was just written (switching only if that's safe), and evaluate it so its errors come back
   if (path !== active.value && !dirty.value) open(path)
-  const r = await evalNow()
-  return { text: `${cmd === 'create' ? 'created' : 'edited'} ${path}\n\n${report(r)}` }
+  if (NETLIST.test(path)) return { text: done + simSummary(path, next) }
+  // the user's unsaved edits kept another file open: evaluating now would report that file, not this one
+  if (path !== active.value) return { text: `${done}saved, not evaluated: ${active.value} is open with unsaved edits; ask the user to save it, then call status with path "${path}"` }
+  return { text: done + report(await evalNow()) }
+}
+
+// --- electronics -------------------------------------------------------------------
+
+const OUT_MAX = 8000
+/** Join lines from `offset` up to OUT_MAX characters; `narrow` says how to see the rest, or, when
+ *  empty, the offset to page on with (a single detail is already as narrow as it gets). */
+function bounded(lines: string[], narrow: string, offset = 0) {
+  if (offset && offset >= lines.length) return `offset ${offset} is past the end (${lines.length} lines)`
+  const text = lines.slice(offset).join('\n')
+  if (text.length <= OUT_MAX) return text
+  const cut = text.lastIndexOf('\n', OUT_MAX)
+  const kept = text.slice(0, cut > 0 ? cut : OUT_MAX)
+  return `${kept}\n… cut at ${OUT_MAX} characters; ${narrow || `pass offset ${offset + kept.split('\n').length} for the rest`}`
+}
+const offsetOf = (input: Record<string, any>) => Math.max(0, Math.floor(Number(input.offset)) || 0)
+const list = <T,>(items: T[], max: number, line: (x: T) => string, more: string) =>
+  [...items.slice(0, max).map(line), ...(items.length > max ? [`  … ${items.length - max} more; ${more}`] : [])]
+const mm = (x: number) => String(+x.toFixed(2))
+const count = (k: number, what: string) => `${k} ${what}${k === 1 ? '' : 's'}`
+const pt = (p: number[]) => `[${p.map(mm).join(', ')}]`
+// the rails a board's power flows on: "+5V", "GND", "VBUS", "/VIN" …
+const POWER_NET = /^[+-]|^\/?(v(cc|dd|ee|ss|in|bat|bus|sys|out|\d)|gnd|pwr|power)/i
+
+function doc(map: Map<string, string>, path: string, ext: string) {
+  const src = map.get(path)
+  if (src !== undefined) return src
+  const all = [...map.keys()]
+  throw new Error(`no ${ext} file ${path}. ${all.length ? `Files:\n${all.join('\n')}` : `The project has no ${ext} files.`}`)
+}
+
+/** DRC limits: the fab defaults, tightened or loosened by what the board file itself states. */
+const rulesOf = (b: Board): Rules => ({ ...DEFAULT_RULES, ...boardRules(b) })
+
+function boardInfo(input: Record<string, any>): ToolOutput {
+  const path = norm(input.path)
+  const b = board(doc(boards, path, '.kicad_pcb'))
+  const detail = String(input.detail || 'summary'), all = detail === 'summary'
+  if (!['summary', 'components', 'nets', 'drc', 'bom'].includes(detail)) return { text: `unknown detail ${detail}`, isError: true }
+  const cap = (n: number) => (all ? n : Infinity), more = (d: string) => `board_info detail "${d}" lists all`
+  const out: string[] = []
+  const top = b.components.filter(c => c.side === 'top').length
+  out.push(
+    `${path}: ${mm(b.size[0])} × ${mm(b.size[1])} mm, ${mm(b.thickness)} mm thick, ${b.copperLayers.length} copper layers (${b.copperLayers.join(', ')})`,
+    `${count(b.components.length, 'component')} (${top} top, ${b.components.length - top} bottom), ${count(b.pads.length, 'pad')}, ${count(b.tracks.length, 'track')}, ${count(b.vias.length, 'via')}, ` +
+      `${count(b.zones.filter(z => !z.keepout).length, 'zone')}, ${count(b.holes.length, 'hole')}, ${count(b.nets.length, 'net')}`,
+    ...b.warnings.slice(0, 10).map(w => `warning: ${w}`),
+  )
+  if (all || detail === 'components') {
+    const watts = b.components.reduce((s, c) => s + (c.power ?? 0), 0)
+    out.push('', `# Components (ref value footprint side at rot height power)${watts ? ` · ${eng(watts, 'W')} dissipated in total` : ''}`)
+    out.push(...list(b.components, cap(60), c =>
+      `${c.ref} ${c.value} ${c.footprint} ${c.side}${c.tht ? ' THT' : ''} at ${pt(c.at)} ${mm(c.rot)}° h ${mm(c.height)} mm${c.power !== undefined ? ` ${eng(c.power, 'W')}` : ''}`,
+    more('components')))
+  }
+  if (all || detail === 'nets') {
+    const pads = new Map<string, string[]>()
+    for (const p of b.pads) if (p.net) (pads.get(p.net) ?? pads.set(p.net, []).get(p.net)!).push(`${p.ref}.${p.number}`)
+    out.push('', '# Nets')
+    out.push(...list(b.nets, cap(40), n => {
+      const l = [...new Set(pads.get(n) ?? [])]
+      return `${n}: ${count(l.length, 'pad')}${all ? '' : ` (${l.join(' ')})`}`
+    }, more('nets')))
+  }
+  if (all || detail === 'drc') {
+    const rules = rulesOf(b), v = drc(b, rules), conn = connectivity(b)
+    const errs = v.filter(x => x.severity === 'error').length
+    out.push('', `# DRC: ${count(errs, 'error')}, ${count(v.length - errs, 'warning')}`,
+      `rules (mm): track ${rules.minTrack}, clearance ${rules.minClearance}, annular ring ${rules.minAnnular}, drill ${rules.minDrill}, copper to edge ${rules.edgeClearance}, hole to hole ${rules.holeToHole}`,
+      conn.unrouted.length ? `${conn.unrouted.length} unrouted connection(s) on ${[...new Set(conn.unrouted.map(u => u.net))].join(', ')}` : 'connectivity: every net is fully routed')
+    const sorted = [...v].sort((a, c) => (a.severity === c.severity ? 0 : a.severity === 'error' ? -1 : 1))
+    out.push(...list(sorted, cap(25), x => `${x.severity} ${x.rule}${x.layer ? ` ${x.layer}` : ''} at ${pt(x.at)}: ${x.message}`, more('drc')))
+    const caps = traceCapacity(b).filter(t => POWER_NET.test(t.net))
+    if (caps.length) {
+      out.push('', '# Power-net track capacity (narrowest track, IPC-2221, 10 °C rise, 1 oz; zones carry more)')
+      out.push(...caps.map(t => `${t.net}: ${mm(t.width)} mm on ${t.layer} carries ${eng(t.amps, 'A')}`))
+    }
+  }
+  if (all || detail === 'bom') {
+    // "${REFERENCE}" and the like are KiCad text variables on silkscreen texts, not part data
+    const fields = (f: Record<string, string>) => Object.fromEntries(Object.entries(f).filter(([, v]) => !v.includes('${')))
+    const lines = bom(b.components.map(c => ({ ref: c.ref, value: c.value, footprint: c.footprint, dnp: c.dnp, inBom: c.inBom, fields: fields(c.fields) })))
+    out.push('', `# BOM: ${lines.length} lines, ${lines.reduce((s, l) => s + l.qty, 0)} parts`)
+    out.push(...list(lines, cap(30), l => {
+      const f = Object.entries(l.fields).map(([k, v]) => `${k}=${v}`).join(' ')
+      return `${l.qty}× ${l.refs.join(', ')}  ${l.value}  ${l.footprint}${f ? `  ${f}` : ''}`
+    }, more('bom')))
+  }
+  return { text: bounded(out, all ? 'ask for one detail ("components", "nets", "drc", "bom")' : '', offsetOf(input)) }
+}
+
+function schematicInfo(input: Record<string, any>): ToolOutput {
+  const path = norm(input.path)
+  const s = parseSchematic(doc(schematics, path, '.kicad_sch'))
+  const detail = String(input.detail || 'summary'), all = detail === 'summary'
+  if (!['summary', 'nets', 'erc', 'parts'].includes(detail)) return { text: `unknown detail ${detail}`, isError: true }
+  const nets = netlist(s), issues = erc(s, nets)
+  const cap = (n: number) => (all ? n : Infinity), more = (d: string) => `schematic_info detail "${d}" lists all`
+  // a multi-unit part is one symbol per unit; list it once with every unit's pins
+  const parts = new Map<string, typeof s.symbols>()
+  for (const sym of s.symbols) if (!sym.power) (parts.get(sym.ref) ?? parts.set(sym.ref, []).get(sym.ref)!).push(sym)
+  const errs = issues.filter(i => i.severity === 'error').length
+  const out = [
+    `${path}${s.title ? ` "${s.title}"` : ''}: ${count(parts.size, 'part')}, ${count(nets.length, 'net')}, ERC ${count(errs, 'error')}, ${count(issues.length - errs, 'warning')}` +
+      (s.sheets.length ? `; ${s.sheets.length} hierarchical sheet(s) not read: ${s.sheets.map(x => x.file).join(', ')}` : ''),
+    ...s.warnings.slice(0, 10).map(w => `warning: ${w}`),
+  ]
+  if (all || detail === 'parts') {
+    out.push('', '# Parts (ref value symbol footprint: pins)')
+    out.push(...list([...parts.values()], cap(60), syms => {
+      const p = syms[0], pins = syms.flatMap(x => x.pins).map(q => (q.name && q.name !== '~' && q.name !== q.number ? `${q.number} ${q.name}` : q.number))
+      const flags = [!p.inBom && 'not in BOM', !p.onBoard && 'not on board', p.dnp && 'DNP'].filter(Boolean)
+      return `${p.ref} ${p.value} ${p.libId} ${p.footprint || '(no footprint)'}${flags.length ? ` [${flags.join(', ')}]` : ''}${all ? '' : `: ${pins.join(', ')}`}`
+    }, more('parts')))
+  }
+  if (all || detail === 'nets') {
+    out.push('', '# Nets')
+    out.push(...list(nets, cap(50), n => `${n.name}: ${n.pins.map(p => `${p.ref}.${p.pin}`).join(' ') || '(no pins)'}`, more('nets')))
+  }
+  if (all || detail === 'erc') {
+    out.push('', `# ERC`)
+    out.push(...(issues.length ? list(issues, cap(25), i => `${i.severity}${i.at ? ` at ${pt(i.at)}` : ''}: ${i.message}`, more('erc')) : ['no issues']))
+  }
+  return { text: bounded(out, all ? 'ask for one detail ("parts", "nets", "erc")' : '', offsetOf(input)) }
+}
+
+const SIM_MAX_MS = 10_000
+
+/** Simulate a netlist and summarise it in a few lines per analysis. */
+export function simSummary(path: string, src: string, probes?: unknown, at?: unknown): string {
+  const line = (p: Problem) => (p.span ? `L${src.slice(0, p.span.start).split('\n').length}: ` : '')
+  const n = parseNetlist(src)
+  const t0 = performance.now()
+  // simulate() never yields, so a slow circuit would hang the page: give up after a while
+  const r = n.errors.length ? null : simulate(n, { maxPoints: 2000, shouldStop: () => performance.now() - t0 > SIM_MAX_MS })
+  const errors = r ? r.errors : n.errors, warnings = [...n.warnings, ...(r?.warnings ?? [])]
+  const out = [`${path}${n.title ? ` "${n.title}"` : ''}${r ? `: simulated in ${r.ms.toFixed(0)} ms` : ': not simulated'}`]
+  out.push(...list(errors, 20, p => `error ${line(p)}${p.message}`, 'fix these first'))
+  out.push(...list(warnings, 10, p => `warning ${line(p)}${p.message}`, 'see the editor'))
+  const xs = Array.isArray(at) ? at.map(Number).filter(Number.isFinite) : []
+  for (const res of r?.results ?? []) out.push('', ...analysis(res, Array.isArray(probes) ? probes.map(String) : [], xs))
+  return bounded(out, 'pass fewer probes or at points')
+}
+
+/** "out" → "v(out)"; matched case-insensitively against the traces. */
+function pick<T extends { name: string; unit: string }>(traces: T[], probes: string[]): { use: T[]; notes: string[] } {
+  if (!probes.length) {
+    // the circuit's own nodes; subcircuit internals ("X1.int") only when asked for
+    const v = traces.filter(t => t.unit === 'V'), top = v.filter(t => !t.name.includes('.'))
+    const skipped = v.length - Math.min(top.length, 12)
+    return { use: top.slice(0, 12), notes: skipped ? [`(${skipped} more node voltages, e.g. ${v.find(t => !top.slice(0, 12).includes(t))!.name}; pass probes)`] : [] }
+  }
+  const use: T[] = [], missing: string[] = []
+  for (const p of probes) {
+    const want = (/^[a-z]\(.*\)$/i.test(p) ? p : `v(${p})`).toLowerCase()
+    const t = traces.find(x => x.name.toLowerCase() === want)
+    if (t) use.push(t)
+    else missing.push(p)
+  }
+  return { use, notes: missing.length ? [`no trace ${missing.join(', ')}; traces: ${traces.map(t => t.name).join(' ')}`] : [] }
+}
+
+/** Linear interpolation at x on a monotonic (either direction) axis; null outside it. */
+function interp(xs: Float64Array, ys: ArrayLike<number>, x: number): number | null {
+  for (let i = 0; i + 1 < xs.length; i++) {
+    const a = xs[i], b = xs[i + 1]
+    if ((x - a) * (x - b) > 0) continue
+    return a === b ? ys[i] : ys[i] + (ys[i + 1] - ys[i]) * (x - a) / (b - a)
+  }
+  return xs.length === 1 && xs[0] === x ? ys[0] : null
+}
+
+function analysis(res: SimResult, probes: string[], at: number[]): string[] {
+  if (res.kind === 'op') {
+    const { use, notes } = probes.length ? pick(res.values, probes) : { use: res.values, notes: [] }
+    return ['# .op', ...list(use, 60, v => `${v.name} = ${eng(v.value, v.unit)}`, 'pass probes'), ...notes]
+  }
+  if (res.kind === 'ac') {
+    const f = res.freq, { use, notes } = pick(res.traces, probes)
+    const out = [`# .ac ${eng(f[0], 'Hz')} to ${eng(f[f.length - 1], 'Hz')}, ${f.length} points`]
+    for (const t of use) {
+      const db = Float64Array.from(t.re, (re, i) => 20 * Math.log10(Math.hypot(re, t.im[i]) || 1e-300))
+      // unwrapped, so interpolating between two samples never crosses ±180°
+      const ph = new Float64Array(f.length)
+      for (let i = 0; i < f.length; i++) {
+        const raw = Math.atan2(t.im[i], t.re[i]) * 180 / Math.PI
+        ph[i] = i ? raw + 360 * Math.round((ph[i - 1] - raw) / 360) : raw
+      }
+      // a lin sweep may start at 0 Hz, which has no log: it shares the next point's position
+      const f1 = f.find(x => x > 0) ?? 1, lf = Float64Array.from(f, x => Math.log10(Math.max(x, f1)))
+      let k = 0
+      for (let i = 1; i < f.length; i++) if (db[i] > db[k]) k = i
+      const ref = db[k] - 3
+      // log-frequency interpolation of where the gain crosses peak − 3 dB
+      const cross = (i: number, j: number) => {
+        const x = lf[i] + (lf[j] - lf[i]) * (ref - db[i]) / (db[j] - db[i])
+        return { f: 10 ** x, ph: interp(lf, ph, x)! }
+      }
+      let hi: ReturnType<typeof cross> | null = null, lo: ReturnType<typeof cross> | null = null
+      for (let i = k; i + 1 < f.length && !hi; i++) if (db[i + 1] < ref) hi = cross(i, i + 1)
+      for (let i = k; i > 0 && !lo; i--) if (db[i - 1] < ref) lo = cross(i, i - 1)
+      const deg = (x: number) => `${+x.toFixed(1)}°`
+      const parts = [`${t.name}: ${+db[0].toFixed(2)} dB at ${eng(f[0], 'Hz')}`, `peak ${+db[k].toFixed(2)} dB at ${eng(f[k], 'Hz')}`]
+      if (lo) parts.push(`-3 dB (low) at ${eng(lo.f, 'Hz')}, phase ${deg(lo.ph)}`)
+      if (hi) parts.push(`-3 dB (high) at ${eng(hi.f, 'Hz')}, phase ${deg(hi.ph)}`)
+      if (!lo && !hi) parts.push('no -3 dB point in the sweep')
+      for (const x of at) {
+        const g = x > 0 ? interp(lf, db, Math.log10(x)) : null
+        parts.push(g === null ? `${eng(x, 'Hz')} outside the sweep` : `@${eng(x, 'Hz')} ${+g.toFixed(2)} dB ${deg(interp(lf, ph, Math.log10(x))!)}`)
+      }
+      out.push(parts.join(' · '))
+    }
+    return [...out, ...notes]
+  }
+  const xs = res.kind === 'dc' ? res.sweep.values : res.time
+  const xu = res.kind === 'dc' ? res.sweep.unit : 's'
+  const { use, notes } = pick(res.traces, probes)
+  // ponytail: a transient is decimated to 2000 stored points, so a spike narrower than a step can hide from min/max
+  const out = [res.kind === 'dc'
+    ? `# .dc ${res.sweep.name} ${eng(xs[0], xu)} to ${eng(xs[xs.length - 1], xu)}, ${xs.length} points`
+    : `# .tran 0 to ${eng(xs[xs.length - 1], 's')}, ${xs.length} points`]
+  for (const t of use) {
+    const y = t.values
+    let min = Infinity, max = -Infinity, area = 0
+    for (let i = 0; i < y.length; i++) {
+      min = Math.min(min, y[i]); max = Math.max(max, y[i])
+      if (i) area += (y[i] + y[i - 1]) / 2 * (xs[i] - xs[i - 1])
+    }
+    const span = xs[xs.length - 1] - xs[0]
+    const avg = span ? area / span : y[0]
+    const parts = [`${t.name}: min ${eng(min, t.unit)}`, `max ${eng(max, t.unit)}`, `final ${eng(y[y.length - 1], t.unit)}`, `avg ${eng(avg, t.unit)}`]
+    for (const x of at) {
+      const v = interp(xs, y, x)
+      parts.push(v === null ? `${eng(x, xu)} outside the ${res.kind === 'dc' ? 'sweep' : 'run'}` : `@${eng(x, xu)} ${eng(v, t.unit)}`)
+    }
+    out.push(parts.join(' · '))
+  }
+  return [...out, ...notes]
 }
 
 export async function runTool(name: string, input: Record<string, any>): Promise<ToolOutput> {
   try {
     if (name === EDIT) return await edit(input)
+    if (name === 'board_info') return boardInfo(input)
+    if (name === 'schematic_info') return schematicInfo(input)
+    if (name === 'simulate') {
+      const path = norm(input.path), src = path ? fileText(path) : undefined
+      if (!NETLIST.test(path)) return { text: `${path || '(no path)'} is not a .cir/.sp netlist`, isError: true }
+      if (src === undefined) return { text: `no such file: ${path}`, isError: true }
+      return { text: simSummary(path, src, input.probes, input.at) }
+    }
     if (name === 'status') return { text: report(await ensure(input.path)) }
     if (name === 'export_stl') {
       await ensure(input.path)

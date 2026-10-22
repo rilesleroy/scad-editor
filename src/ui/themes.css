@@ -1,0 +1,173 @@
+/* Theme effects and motion. html[data-theme] picks colours (themes.ts), html[data-fx] adds a
+   theme's own layer (sonar console, Liquid Glass), html[data-scheme] = light | dark, and
+   html[data-motion] = full | reduced | off scales the animation. */
+
+/* --- motion ------------------------------------------------------------------------------ */
+@keyframes area-in { from { opacity: 0; transform: scale(0.985); } }
+@keyframes pop { from { opacity: 0; transform: translateY(-6px) scale(0.98); } }
+@keyframes fade { from { opacity: 0; } }
+@keyframes rise { from { opacity: 0; transform: translate(-50%, 10px); } }
+@keyframes slide-in { from { opacity: 0; transform: translateY(6px); } }
+@keyframes pulse { 50% { opacity: 0.35; transform: scale(0.85); } }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+[data-motion=full] .area { animation: area-in 0.28s var(--ease) both; }
+[data-motion=full] .quick { animation: pop 0.18s var(--ease) both; }
+[data-motion=full] .modal-bg { animation: fade 0.15s ease-out both; }
+[data-motion=full] .menu { animation: pop 0.14s var(--ease) both; transform-origin: top right; }
+[data-motion=full] .toast { animation: rise 0.25s var(--ease) both; }
+[data-motion=full] .msg, [data-motion=full] .tool, [data-motion=full] .voice-line { animation: slide-in 0.22s var(--ease) both; }
+[data-motion=full] .status-dot.busy, [data-motion=full] .voice-dot.listening { animation: pulse 1.2s ease-in-out infinite; }
+[data-motion=full] button { transition: transform 0.08s ease-out, background-color 0.15s, border-color 0.15s, color 0.15s, box-shadow 0.2s; }
+[data-motion=full] button:active:not(:disabled) { transform: scale(0.96); }
+[data-motion=full] .file-row, [data-motion=full] .tree .row, [data-motion=full] .quick-row, [data-motion=full] .workspaces button { transition: background-color 0.12s, color 0.12s; }
+[data-motion=reduced] .area, [data-motion=reduced] .quick, [data-motion=reduced] .toast { animation: fade 0.12s ease-out both; }
+[data-motion=off] *, [data-motion=off] *::before, [data-motion=off] *::after { animation: none !important; transition: none !important; }
+
+/* switching themes: colours cross-fade (or the new theme spreads from the click, see setTheme) */
+.theme-fade *, .theme-fade *::before, .theme-fade *::after {
+  transition: background-color 0.45s ease, color 0.45s ease, border-color 0.45s ease, box-shadow 0.45s ease !important;
+}
+::view-transition-old(root), ::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
+::view-transition-new(root) { z-index: 2; }
+
+/* --- Aquatic: a Cold War sonar console ---------------------------------------------------------
+   Phosphor on black glass behind a scanline mask, stencilled caps, square bezels, lit pushbuttons.
+   The 3D view is the scope: range rings, bearing lines and a rotating sweep behind the model. */
+@keyframes sweep { to { transform: rotate(360deg); } }
+@keyframes blink { 50% { opacity: 0; } }
+[data-fx=sonar] #app { background: radial-gradient(ellipse at 50% 40%, #07120a, #010302 75%) fixed; }
+[data-fx=sonar] .shell { text-shadow: 0 0 3px #3dff7a33; } /* phosphor bloom */
+/* the screen glass: scanlines and a vignette over everything, clicks pass through */
+[data-fx=sonar] .shell::after {
+  content: ''; position: fixed; inset: 0; z-index: 60; pointer-events: none;
+  background: repeating-linear-gradient(to bottom, transparent 0 2px, #0000002e 2px 3px), radial-gradient(ellipse at 50% 50%, transparent 62%, #00000099 100%);
+}
+[data-fx=sonar] .brand, [data-fx=sonar] .workspaces button, [data-fx=sonar] h3, [data-fx=sonar] h4, [data-fx=sonar] th,
+[data-fx=sonar] .tabs button, [data-fx=sonar] .area-type select, [data-fx=sonar] .statusbar { text-transform: uppercase; letter-spacing: 0.08em; }
+[data-fx=sonar] .brand { color: var(--accent); text-shadow: 0 0 8px #3dff7a99; }
+[data-fx=sonar] .brand::after { content: '▮'; margin-left: 3px; }
+[data-motion=full][data-fx=sonar] .brand::after { animation: blink 1.1s steps(1) infinite; }
+[data-fx=sonar] .topbar, [data-fx=sonar] .statusbar { background: linear-gradient(#0f1d13, #070e09); border-color: #1d3d24; }
+[data-fx=sonar] .statusbar { color: var(--warn); }
+[data-fx=sonar] .area { border-color: #1d3d24; box-shadow: inset 0 0 0 1px #000, inset 0 0 28px #000c; }
+[data-fx=sonar] .area-head { background: linear-gradient(#12231a, #091209); border-bottom-color: #1d3d24; }
+[data-fx=sonar] .area-icon { text-shadow: 0 0 6px #3dff7a; }
+/* pushbuttons: a bevelled cap that lights up when engaged */
+[data-fx=sonar] button { background: linear-gradient(#13261a, #08120b); border-color: #24492c; box-shadow: inset 0 1px 0 #2c5a35, inset 0 -1px 0 #000; letter-spacing: 0.04em; }
+[data-fx=sonar] button:hover:not(:disabled) { color: #d6ffe0; }
+[data-fx=sonar] button.on, [data-fx=sonar] .workspaces button.on, [data-fx=sonar] .seg button.on {
+  color: var(--accent); border-color: var(--accent); background: #0e2914; box-shadow: 0 0 10px #3dff7a4d, inset 0 0 8px #3dff7a29; text-shadow: 0 0 6px #3dff7a;
+}
+[data-fx=sonar] button.primary { color: var(--warn); border-color: var(--warn); box-shadow: 0 0 8px #ffb0003d, inset 0 0 6px #ffb00024; }
+[data-fx=sonar] :focus-visible { outline-color: var(--warn); }
+[data-fx=sonar] .status-dot { box-shadow: 0 0 6px var(--ok); }
+[data-fx=sonar] .status-dot.bad { box-shadow: 0 0 8px var(--bad); }
+[data-fx=sonar] .status-dot.busy { box-shadow: 0 0 8px var(--warn); }
+[data-fx=sonar] * { scrollbar-color: #24492c transparent; }
+[data-fx=sonar] .viewport { overflow: hidden; }
+[data-fx=sonar] .viewport::before {
+  content: ''; position: absolute; inset: 0; z-index: 0; pointer-events: none;
+  background:
+    linear-gradient(#2f8f4540, #2f8f4540) 50% 0 / 1px 100% no-repeat,
+    linear-gradient(#2f8f4540, #2f8f4540) 0 50% / 100% 1px no-repeat,
+    repeating-radial-gradient(circle at 50% 50%, transparent 0 calc(11vmin - 1px), #2f8f4538 calc(11vmin - 1px) 11vmin);
+}
+/* the sweep: a beam with a fading trail, turning clockwise */
+[data-fx=sonar] .viewport::after {
+  content: ''; position: absolute; z-index: 0; pointer-events: none; display: none;
+  left: 50%; top: 50%; width: 300vmax; height: 300vmax; margin: -150vmax 0 0 -150vmax;
+  background: conic-gradient(transparent 0deg 285deg, #3dff7a0f 320deg, #3dff7a3d 358deg, #9dffb099 359.6deg, transparent 360deg);
+}
+[data-motion=full][data-fx=sonar] .viewport::after { display: block; animation: sweep 7s linear infinite; }
+
+/* --- Liquid Glass (macOS 26 / iOS 26) ----------------------------------------------------------
+   Clear material over a quiet wallpaper: each surface blurs and saturates what's behind it, has a
+   bright rim, catches a specular highlight where the pointer is (--gx/--gy, themes.ts), and the
+   bars float as capsules. Corners are concentric; controls are capsules; presses spring. */
+@keyframes glass-pop { from { opacity: 0; transform: scale(0.94); } 70% { opacity: 1; transform: scale(1.01); } }
+[data-fx=glass] #app {
+  background: radial-gradient(90% 70% at 10% 0%, #ffffffd9, transparent 62%) fixed, radial-gradient(80% 70% at 100% 100%, #b4c0d2, transparent 70%) fixed,
+    linear-gradient(160deg, #f1f4f8, #d5dce7) fixed;
+}
+[data-fx=glass][data-scheme=dark] #app {
+  background: radial-gradient(90% 70% at 10% 0%, #2a3241, transparent 62%) fixed, radial-gradient(80% 70% at 100% 100%, #161c29, transparent 70%) fixed,
+    linear-gradient(160deg, #15181e, #07080b) fixed;
+}
+[data-fx=glass] :is(.area, .topbar, .statusbar, .menu, .quick, .toast, .toolbar, .sidebar, .pcb-tip, .sch-tip, .circuit-tip, .heat-legend, .cm-tooltip) {
+  background: radial-gradient(360px circle at var(--gx, -50vw) var(--gy, -50vh), var(--glass-spec), transparent 60%) fixed, var(--panel);
+  border: none; box-shadow: var(--glass-rim), var(--glass-drop);
+  backdrop-filter: var(--blur); -webkit-backdrop-filter: var(--blur);
+}
+[data-fx=glass] :is(.menu, .quick, .toast, .cm-tooltip) { box-shadow: var(--glass-rim), var(--shadow); }
+[data-fx=glass] .topbar { margin: 8px 10px 2px; height: 44px; padding: 0 8px 0 18px; border-radius: 22px; }
+[data-fx=glass] .statusbar { margin: 2px 10px 8px; height: 26px; padding: 0 14px; border-radius: 13px; }
+[data-fx=glass] .areas { margin: 2px 6px; }
+[data-fx=glass] .area-slot { padding: 4px; }
+[data-fx=glass] .area { border-radius: 22px; }
+[data-fx=glass] .area-head { background: transparent; border-bottom: 0.5px solid var(--line); min-height: 34px; padding: 4px 10px; }
+[data-fx=glass] .area.is-max { box-shadow: var(--glass-rim), 0 0 0 2px var(--accent), var(--glass-drop); }
+[data-fx=glass] .menu, [data-fx=glass] .quick { border-radius: 16px; }
+[data-fx=glass] .toast { border-radius: 999px; }
+[data-fx=glass] .toolbar { border-radius: 16px; }
+/* controls: capsules of thinner glass; :where() keeps them at button weight so classed buttons win */
+:where([data-fx=glass]) :where(button, .popover summary) {
+  border: none; border-radius: 999px; padding: 3px 12px; background: var(--button); box-shadow: var(--glass-rim);
+}
+:where([data-fx=glass]) :where(button, .popover summary):hover:not(:disabled) { background: var(--hover); }
+[data-fx=glass] button.on { color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, var(--button)); }
+[data-fx=glass] button.primary { background: var(--accent); color: var(--on-accent); }
+[data-fx=glass] button.link { background: none; box-shadow: none; padding: 0; border-radius: 4px; }
+[data-fx=glass] .toolbar button { padding: 0; border-radius: 10px; }
+/* segmented controls and the workspace switcher: a track with a raised glass pill */
+[data-fx=glass] :is(.workspaces, .seg) { background: var(--card); border-radius: 999px; padding: 3px; gap: 2px; box-shadow: inset 0 0 0 0.5px var(--line); }
+[data-fx=glass] :is(.workspaces, .seg) button { background: transparent; box-shadow: none; border-radius: 999px; margin: 0; color: var(--dim); }
+[data-fx=glass] :is(.workspaces, .seg) button.on { background: var(--glass-pill); color: var(--text); box-shadow: var(--glass-rim), 0 2px 8px #0000001f; }
+[data-fx=glass] :is(input:not([type=checkbox], [type=radio], [type=range]), select, textarea) {
+  border: none; border-radius: 10px; box-shadow: inset 0 0 0 0.5px var(--line), inset 0 1px 2px #0000000f;
+}
+[data-fx=glass] .viewport { background: radial-gradient(110% 80% at 50% 0%, var(--glass-spec), transparent 70%); }
+[data-fx=glass] .cm-gutters { backdrop-filter: none; }
+[data-fx=glass] * { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--text) 25%, transparent) transparent; }
+[data-motion=full][data-fx=glass] button { transition: transform 0.35s var(--ease), background-color 0.2s, box-shadow 0.2s, color 0.2s; }
+[data-motion=full][data-fx=glass] button:active:not(:disabled) { transform: scale(0.94); }
+[data-motion=full][data-fx=glass] :is(.menu, .quick) { animation: glass-pop 0.34s var(--ease) both; }
+
+/* --- CAD programs ------------------------------------------------------------------------------- */
+/* Blender: flat, dense, orange accents, blue for what's on */
+[data-theme=blender] .areas { padding: 2px; }
+[data-theme=blender] .area { border-radius: 6px; border-color: #161616; }
+[data-theme=blender] .area-head { background: #2b2b2b; }
+[data-theme=blender] .workspaces button.on, [data-theme=blender] button.on { background: #4772b3; color: #fff; border-color: #4772b3; }
+[data-theme=blender] .viewport { background: linear-gradient(#3d3d3d, #262626); }
+/* Fusion 360: white toolbar over the canvas, blue for active tools */
+[data-theme=fusion] .topbar { background: #ffffff; box-shadow: 0 1px 0 #d6d6d6, 0 2px 8px #0000000f; }
+[data-theme=fusion] .workspaces button.on { background: transparent; color: var(--accent); border-color: transparent; box-shadow: inset 0 -2px 0 var(--accent); border-radius: 0; }
+[data-theme=fusion] button.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+/* SolidWorks: bevelled grey CommandManager with tabs */
+[data-theme=solidworks] .topbar, [data-theme=solidworks] .area-head { background: linear-gradient(#fdfdfd, #e2e2e2); }
+[data-theme=solidworks] button { background: linear-gradient(#ffffff, #e8e8e8); }
+[data-theme=solidworks] .workspaces button.on { background: #ffffff; color: var(--text); border-color: #c4c4c4 #c4c4c4 var(--accent); border-bottom-width: 2px; }
+[data-theme=solidworks] button.on { background: #dbe8fa; color: #12396b; border-color: #7aa5e0; }
+/* Onshape: flat white, hairlines, blue tint for what's on */
+[data-theme=onshape] .topbar { background: #ffffff; }
+[data-theme=onshape] .area { box-shadow: 0 1px 2px #0000000d; }
+[data-theme=onshape] .workspaces button.on, [data-theme=onshape] button.on { background: var(--active); color: var(--accent); border-color: transparent; }
+/* FreeCAD: Qt Fusion style gradients */
+[data-theme=freecad] .topbar, [data-theme=freecad] .area-head { background: linear-gradient(#f3f3f3, #dadada); }
+[data-theme=freecad] button { background: linear-gradient(#fcfcfc, #e4e4e4); border-color: #a9a9a9; }
+[data-theme=freecad] .workspaces button.on, [data-theme=freecad] button.on { background: linear-gradient(#d6e8f7, #b8d6ef); color: #0b3c63; border-color: #308cc6; }
+/* AutoCAD: dark ribbon, blue for what's on */
+[data-theme=autocad] .area { border-color: #20252d; }
+[data-theme=autocad] .workspaces button.on, [data-theme=autocad] button.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+/* KiCad: the schematic stays on KiCad's light paper even in the dark chrome */
+[data-theme=kicad] .sch-wrap { color-scheme: light; }
+[data-theme=kicad] .workspaces button.on, [data-theme=kicad] button.on { background: var(--active); color: #fff; border-color: var(--accent); }
+/* FreeCAD's 3D view is dark indigo under a light UI: text drawn straight on it goes light */
+[data-theme=freecad] .view-stats { color: #dcdcf5; }
+
+/* --- model looks (viewport.ts LOOKS) ------------------------------------------------------------ */
+/* phosphor: the vector lines bloom like a CRT trace; a filter on the canvas, no post-processing pass */
+.viewport canvas[data-look=phosphor] {
+  filter: drop-shadow(0 0 1px var(--accent)) drop-shadow(0 0 5px color-mix(in srgb, var(--accent) 45%, transparent));
+}

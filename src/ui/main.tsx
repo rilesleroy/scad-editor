@@ -1,5 +1,7 @@
-import { signal } from '@preact/signals'
+import { effect, signal, type Signal } from '@preact/signals'
 import { render } from 'preact'
+import { createPortal } from 'preact/compat'
+import { Color } from 'three'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks'
 import type { Diag, Expr, Span, Stmt } from '../lang/ast'
 import { findDef } from '../lang/defs'
@@ -7,18 +9,54 @@ import { extractParams, formatParam, type Param } from '../lang/params'
 import { parse } from '../lang/parser'
 import type { TreeNode } from '../kernel/run'
 import { MAC, createEditor } from './editor'
-import { Chat } from './chat'
+import { Chat, KeysDialog, keysOpen } from './chat'
+import { VoiceArea, VoiceHeader, startCall } from './voice'
 import { rank } from './fuzzy'
 import {
   active, autosave, busy, clearPreview, conflict, createFile, createFolder, dirs, dirty, disk, duplicate, editor, exportStl, files, flash,
   highlight, instancesAt, loadProject, meshFor, move, open, preview, previewStl, remove, result, save, scheduleEval,
-  scheduleSave, setAutosave, shown, takeDisk, text, toast, view,
+  scheduleSave, setAutosave, shown, takeDisk, text, toast, view, TEXT_FILE, isModel,
 } from './store'
-import { Viewport, type Display, type Section, type View } from './viewport'
+import { LOOKS, OVERLAYS, Viewport, type ColorMode, type Display, type Gizmo, type Look, type Measure, type Navigation, type Overlays, type Section, type View } from './viewport'
+import { openEnclosure, showBoard, showSchematic } from '../electronics/state'
+import { spiceCommentTokens, spiceLanguage } from '../electronics/spice-mode'
+import { PcbArea, PcbHeader } from './pcb'
+import { SchematicArea, SchematicHeader } from './schematic'
+import { BoardChecksArea } from './boardchecks'
+import { CalculatorsArea } from './calculators'
+import { CIRCUIT_TEMPLATE, CircuitArea, CircuitHeader, circuitDiags, circuitRun } from './circuit'
+import { sampleWith, track } from './usage'
+import { PerformanceArea, ServerArea, SpendArea, UsageArea } from './insights'
+import {
+  Areas, areaHints, defineArea, findAreas, hovered, leafExists, maximized, resetWorkspace, setWorkspace, splitArea, toggleArea, toggleMaximize,
+  workspaces, activeId, active as activeSpace, type Leaf,
+} from './areas'
+import { THEMES, motion, setMotion, setTheme, theme, type Motion } from './themes'
+import { AnalysisPanel, HeatLegend, heatmap, materialColors, materials as materialsVersion, sectionAreas } from './analysis'
 import './style.css'
+import './themes.css'
 
-let viewport: Viewport | null = null
-const quickOpen = signal(false)
+/** Every open 3D view, by area id. The first one renders the agent's snapshots. */
+const viewports = new Map<string, Viewport>()
+/** Part names hidden in the Parts panel, applied to every 3D view (and to new ones). */
+const hiddenParts = signal<Set<string>>(new Set())
+const palette = signal<null | 'files' | 'commands'>(null)
+const helpOpen = signal(false)
+/** Cursor line and column in the editor, for the status bar. */
+const cursor = signal<[number, number]>([1, 1])
+const stored = (k: string, d: string) => { try { return localStorage.getItem(k) ?? d } catch { return d } }
+const keep = (k: string, v: string) => { try { localStorage.setItem(k, v) } catch { /* private mode */ } }
+export const navigation = signal<Navigation>(stored('scad.nav', 'default') as Navigation)
+const recent = signal<string[]>((() => {
+  try { const v = JSON.parse(stored('scad.recent', '[]')); return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [] } catch { return [] }
+})())
+effect(() => {
+  const f = active.value
+  if (!f) return
+  const next = [f, ...recent.peek().filter(x => x !== f)].slice(0, 12)
+  recent.value = next
+  keep('scad.recent', JSON.stringify(next))
+})
 
 const lineOf = (file: string, pos: number) => ((file === active.value ? text.value : disk.get(file)) ?? '').slice(0, pos).split('\n').length
 const parsed = (src: string, file: string) => parse(src, file)
@@ -59,63 +97,243 @@ function goToDef(name: string, pos: number) {
   void open(def.file).then(ok => { if (ok && active.value === def.file) select() })
 }
 
-/** Open a project file: .scad in the editor, .stl as a preview in the viewport. */
+/** Open a project file: .scad/.cir in the editor, .stl as a preview in the viewport, KiCad boards
+ *  and schematics in the PCB and Schematic areas. */
 function showFile(f: string) {
-  if (f.toLowerCase().endsWith('.stl')) return act(() => previewStl(f))()
+  const ext = f.toLowerCase().split('.').pop()
+  track(ext === 'stl' ? 'open:stl preview' : ext === 'kicad_pcb' ? 'open:board' : ext === 'kicad_sch' ? 'open:schematic' : 'open:file')
+  if (ext === 'stl') return act(() => previewStl(f))()
+  if (ext === 'kicad_pcb') return showBoard(f)
+  if (ext === 'kicad_sch') return showSchematic(f)
   clearPreview()
   void open(f)
 }
 
-// --- layout -----------------------------------------------------------------
+/** Keyboard access for clickable rows: focusable, Enter or Space acts like a click. */
+const pressable = (f: () => void) => ({
+  role: 'treeitem' as const, tabIndex: 0,
+  onKeyDown: (e: KeyboardEvent) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); f() } },
+})
+
+const typing = (e: Event) => {
+  const t = e.target as HTMLElement | null
+  return !!t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))
+}
+
+// --- shell ------------------------------------------------------------------
 
 function App() {
   useEffect(() => { loadProject().catch(e => flash(`load failed: ${e.message}`)) }, [])
   useEffect(() => {
-    // capture phase, so it wins over the editor and the browser's print shortcut
-    const key = (e: KeyboardEvent) => {
-      if ((MAC ? e.metaKey : e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'p') { e.preventDefault(); quickOpen.value = true }
+    const mod = (e: KeyboardEvent) => (MAC ? e.metaKey : e.ctrlKey)
+    // capture phase, so these win over the editor and the browser's own shortcuts
+    const global = (e: KeyboardEvent) => {
+      const k = e.key.toLowerCase()
+      if (mod(e) && !e.altKey && k === 'p') { e.preventDefault(); openPalette(e.shiftKey ? 'commands' : 'files') }
+      else if (mod(e) && !e.altKey && !e.shiftKey && k === 'k') { e.preventDefault(); openPalette('commands') }
+      else if (e.ctrlKey && e.code === 'Space' && !typing(e)) { e.preventDefault(); toggleMaximize() }
     }
-    addEventListener('keydown', key, true)
-    return () => removeEventListener('keydown', key, true)
+    // Blender-style: plain keys act on the area under the pointer, unless typing somewhere
+    const local = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || typing(e) || e.repeat) return
+      if (e.key === '?' ) { helpOpen.value = !helpOpen.value; e.preventDefault(); return }
+      if (e.key === 'Escape') { helpOpen.value = false; pie.value = null; keysOpen.value = false; return }
+      const id = hovered.value, vp = id ? viewports.get(id) : undefined
+      if (id && vp && !e.metaKey && viewKey(id, vp, e)) e.preventDefault()
+    }
+    addEventListener('keydown', global, true)
+    addEventListener('keydown', local)
+    return () => { removeEventListener('keydown', global, true); removeEventListener('keydown', local) }
   }, [])
-  const [chat, setChat] = useState(() => { try { return localStorage.getItem('scad.chat') !== 'closed' } catch { return true } })
-  const toggle = () => { setChat(!chat); try { localStorage.setItem('scad.chat', chat ? 'closed' : 'open') } catch { /* private mode */ } }
-  const [size, setSize] = useState<Sizes>(() => { try { return { ...SIZES, ...JSON.parse(localStorage.getItem('scad.sizes') ?? '{}') } } catch { return SIZES } })
-  useEffect(() => { try { localStorage.setItem('scad.sizes', JSON.stringify(size)) } catch { /* private mode */ } }, [size])
-  const chatW = chat ? size.chat : 0
-  const middle = () => innerWidth - size.side - chatW
-  const style = {
-    gridTemplateColumns: `${size.side}px minmax(120px, ${size.editor}fr) minmax(120px, ${1 - size.editor}fr)${chat ? ` ${size.chat}px` : ''}`,
-    gridTemplateRows: `36px minmax(80px, 1fr) ${size.panel}px`,
-  }
   return (
-    <div class={`app ${chat ? 'with-chat' : ''}`} style={style}>
-      <Header chat={chat} toggleChat={toggle} />
-      <aside class="side"><FileList /><Params /></aside>
-      <section class="editor"><EditorPane /></section>
-      <section class="view"><ViewPane /></section>
-      <section class="panel"><Tabs /></section>
-      {chat && <section class="chat"><Chat /></section>}
-      <Splitter area="side" edge="right" onDrag={(x) => setSize(s => ({ ...s, side: clamp(x, 140, 480) }))} />
-      <Splitter area="editor" edge="right" onDrag={(x) => setSize(s => ({ ...s, editor: clamp((x - s.side) / middle(), 0.15, 0.85) }))} />
-      <Splitter area="panel" edge="top" onDrag={(_, y) => setSize(s => ({ ...s, panel: clamp(innerHeight - y, 80, innerHeight - 160) }))} />
-      {chat && <Splitter area="chat" edge="left" onDrag={(x) => setSize(s => ({ ...s, chat: clamp(innerWidth - x, 260, innerWidth * 0.6) }))} />}
-      {toast.value && <div class="toast">{toast.value}</div>}
-      {quickOpen.value && <QuickOpen close={() => { quickOpen.value = false }} />}
+    <div class="shell">
+      <TopBar />
+      <Areas />
+      <StatusBar />
+      {toast.value && <div class="toast" role="status">{toast.value}</div>}
+      {palette.value && <Palette mode={palette.value} close={() => { palette.value = null }} />}
+      {helpOpen.value && <Shortcuts close={() => { helpOpen.value = false }} />}
+      {keysOpen.value && <KeysDialog />}
+      {pie.value && <PieMenu />}
     </div>
   )
 }
 
-function QuickOpen({ close }: { close: () => void }) {
+function TopBar() {
+  return (
+    <header class="topbar">
+      <b class="brand">scad-editor</b>
+      <nav class="workspaces" aria-label="workspaces">
+        {workspaces.value.map(w => (
+          <button key={w.id} class={w.id === activeId.value ? 'on' : ''} onClick={() => setWorkspace(w.id)}>{w.label}</button>
+        ))}
+      </nav>
+      <span class="file" title={active.value ?? ''}>{active.value ?? 'no file'}{dirty.value && <span class="dot" title="unsaved">●</span>}</span>
+      <button disabled={!dirty.value} onClick={() => save().catch(e => flash(e.message))} title="save (⌘S)">Save</button>
+      <label class="check-label" title="save automatically a moment after you stop typing, and when switching files">
+        <input type="checkbox" checked={autosave.value} onChange={e => setAutosave((e.target as HTMLInputElement).checked)} /> autosave
+      </label>
+      <button disabled={!result.value?.ok} title="write an STL for every part next to the .scad file"
+        onClick={act(async () => { track('export:stl'); const w = await exportStl(); flash(`wrote ${w.join(', ')}`) })}>Export STL</button>
+      <span class="grow" />
+      <ThemePicker />
+      <button class={findAreas('chat').length ? 'on' : ''} onClick={() => toggleArea('chat')} title="open or close a chat area">Chat</button>
+      <button onClick={() => { keysOpen.value = true }} title="paste or remove API keys (Claude, OpenAI, ElevenLabs …)" aria-label="API keys">🔑</button>
+      <button onClick={() => openPalette('commands')} title="command palette (⌘K)" aria-label="command palette">⌘K</button>
+      <button onClick={() => { helpOpen.value = true }} title="keyboard shortcuts (?)" aria-label="keyboard shortcuts">?</button>
+    </header>
+  )
+}
+
+function ThemePicker() {
+  return (
+    <label class="theme-picker" title="theme">
+      <span aria-hidden="true">◐</span>
+      <select value={theme.value.id} aria-label="theme" onChange={e => {
+        const el = e.target as HTMLSelectElement
+        const r = el.getBoundingClientRect()
+        setTheme(el.value, { x: r.left + r.width / 2, y: r.top + r.height / 2 })
+      }}>
+        {[...new Set(THEMES.map(t => t.group))].map(g => (
+          <optgroup key={g} label={g}>{THEMES.filter(t => t.group === g).map(t => <option key={t.id} value={t.id}>{t.label}</option>)}</optgroup>
+        ))}
+      </select>
+    </label>
+  )
+}
+
+function StatusBar() {
+  if (active.value && !isModel(active.value)) return <CircuitStatus />
+  const r = result.value
+  const errors = r?.diags.filter(d => d.severity === 'error').length ?? 0
+  const failed = r?.checks.filter(c => !c.pass).length ?? 0
+  const s = r?.stats
+  return (
+    <footer class="statusbar">
+      <span class={`status-dot ${busy.value ? 'busy' : errors ? 'bad' : 'ok'}`} aria-hidden="true" />
+      <span>
+        {busy.value ? 'evaluating…'
+          : errors ? <span class="bad">{errors} error{errors > 1 ? 's' : ''} · showing last good model</span>
+          : s ? `${(s.evalMs + s.geomMs).toFixed(0)} ms · ${s.misses}/${s.nodes} nodes rebuilt · ${s.tris.toLocaleString()} triangles` : 'ready'}
+        {failed > 0 && <span class="bad"> · {failed} check{failed > 1 ? 's' : ''} failing</span>}
+      </span>
+      <span class="grow" />
+      {active.value && <span class="dim">Ln {cursor.value[0]}, Col {cursor.value[1]}</span>}
+      <span class="dim hint">{hovered.value && viewports.has(hovered.value) ? 'MMB/LMB orbit · 1 3 7 views · 5 ortho · . frame · Ctrl Space maximize' : '⌘P files · ⌘K commands · ? shortcuts'}</span>
+    </footer>
+  )
+}
+
+/** The status bar while a netlist is open. */
+function CircuitStatus() {
+  const run = circuitRun.value?.path === active.value ? circuitRun.value : null
+  const errors = circuitDiags.value.filter(d => d.severity === 'error').length
+  return (
+    <footer class="statusbar">
+      <span class={`status-dot ${run?.running ? 'busy' : errors || run?.error ? 'bad' : 'ok'}`} aria-hidden="true" />
+      <span>
+        {run?.running ? 'simulating…'
+          : errors ? <span class="bad">{errors} error{errors > 1 ? 's' : ''} in the netlist</span>
+          : run?.error ? <span class="bad">{run.error}</span>
+          : run?.output ? `${run.output.ms.toFixed(0)} ms · ${run.output.results.length} analys${run.output.results.length === 1 ? 'is' : 'es'}` : 'ready'}
+      </span>
+      <span class="grow" />
+      <span class="dim">Ln {cursor.value[0]}, Col {cursor.value[1]}</span>
+      <span class="dim hint">⌘P files · ⌘K commands · ? shortcuts</span>
+    </footer>
+  )
+}
+
+// --- command palette -------------------------------------------------------------
+
+type Command = { label: string; hint?: string; run: () => void }
+
+/** The area and focus the palette was opened from: its commands act there, and focus goes back. */
+let paletteFrom: { area: string | null; focus: Element | null } = { area: null, focus: null }
+function openPalette(mode: 'files' | 'commands') {
+  paletteFrom = { area: hovered.value, focus: document.activeElement }
+  palette.value = mode
+}
+
+function commands(): Command[] {
+  const target = paletteFrom.area
+  const vp = () => (target && viewports.get(target)) || viewports.values().next().value
+  return [
+    ...THEMES.map(t => ({ label: `Theme: ${t.label}`, run: () => setTheme(t.id) })),
+    ...(['auto', 'full', 'reduced', 'off'] as Motion[]).map(m => ({ label: `Animations: ${m}`, hint: motion.value === m ? 'current' : '', run: () => setMotion(m) })),
+    ...workspaces.value.map(w => ({ label: `Workspace: ${w.label}`, run: () => setWorkspace(w.id) })),
+    { label: 'Workspace: reset layout', hint: activeSpace().label, run: () => resetWorkspace() },
+    { label: 'Area: split vertically', hint: 'area under the pointer', run: () => target && splitArea(target, 'row') },
+    { label: 'Area: split horizontally', hint: 'area under the pointer', run: () => target && splitArea(target, 'col') },
+    { label: 'Area: maximize / restore', hint: 'Ctrl Space', run: () => toggleMaximize(target ?? maximized.value) },
+    { label: 'Toggle chat area', run: () => toggleArea('chat') },
+    { label: 'Toggle voice area', run: () => toggleArea('voice', 0.72) },
+    { label: 'Toggle PCB area', run: () => toggleArea('pcb', 0.55) },
+    { label: 'Toggle schematic area', run: () => toggleArea('schematic', 0.55) },
+    { label: 'Toggle board checks & BOM', run: () => toggleArea('boardchecks', 0.68) },
+    { label: 'Toggle circuit simulator', run: () => toggleArea('circuit', 0.6) },
+    { label: 'Toggle calculators', run: () => toggleArea('calculators', 0.72) },
+    { label: 'New circuit (.cir)', run: () => newFile(active.value ? parentOf(active.value) : '', 'circuit.cir') },
+    { label: 'Voice: start a call', run: () => { if (!findAreas('voice').length) toggleArea('voice', 0.72); startCall() } },
+    { label: 'Toggle analysis area', run: () => toggleArea('analysis', 0.7) },
+    { label: 'File: save', hint: '⌘S', run: () => { save().catch(e => flash(e.message)) } },
+    { label: 'File: export STL', run: act(async () => { const w = await exportStl(); flash(`wrote ${w.join(', ')}`) }) },
+    { label: 'File: new file…', run: () => newFile('') },
+    { label: 'File: new folder…', run: () => newFolder('') },
+    { label: `File: ${autosave.value ? 'turn off' : 'turn on'} autosave`, run: () => setAutosave(!autosave.value) },
+    { label: 'View: screenshot (PNG)', run: () => screenshot(vp()) },
+    { label: 'View: frame all', hint: 'Home', run: () => vp()?.frame(vp()!.bounds()) },
+    { label: 'View: toggle perspective / orthographic', hint: '5', run: () => vp()?.toggleOrtho() },
+    { label: `Navigation: ${navigation.value === 'blender' ? 'default (left-drag orbits)' : 'Blender (middle-drag orbits)'}`, run: () => setNavigation(navigation.value === 'blender' ? 'default' : 'blender') },
+    { label: 'Settings: API keys', run: () => { keysOpen.value = true } },
+    { label: 'Help: keyboard shortcuts', hint: '?', run: () => { helpOpen.value = true } },
+  ]
+}
+
+function setNavigation(n: Navigation) {
+  navigation.value = n
+  keep('scad.nav', n)
+  for (const v of viewports.values()) v.setNavigation(n)
+  flash(n === 'blender' ? 'Blender navigation: middle-drag orbits, Shift+middle pans, wheel zooms' : 'Default navigation: left-drag orbits, right-drag pans')
+}
+
+/** Save what a viewport shows as a PNG. */
+function screenshot(vp: Viewport | undefined) {
+  if (!vp) return flash('no 3D view is open')
+  // themes with a see-through view (Blender, Aquatic, Glass) would give a transparent PNG: fill it
+  const bg = vp.scene.background
+  vp.scene.background ??= new Color(theme.value.vars['--bg'])
+  vp.renderer.render(vp.scene, vp.camera) // the drawing buffer is only readable right after a render
+  const url = vp.renderer.domElement.toDataURL('image/png')
+  vp.scene.background = bg
+  vp.requestRender()
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `${(active.value ?? 'model').split('/').pop()!.replace(/\.scad$/, '')}.png`
+  a.click()
+}
+
+function Palette({ mode, close }: { mode: 'files' | 'commands'; close: () => void }) {
   const [q, setQ] = useState('')
   const [sel, setSel] = useState(0)
   const input = useRef<HTMLInputElement>(null)
   const list = useRef<HTMLDivElement>(null)
-  useLayoutEffect(() => input.current?.focus(), []) // autofocus is ignored for inputs added after page load; focus before the next keystroke
+  useLayoutEffect(() => input.current?.focus(), [mode]) // autofocus is ignored for inputs added after page load; focus before the next keystroke
   useEffect(() => { (list.current?.children[sel] as HTMLElement | undefined)?.scrollIntoView({ block: 'nearest' }) }, [sel])
-  const hits = rank(q, files.value).slice(0, 50)
-  const done = () => { close(); editor.focus() }
-  const choose = (f: string | undefined) => { done(); if (f) showFile(f) }
+  const items: Command[] = useMemo(() => {
+    if (mode === 'commands') {
+      const all = commands()
+      const byLabel = new Map(all.map(c => [c.label, c]))
+      return rank(q, all.map(c => c.label)).map(l => byLabel.get(l)!)
+    }
+    // recent files first when nothing is typed
+    const pool = q ? files.value : [...recent.value.filter(f => files.value.includes(f)), ...files.value.filter(f => !recent.value.includes(f))]
+    return (q ? rank(q, pool) : pool).map(f => ({ label: f, hint: recent.value.includes(f) && !q ? 'recent' : '', run: () => showFile(f) }))
+  }, [q, mode])
+  const hits = items.slice(0, 60)
+  // back to where the palette was opened (a 3D view keeps its keys); the editor otherwise
+  const done = () => { close(); const f = paletteFrom.focus as HTMLElement | null; if (f?.isConnected && f !== document.body) f.focus({ preventScroll: true }); else editor.focus() }
+  const choose = (c: Command | undefined) => { done(); if (c) { c.run(); track(mode === 'files' ? 'open:quick' : `command:${c.label}`) } }
   const key = (e: KeyboardEvent) => {
     if (e.key === 'Escape') done()
     else if (e.key === 'Enter') { e.preventDefault(); choose(hits[sel]) }
@@ -126,66 +344,51 @@ function QuickOpen({ close }: { close: () => void }) {
   }
   return (
     <div class="modal-bg" onClick={done}>
-      <div class="quick" onKeyDown={key} onClick={e => { e.stopPropagation(); input.current?.focus() }}>
-        <input ref={input} placeholder="open file…" value={q}
+      <div class="quick" role="dialog" aria-label={mode === 'files' ? 'open file' : 'commands'} onKeyDown={key} onClick={e => { e.stopPropagation(); input.current?.focus() }}>
+        <input ref={input} placeholder={mode === 'files' ? 'open file…' : 'run a command…'} value={q} aria-label="search"
           onInput={e => { setQ((e.target as HTMLInputElement).value); setSel(0) }} />
-        <div class="quick-list" ref={list}>
-          {hits.map((f, i) => (
-            <div key={f} class={`quick-row ${i === sel ? 'sel' : ''} ${f.toLowerCase().endsWith('.stl') ? 'dim' : ''}`}
-              onMouseMove={() => setSel(i)} onClick={() => choose(f)}>{f}</div>
+        <div class="quick-list" ref={list} role="listbox">
+          {hits.map((c, i) => (
+            <div key={c.label} role="option" aria-selected={i === sel} class={`quick-row ${i === sel ? 'sel' : ''} ${c.label.toLowerCase().endsWith('.stl') ? 'dim' : ''}`}
+              onMouseMove={() => setSel(i)} onClick={() => choose(c)}>
+              <span>{c.label}</span>{c.hint && <span class="dim quick-hint">{c.hint}</span>}
+            </div>
           ))}
-          {!hits.length && <div class="dim quick-row">no matching files</div>}
+          {!hits.length && <div class="dim quick-row">{mode === 'files' ? 'no matching files' : 'no matching commands'}</div>}
         </div>
       </div>
     </div>
   )
 }
 
-type Sizes = { side: number; editor: number; panel: number; chat: number }
-const SIZES: Sizes = { side: 230, editor: 0.48, panel: 300, chat: 380 }
-const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
+const SHORTCUTS: [string, string][] = [
+  ['⌘P', 'open a file (recent first)'], ['⌘K or ⇧⌘P', 'command palette'], ['⌘S', 'save'], ['⌘/', 'comment / uncomment lines'],
+  ['⌘-click or F12', 'go to definition'], ['?', 'this help'], ['Ctrl Space', 'maximize / restore the area under the pointer'],
+  ['1 · 3 · 7', '3D view: front · right · top (with Ctrl: back · left · bottom)'], ['0', '3D view: isometric'], ['5', '3D view: perspective / orthographic'],
+  ['2 4 6 8', '3D view: orbit in 15° steps'], ['. or Home', '3D view: frame selection / everything'],
+  ['click geometry', 'select the instance and jump to its code'], ['drag a divider', 'resize areas (double-click evens them)'],
+  ['drag a file onto a folder', 'move it there'],
+  ['T · N', '3D view: toolbar · sidebar (item details, view settings, overlays)'], ['` (backtick)', '3D view: view pie menu'], ['Z', '3D view: shading pie menu'],
+  ['Shift Z · Alt Z', '3D view: wireframe · x-ray'], ['/', '3D view: local view (only the selected part)'], ['H · Alt H', 'hide the selected part · show everything'],
+  ['M', '3D view: measure tool'], ['Shift C', '3D view: frame everything'],
+  ['F · B', 'PCB: fit · view from the bottom (F fits the Schematic too)'], ['wheel · drag', 'PCB, Schematic, plots: zoom · pan (double-click fits)'],
+  ['click a pad, wire or part', 'PCB / Schematic: select its net or part everywhere, 3D included'], ['Esc', 'PCB / Schematic: clear the selection'],
+]
 
-/** Drag handle on one edge of a grid area; reports the pointer position while dragging. */
-function Splitter({ area, edge, onDrag }: { area: string; edge: 'left' | 'right' | 'top'; onDrag: (x: number, y: number) => void }) {
-  const down = (e: PointerEvent) => {
-    const el = e.currentTarget as HTMLElement
-    el.setPointerCapture(e.pointerId)
-    document.body.classList.add('dragging')
-    const move = (m: PointerEvent) => onDrag(m.clientX, m.clientY)
-    const up = () => {
-      el.removeEventListener('pointermove', move)
-      el.removeEventListener('pointerup', up)
-      document.body.classList.remove('dragging')
-    }
-    el.addEventListener('pointermove', move)
-    el.addEventListener('pointerup', up)
-  }
-  return <div class={`split ${edge}`} style={{ gridArea: area }} onPointerDown={down} />
-}
-
-function Header({ chat, toggleChat }: { chat: boolean; toggleChat: () => void }) {
-  const r = result.value
-  const errors = r?.diags.filter(d => d.severity === 'error').length ?? 0
-  const failed = r?.checks.filter(c => !c.pass).length ?? 0
-  const s = r?.stats
+function Shortcuts({ close }: { close: () => void }) {
+  // take the keyboard, so Escape closes it even when opened from the palette
+  const ref = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => ref.current?.focus(), [])
   return (
-    <header>
-      <b>scad-editor</b>
-      <span class="file">{active.value ?? 'no file'}{dirty.value && <span class="dot" title="unsaved">●</span>}</span>
-      <button disabled={!dirty.value} onClick={() => save().catch(e => flash(e.message))}>Save ⌘S</button>
-      <label class="check-label" title="save automatically a moment after you stop typing, and when switching files">
-        <input type="checkbox" checked={autosave.value} onChange={e => setAutosave((e.target as HTMLInputElement).checked)} /> autosave
-      </label>
-      <button disabled={!result.value?.ok} title="write an STL for every part next to the .scad file"
-        onClick={act(async () => { const w = await exportStl(); flash(`wrote ${w.join(', ')}`) })}>Export STL</button>
-      <span class="status">
-        {busy.value ? 'evaluating…'
-          : errors ? <span class="bad">{errors} error{errors > 1 ? 's' : ''} · showing last good model</span>
-          : s ? `${(s.evalMs + s.geomMs).toFixed(0)} ms · ${s.misses}/${s.nodes} nodes rebuilt · ${s.tris.toLocaleString()} triangles` : ''}
-        {failed > 0 && <span class="bad"> · {failed} check{failed > 1 ? 's' : ''} failing</span>}
-      </span>
-      <button class={chat ? 'on' : ''} onClick={toggleChat}>Chat</button>
-    </header>
+    <div class="modal-bg" onClick={close}>
+      <div class="quick help" role="dialog" aria-label="keyboard shortcuts" tabIndex={-1} ref={ref} onClick={e => e.stopPropagation()}
+        onKeyDown={e => { if (e.key === 'Escape' || e.key === '?') { e.preventDefault(); close() } }}>
+        <h3>Keyboard shortcuts</h3>
+        <table>{SHORTCUTS.map(([k, d]) => <tr key={k}><td><kbd>{k}</kbd></td><td>{d}</td></tr>)}</table>
+        <p class="dim">Plain keys act on the area under the pointer, like Blender. Digits work as numpad keys.</p>
+        <button onClick={close}>Close</button>
+      </div>
+    </div>
   )
 }
 
@@ -194,20 +397,21 @@ const act = (f: () => Promise<unknown>, done?: string) => () => { f().then(() =>
 const parentOf = (p: string) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '')
 const join = (dir: string, name: string) => (dir ? `${dir}/${name}` : name)
 
-function newFile(dir: string) {
-  let name = prompt(`New .scad file in ${dir || 'the project root'}:`, 'untitled.scad')?.trim()
+function newFile(dir: string, suggest = 'untitled.scad') {
+  let name = prompt(`New file in ${dir || 'the project root'} (.scad model, or .cir circuit):`, suggest)?.trim()
   if (!name) return
-  if (!name.endsWith('.scad')) name += '.scad'
-  act(() => createFile(join(dir, name!)))()
+  if (!TEXT_FILE.test(name)) name += suggest.slice(suggest.lastIndexOf('.')) // keep the kind the caller asked for: 'New circuit' must not yield a .scad
+  act(() => createFile(join(dir, name!), isModel(name) ? undefined : CIRCUIT_TEMPLATE))()
 }
 function newFolder(dir: string) {
   const name = prompt(`New folder in ${dir || 'the project root'}:`, 'parts')?.trim()
   if (name) act(() => createFolder(join(dir, name)))()
 }
 function dup(p: string) {
-  let to = prompt(`Duplicate ${p} as (path from the project root):`, p.replace(/\.scad$/, '_copy.scad'))?.trim()
+  const ext = p.slice(p.lastIndexOf('.'))
+  let to = prompt(`Duplicate ${p} as (path from the project root):`, p.slice(0, -ext.length) + '_copy' + ext)?.trim()
   if (!to) return
-  if (!to.endsWith('.scad')) to += '.scad'
+  if (!TEXT_FILE.test(to)) to += ext
   act(() => duplicate(p, to!), `created ${to}`)()
 }
 function rename(p: string) {
@@ -219,18 +423,38 @@ function del(p: string, isDir: boolean) {
   if (confirm(`Delete ${what}? This can't be undone from here (but committed files are in git).`)) act(() => remove(p), `deleted ${p}`)()
 }
 
+/** Drag a file or folder onto a folder (or the Files heading, for the root) to move it there. */
+function dropTarget(dir: string) {
+  return {
+    onDragOver: (e: DragEvent) => { if (e.dataTransfer?.types.includes('text/x-scad-path')) { e.preventDefault(); (e.currentTarget as HTMLElement).classList.add('drop') } },
+    onDragLeave: (e: DragEvent) => (e.currentTarget as HTMLElement).classList.remove('drop'),
+    onDrop: (e: DragEvent) => {
+      (e.currentTarget as HTMLElement).classList.remove('drop')
+      const from = e.dataTransfer?.getData('text/x-scad-path')
+      if (!from) return
+      e.preventDefault()
+      const to = join(dir, from.split('/').pop()!)
+      if (to !== from && !(dir + '/').startsWith(from + '/')) act(() => move(from, to), `moved to ${to}`)()
+    },
+  }
+}
+const draggable = (path: string) => ({
+  draggable: true,
+  onDragStart: (e: DragEvent) => { e.dataTransfer?.setData('text/x-scad-path', path); e.dataTransfer!.effectAllowed = 'move' },
+})
+
 function FileList() {
   const all = files.value
   const folders = ['', ...dirs.value]
   const depth = (p: string) => (p ? p.split('/').length : 0)
   return (
     <div class="files">
-      <h3>
+      <h3 {...dropTarget('')}>
         Files
         <span class="tree-actions">
           <button title="new .scad file" onClick={() => newFile('')}>+ file</button>
           <button title="new folder" onClick={() => newFolder('')}>+ folder</button>
-          <button title="quick open (⌘P)" onClick={() => { quickOpen.value = true }}>⌘P</button>
+          <button title="quick open (⌘P)" onClick={() => { palette.value = 'files' }}>⌘P</button>
         </span>
       </h3>
       {folders.map(dir => {
@@ -238,7 +462,7 @@ function FileList() {
         return (
           <div key={dir || '.'}>
             {dir && (
-              <div class="dir tree-row" style={{ paddingLeft: 10 + (depth(dir) - 1) * 12 }}>
+              <div class="dir tree-row" style={{ paddingLeft: 10 + (depth(dir) - 1) * 12 }} {...dropTarget(dir)} {...draggable(dir)} tabIndex={0} role="treeitem" aria-label={`folder ${dir}`}>
                 <span class="grow">{dir.split('/').pop()}/</span>
                 <span class="row-actions">
                   <button title="new file here" onClick={() => newFile(dir)}>+</button>
@@ -249,13 +473,15 @@ function FileList() {
             )}
             {inside.map(f => {
               const stl = f.toLowerCase().endsWith('.stl')
+              const board = /\.kicad_pcb$/i.test(f), kicad = board || /\.kicad_sch$/i.test(f)
               return (
-                <div key={f} class={`file-row tree-row ${f === (preview.value?.path ?? active.value) ? 'on' : ''} ${stl ? 'stl' : ''}`}
+                <div key={f} class={`file-row tree-row ${f === (preview.value?.path ?? active.value) ? 'on' : ''} ${stl ? 'stl' : ''} ${kicad ? 'kicad' : ''}`}
                   style={{ paddingLeft: 18 + Math.max(0, depth(dir)) * 12 }}
-                  onClick={() => showFile(f)} title={stl ? `${f} (click to preview)` : f}>
+                  onClick={() => showFile(f)} title={stl ? `${f} (click to preview)` : kicad ? `${f} (KiCad, read-only: click to view)` : f} {...draggable(f)} {...pressable(() => showFile(f))}>
                   <span class="grow">{f.split('/').pop()}</span>
                   <span class="row-actions" onClick={e => e.stopPropagation()}>
-                    {!stl && <button title="duplicate" onClick={() => dup(f)}>⧉</button>}
+                    {board && <button title="open or make an enclosure model for this board" onClick={act(() => openEnclosure(f))}>⧈</button>}
+                    {TEXT_FILE.test(f) && <button title="duplicate" onClick={() => dup(f)}>⧉</button>}
                     <button title="rename / move" onClick={() => rename(f)}>✎</button>
                     <button title="delete" onClick={() => del(f, false)}>✕</button>
                   </span>
@@ -271,34 +497,59 @@ function FileList() {
 
 // --- editor -----------------------------------------------------------------
 
+/** One editor for the whole session: Code areas borrow its DOM, so undo, caret and scroll survive
+ *  areas moving, maximizing and workspace switches. */
+let sharedEditor: ReturnType<typeof createEditor> | null = null
+function theEditor() {
+  if (sharedEditor) return sharedEditor
+  const e = createEditor(document.createElement('div'), {
+    onChange: (doc, external) => {
+      text.value = doc
+      dirty.value = !external && doc !== disk.get(active.value ?? '')
+      scheduleEval()
+      if (dirty.value) scheduleSave()
+    },
+    onCursor: pos => {
+      const ids = instancesAt(shown.value?.result.tree, active.value ?? '', pos), cur = highlight.value
+      // same selection: don't make every 3D view re-mesh it on each cursor move
+      if (ids.length !== cur.length || ids.some((x, i) => x !== cur[i])) highlight.value = ids
+      const before = text.value.slice(0, pos)
+      cursor.value = [before.split('\n').length, pos - before.lastIndexOf('\n')]
+    },
+    onSave: () => { save().catch(err => flash(err.message)) },
+    onGoto: goToDef,
+    language: () => (active.value && !isModel(active.value) ? [spiceLanguage, spiceLanguage.data.of({ commentTokens: spiceCommentTokens })] : null),
+  })
+  editor.focus = e.focus
+  editor.setDoc = e.setDoc
+  editor.select = e.select
+  editor.replace = e.replace
+  e.setDoc(text.value)
+  e.setDark(theme.value.dark)
+  effect(() => e.setDark(theme.value.dark)) // CodeMirror's own panels (search, tooltips) follow the theme
+  return (sharedEditor = e)
+}
+
 function EditorPane() {
   const host = useRef<HTMLDivElement>(null)
-  const ed = useRef<ReturnType<typeof createEditor> | null>(null)
   useEffect(() => {
-    const e = createEditor(host.current!, {
-      onChange: (doc, external) => {
-        text.value = doc
-        dirty.value = !external && doc !== disk.get(active.value ?? '')
-        scheduleEval()
-        if (dirty.value) scheduleSave()
-      },
-      onCursor: pos => { highlight.value = instancesAt(shown.value?.result.tree, active.value ?? '', pos) },
-      onSave: () => { save().catch(err => flash(err.message)) },
-      onGoto: goToDef,
-    })
-    ed.current = e
-    editor.focus = e.focus
-    editor.setDoc = e.setDoc
-    editor.select = e.select
-    editor.replace = e.replace
-    e.setDoc(text.value)
+    const e = theEditor()
+    host.current!.appendChild(e.view.dom)
+    e.view.requestMeasure()
+    return () => { e.view.dom.remove() }
   }, [])
   const r = result.value
+  const ed = { current: sharedEditor }
   useEffect(() => {
     if (!r || !ed.current || !active.value) return
     const checks: Diag[] = r.checks.filter(c => !c.pass).map(c => ({ severity: 'warning', message: `check failed: ${c.label}${c.detail ? ` (${c.detail})` : ''}`, span: c.site }))
     ed.current.diagnostics([...r.diags, ...checks], active.value)
   }, [r])
+  // a netlist: the simulator's parse errors and warnings
+  const cd = circuitDiags.value
+  useEffect(() => {
+    if (ed.current && active.value && !isModel(active.value)) ed.current.diagnostics(cd, active.value)
+  }, [cd])
   return (
     <>
       {conflict.value && (
@@ -315,58 +566,252 @@ function EditorPane() {
 
 // --- viewport ---------------------------------------------------------------
 
-function ViewPane() {
-  const host = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    viewport = new Viewport(host.current!, selectInstance)
-    // apply the current result first: the effect below may not have run yet (hidden tab, timers)
-    view.snapshot = views => {
-      if (!viewport) return null
-      viewport.setResult(shown.value?.result ?? null)
-      return viewport.snapshot(views)
+type ViewState = {
+  display: Display; section: Section | null; measuring: boolean
+  toolbar: boolean; sidebar: boolean; overlays: Overlays; color: ColorMode; fov: number; isolated: string[] | null
+  /** how the model is drawn; 'theme' follows the theme's own look */
+  look: Look | 'theme'
+}
+const viewStates = new Map<string, Signal<ViewState>>()
+const VIEW_DEFAULTS: ViewState = { display: 'solid', section: null, measuring: false, toolbar: true, sidebar: false, overlays: OVERLAYS, color: 'part', fov: 40, isolated: null, look: 'theme' }
+function viewState(id: string) {
+  let s = viewStates.get(id)
+  if (!s) {
+    // panel and overlay choices carry over to new 3D views; cuts, tools and local view don't
+    let saved: Partial<ViewState> = {}
+    try { saved = JSON.parse(localStorage.getItem('scad.view') ?? '{}') } catch { /* defaults */ }
+    s = signal<ViewState>({ ...VIEW_DEFAULTS, ...saved, overlays: { ...OVERLAYS, ...saved.overlays }, section: null, measuring: false, isolated: null })
+    effect(() => {
+      const { toolbar, sidebar, overlays, color, fov, display, look } = s!.value
+      keep('scad.view', JSON.stringify({ toolbar, sidebar, overlays, color, fov, display, look }))
+    })
+    viewStates.set(id, s)
+  }
+  return s
+}
+const patchView = (id: string, patch: Partial<ViewState>) => { const s = viewState(id); s.value = { ...s.value, ...patch } }
+const primary = () => viewports.values().next().value as Viewport | undefined
+
+// the agent's render tool: use an open 3D view, or a hidden one when no area shows the model
+let headless: Viewport | null = null
+view.snapshot = views => {
+  let vp = primary()
+  if (vp && headless) { headless.renderer.domElement.parentElement?.remove(); headless.destroy(); headless = null }
+  if (!vp) {
+    if (!headless) {
+      const el = Object.assign(document.createElement('div'), { style: 'position:fixed;left:-9999px;width:64px;height:64px' })
+      document.body.appendChild(el)
+      try { headless = new Viewport(el, () => {}) } catch { el.remove(); return null } // no WebGL: no image
+      headless.setColors(theme.value.scene, theme.value.dark)
     }
-  }, [])
+    vp = headless
+  }
+  vp.setResult(shown.value?.result ?? null) // the area's effect may not have run yet (hidden tab, timers)
+  return vp.snapshot(views)
+}
+
+// views kept for other workspaces go when their area is gone (closed, retyped, workspace reset)
+effect(() => {
+  void workspaces.value
+  for (const [id, v] of viewports) if (!v.renderer.domElement.isConnected && !leafExists(id, 'viewport')) { viewports.delete(id); v.destroy() }
+})
+
+// another file: hidden part names belong to the old one
+effect(() => {
+  void active.value
+  if (!hiddenParts.peek().size) return
+  hiddenParts.value = new Set()
+  for (const v of viewports.values()) v.showAll()
+})
+
+// analysis colour maps show on every 3D view
+effect(() => {
+  const h = heatmap.value
+  for (const v of viewports.values()) v.setHeat(h?.colors ?? null)
+})
+
+// keep every 3D view in step with the theme
+effect(() => {
+  const t = theme.value
+  for (const v of [...viewports.values(), ...(headless ? [headless] : [])]) v.setColors(t.scene, t.dark)
+})
+
+/** Names of the parts an instance contributes to: any of its descendants' triangles in the part. */
+function partsOfNode(n: TreeNode): string[] {
+  const ids = new Set<number>()
+  const walk = (x: TreeNode) => { ids.add(x.id); x.children.forEach(walk) }
+  walk(n)
+  return (shown.value?.result.parts ?? []).filter(p => p.tri.some(t => ids.has(t))).map(p => p.name)
+}
+
+/** Part names of the current selection (for hide, local view). */
+function selectedParts(_vp?: Viewport) {
+  const tree = shown.value?.result.tree
+  return [...new Set(highlight.value.flatMap(i => { const n = findNodeById(tree, i); return n ? partsOfNode(n) : [] }))]
+}
+
+/** Blender-style view keys for the 3D view under the pointer; false if not ours. */
+function viewKey(id: string, vp: Viewport, e: KeyboardEvent): boolean {
+  const st = viewState(id).value
+  const k = e.key.toLowerCase()
+  const done = (name: string, f: () => void) => { f(); track(`key:${name}`); return true }
+  // physical keys for Alt: on a Mac Option changes e.key (Option+H is "˙")
+  if (e.altKey && e.code === 'KeyH') return done('unhide', () => { hiddenParts.value = new Set(); for (const v of viewports.values()) v.showAll() })
+  if (e.altKey && e.code === 'KeyZ') return done('xray', () => patchView(id, { display: st.display === 'xray' ? 'solid' : 'xray' }))
+  // Ctrl + 1 3 7: back, left, bottom
+  if (e.ctrlKey && !e.altKey && !e.metaKey && /^(Numpad|Digit)[137]$/.test(e.code)) return done(`view-ctrl${e.code.slice(-1)}`, () => vp.key(e))
+  if (e.altKey || e.metaKey || e.ctrlKey) return false
+  if (k === 'n') return done('sidebar', () => patchView(id, { sidebar: !st.sidebar }))
+  if (k === 't') return done('toolbar', () => patchView(id, { toolbar: !st.toolbar }))
+  if (k === 'm') return done('measure', () => patchView(id, { measuring: !st.measuring }))
+  if (e.shiftKey && k === 'z') return done('wireframe', () => patchView(id, { display: st.display === 'wire' ? 'solid' : 'wire' }))
+  if (e.shiftKey && k === 'c') return done('frame-all', () => vp.frame(vp.bounds()))
+  if (k === 'h') return done('hide', () => {
+    const names = selectedParts(vp)
+    if (!names.length) return flash('select something to hide (H), Alt+H shows everything')
+    hiddenParts.value = new Set([...hiddenParts.value, ...names])
+    for (const v of viewports.values()) for (const n of names) v.setHidden(n, true)
+    highlight.value = []
+  })
+  if (k === '/') return done('local-view', () => {
+    if (st.isolated) return patchView(id, { isolated: null })
+    const names = selectedParts(vp)
+    if (!names.length) return flash('select something first: / shows only its part')
+    patchView(id, { isolated: names })
+  })
+  if (k === '`' || k === 'z') return done(k === 'z' ? 'pie-shading' : 'pie-view', () => {
+    // at the pointer, or the view's centre when the pointer isn't over it
+    const r = vp.renderer.domElement.getBoundingClientRect()
+    const inside = pointer.x >= r.left && pointer.x <= r.right && pointer.y >= r.top && pointer.y <= r.bottom
+    pie.value = { area: id, kind: k === 'z' ? 'shading' : 'view', at: inside ? pointer : { x: r.left + r.width / 2, y: r.top + r.height / 2 } }
+  })
+  if (vp.key(e)) { track(`key:view-${e.code.replace(/^(Numpad|Digit)/, '')}`); return true }
+  return false
+}
+
+let pointer = { x: 0, y: 0 }
+addEventListener('pointermove', (e: PointerEvent) => { pointer = { x: e.clientX, y: e.clientY } }, { passive: true })
+
+/** An open pie menu: which area, which menu, where it opened. */
+const pie = signal<{ area: string; kind: 'view' | 'shading'; at: { x: number; y: number } } | null>(null)
+
+function PieMenu() {
+  const p = pie.value
+  const [hot, setHot] = useState(-1)
+  if (!p) return null
+  const vp = viewports.get(p.area)
+  // Blender order: left, right, bottom, top, then the diagonals
+  const items: [string, () => void][] = p.kind === 'view'
+    ? [['Left', () => vp?.view('left')], ['Right', () => vp?.view('right')], ['Bottom', () => vp?.view('bottom')], ['Top', () => vp?.view('top')],
+       ['Back', () => vp?.view('back')], ['Front', () => vp?.view('front')], ['Frame all', () => vp?.frame(vp.bounds())], ['Isometric', () => vp?.view('iso')]]
+    : [['Wireframe', () => patchView(p.area, { display: 'wire' })], ['Solid', () => patchView(p.area, { display: 'solid' })],
+       ['X-ray', () => patchView(p.area, { display: 'xray' })], ['Clay', () => patchView(p.area, { color: 'single' })],
+       ['Part colours', () => patchView(p.area, { color: 'part' })], ['Materials', () => patchView(p.area, { color: 'material' })],
+       ['Face orientation', () => { const o = viewState(p.area).value.overlays; patchView(p.area, { overlays: { ...o, faceOrientation: !o.faceOrientation } }) }],
+       ['Random', () => patchView(p.area, { color: 'random' })]]
+  const DIRS = [[-1, 0], [1, 0], [0, 1], [0, -1], [-0.71, -0.71], [0.71, -0.71], [-0.71, 0.71], [0.71, 0.71]]
+  const R = 110
+  const choose = (i: number) => { pie.value = null; if (i >= 0) { items[i][1](); track(`pie:${items[i][0]}`) } }
+  // the nearest direction to the pointer, once it has moved away from the centre
+  const aim = (e: PointerEvent) => {
+    const dx = e.clientX - p.at.x, dy = e.clientY - p.at.y
+    if (Math.hypot(dx, dy) < 24) return setHot(-1)
+    let best = 0, bestDot = -2
+    DIRS.forEach(([x, y], i) => { const d = (dx * x + dy * y) / Math.hypot(dx, dy); if (d > bestDot) { bestDot = d; best = i } })
+    setHot(best)
+  }
+  return (
+    <div class="pie-bg" onPointerMove={aim} onClick={() => choose(hot)} onContextMenu={e => { e.preventDefault(); pie.value = null }}
+      onKeyUp={e => { if (e.key === 'Escape') pie.value = null }} tabIndex={-1} ref={el => el?.focus()}>
+      <div class="pie" style={{ left: p.at.x, top: p.at.y }} role="menu" aria-label={`${p.kind} pie menu`}>
+        <span class="pie-centre" />
+        {items.map(([label], i) => (
+          <button key={label} role="menuitem" class={`pie-item ${hot === i ? 'hot' : ''}`} style={{ transform: `translate(calc(${DIRS[i][0] * R}px - 50%), calc(${DIRS[i][1] * R * 0.8}px - 50%))` }}
+            onPointerEnter={() => setHot(i)} onClick={e => { e.stopPropagation(); choose(i) }}>{label}</button>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function ViewPane({ id }: { id: string }) {
+  const host = useRef<HTMLDivElement>(null)
+  const [vp, setVp] = useState<Viewport | null>(null)
+  const [measure, setMeasure] = useState<Measure | null>(null)
+  const [gizmo, setGizmo] = useState<Gizmo>([])
+  const [failed, setFailed] = useState<string | null>(null)
+  useEffect(() => {
+    // a view whose area moved or whose workspace comes back keeps its camera and scene
+    let v = viewports.get(id)
+    if (v) v.attach(host.current!)
+    else {
+      // without WebGL (blocklisted GPU, remote desktop) the rest of the app must still work
+      try { v = new Viewport(host.current!, selectInstance, (areaHints.get(id) as View | undefined) ?? 'iso') }
+      catch (e) { setFailed((e as Error).message); return }
+      v.setColors(theme.value.scene, theme.value.dark)
+      v.setNavigation(navigation.value)
+      v.setHeat(heatmap.peek()?.colors ?? null)
+      viewports.set(id, v)
+    }
+    v.onMeasure = setMeasure
+    v.onGizmo = setGizmo
+    setVp(v)
+    const mine = v
+    return () => {
+      mine.detach()
+      if (!leafExists(id, 'viewport')) { viewports.delete(id); mine.destroy() }
+    }
+  }, [id])
   const file = active.value
-  useEffect(() => { viewport?.refit() }, [file])
+  // another file: refit, and drop this view's local view (its part names belong to the old file)
+  useEffect(() => { vp?.refit(); if (viewState(id).peek().isolated) patchView(id, { isolated: null }) }, [file, vp])
   const s = shown.value
-  useEffect(() => { viewport?.setResult(s?.result ?? null) }, [s])
+  useEffect(() => { vp?.setResult(s?.result ?? null) }, [s, vp])
   const ids = highlight.value
   useEffect(() => {
-    if (!ids.length) { viewport?.setHighlight(null); return }
+    if (!vp) return
+    if (!ids.length) { vp.setHighlight(null); return }
     let live = true
-    meshFor(ids).then(p => { if (live) viewport?.setHighlight(p) })
+    meshFor(ids).then(p => { if (live) vp.setHighlight(p) })
     return () => { live = false }
-  }, [ids, s])
-  const [display, setDisplay] = useState<Display>('solid')
-  const [section, setSection] = useState<Section | null>(null)
-  useEffect(() => { viewport?.setDisplay(display) }, [display])
-  useEffect(() => { viewport?.setSection(section) }, [section])
+  }, [ids, s, vp])
+  const st = viewState(id).value
+  useEffect(() => { vp?.setDisplay(st.display) }, [st.display, vp])
+  const look = st.look === 'theme' ? theme.value.scene.look : st.look
+  useEffect(() => { vp?.setLook(look) }, [look, vp])
+  useEffect(() => { vp?.setSection(st.section) }, [st.section, vp])
+  useEffect(() => { vp?.setMeasuring(st.measuring) }, [st.measuring, vp])
+  useEffect(() => { vp?.setOverlays(st.overlays) }, [st.overlays, vp])
+  useEffect(() => { vp?.setFov(st.fov) }, [st.fov, vp])
+  useEffect(() => { vp?.setIsolated(st.isolated) }, [st.isolated, vp])
+  void materialsVersion.value
+  useEffect(() => { vp?.setColorMode(st.color, st.color === 'material' ? materialColors((s?.result.parts ?? []).map(p => p.name)) : undefined) }, [st.color, vp, materialsVersion.value, st.color === 'material' ? s : null])
   const pv = preview.value
-  useEffect(() => { viewport?.showPreview(pv?.positions ?? null) }, [pv])
+  useEffect(() => { vp?.showPreview(pv?.positions ?? null) }, [pv, vp])
+  useEffect(() => { if (vp) for (const name of hiddenParts.value) vp.setHidden(name, true) }, [vp])
+  const r = s?.result
   return (
-    <div class="viewport" ref={host}>
-      <div class="view-tools">
-        {(['iso', 'front', 'top', 'right'] as View[]).map(v => <button key={v} onClick={() => viewport?.view(v)}>{v}</button>)}
-        <span class="sep" />
-        {(['solid', 'wire', 'xray'] as Display[]).map(d => (
-          <button key={d} class={display === d ? 'on' : ''} disabled={!!pv} onClick={() => setDisplay(d)} title={`${d} display`}>{d}</button>
-        ))}
-        <span class="sep" />
-        <select value={section?.axis ?? ''} title="cut the model with a plane"
-          onChange={e => { const axis = (e.target as HTMLSelectElement).value as Section['axis'] | ''; setSection(axis ? { axis, at: section?.at ?? 0.5, flip: section?.flip ?? false } : null) }}>
-          <option value="">no section</option>
-          <option value="x">section X</option>
-          <option value="y">section Y</option>
-          <option value="z">section Z</option>
-        </select>
-        {section && (
-          <>
-            <input type="range" min={0} max={1} step={0.002} value={section.at} title="section position"
-              onInput={e => setSection({ ...section, at: Number((e.target as HTMLInputElement).value) })} />
-            <button title="keep the other side" onClick={() => setSection({ ...section, flip: !section.flip })}>flip</button>
-          </>
-        )}
-      </div>
+    // clicking the view takes keyboard focus from the editor, so view keys (1 3 7, `, N …) reach it
+    <div class="viewport" ref={host} tabIndex={-1} onPointerDown={() => host.current?.focus({ preventScroll: true })}>
+      {failed && <div class="empty">The 3D view needs WebGL, which this browser couldn't start ({failed}). Everything else still works.</div>}
+      {st.toolbar && <Toolbar id={id} />}
+      <NavGizmo axes={gizmo} pick={v => vp?.view(v)} />
+      {st.overlays.stats !== false && r && (
+        <div class="view-stats mono" aria-label="statistics">
+          {st.isolated && <div class="accent">Local view: {st.isolated.join(', ')} <span class="dim">(/ to exit)</span></div>}
+          <div>{r.parts.length} part{r.parts.length === 1 ? '' : 's'} · {r.stats.tris.toLocaleString()} tris</div>
+          {hiddenParts.value.size > 0 && <div class="dim">{hiddenParts.value.size} hidden (Alt H)</div>}
+        </div>
+      )}
+      {!pv && <HeatLegend />}
+      {!pv && st.section && vp && <SectionReadout vp={vp} section={st.section} />}
+      {st.measuring && (
+        <div class="measure-readout" role="status">
+          {!measure ? 'Click a point on the model' : !measure.b ? 'Click a second point'
+            : <MeasureText m={measure} />}
+        </div>
+      )}
+      {st.sidebar && vp && <Sidebar id={id} vp={vp} />}
       {pv && (
         <div class="preview-banner">
           <span class="mono">{pv.path}</span>
@@ -378,7 +823,268 @@ function ViewPane() {
   )
 }
 
-// --- bottom panel -----------------------------------------------------------
+/** Blender's tool shelf (T): one active tool plus quick view actions. */
+function Toolbar({ id }: { id: string }) {
+  const st = viewState(id).value
+  const vp = () => viewports.get(id)
+  const tool = (label: string, icon: string, on: boolean, f: () => void, hint: string) => (
+    <button class={on ? 'on' : ''} title={`${label} (${hint})`} aria-label={label} aria-pressed={on} onClick={() => { f(); track(`tool:${label}`) }}>{icon}</button>
+  )
+  return (
+    <div class="toolbar" role="toolbar" aria-label="tools">
+      {tool('Select', '⬚', !st.measuring, () => patchView(id, { measuring: false }), 'click geometry')}
+      {tool('Measure', '📏', st.measuring, () => patchView(id, { measuring: !st.measuring }), 'M')}
+      {tool('Section', '✂', !!st.section, () => patchView(id, { section: st.section ? null : { axis: 'z', at: 0.5, flip: false } }), 'cut plane')}
+      <hr />
+      {tool('Local view', '◎', !!st.isolated, () => { const v = vp(); if (!v) return; if (st.isolated) patchView(id, { isolated: null }); else { const n = selectedParts(v); n.length ? patchView(id, { isolated: n }) : flash('select something first') } }, '/')}
+      {tool('Frame all', '⤢', false, () => vp()?.frame(vp()!.bounds()), 'Home')}
+      {tool('Frame selected', '⊙', false, () => vp()?.frameSelected(), '.')}
+    </div>
+  )
+}
+
+function findNodeById(t: TreeNode | null | undefined, id: number): TreeNode | null {
+  if (!t) return null
+  if (t.id === id) return t
+  for (const c of t.children) { const n = findNodeById(c, id); if (n) return n }
+  return null
+}
+
+/** Blender's sidebar (N): the selected item and the view's settings. */
+function Sidebar({ id, vp }: { id: string; vp: Viewport }) {
+  const [tab, setTab] = useState<'item' | 'view'>('item')
+  const st = viewState(id).value
+  const r = shown.value?.result
+  const node = highlight.value.length ? findNodeById(r?.tree, highlight.value[0]) : null
+  const part = node ? partsOfNode(node).join(', ') || null : null
+  const b = node?.bbox
+  const f = (x: number) => (Math.abs(x) < 1e-9 ? '0' : x.toFixed(2))
+  const setOverlay = (k: keyof Overlays, v: boolean) => patchView(id, { overlays: { ...st.overlays, [k]: v } })
+  return (
+    <aside class="sidebar" aria-label="view sidebar">
+      <nav class="tabs vertical-tabs">
+        <button class={tab === 'item' ? 'on' : ''} onClick={() => setTab('item')}>Item</button>
+        <button class={tab === 'view' ? 'on' : ''} onClick={() => setTab('view')}>View</button>
+      </nav>
+      {tab === 'item' ? (
+        !node ? <div class="dim small">Click geometry to inspect it.</div> : (
+          <div class="props">
+            <div class="mono">{node.mod}{node.label}</div>
+            {node.site && <button class="link" onClick={() => goto(node.site)}>{node.site.file.split('/').pop()}:{lineOf(node.site.file, node.site.start)}</button>}
+            {part && <div><span class="dim">part</span> {part}</div>}
+            {b && <>
+              <div class="dim">location (centre)</div><div class="mono">{b[0].map((x, i) => f((x + b[1][i]) / 2)).join(', ')}</div>
+              <div class="dim">dimensions</div><div class="mono">{b[1].map((x, i) => f(x - b[0][i])).join(' × ')} mm</div>
+              <div class="dim">min</div><div class="mono">{b[0].map(f).join(', ')}</div>
+              <div class="dim">max</div><div class="mono">{b[1].map(f).join(', ')}</div>
+            </>}
+            <div class="dim">children</div><div>{node.children.length}</div>
+          </div>
+        )
+      ) : (
+        <div class="props">
+          <label>field of view <input type="range" min={15} max={90} value={st.fov} aria-label="field of view" onInput={e => patchView(id, { fov: (e.target as HTMLInputElement).valueAsNumber })} /> {st.fov}°</label>
+          <button onClick={() => vp.toggleOrtho()}>{vp.isOrtho ? 'Orthographic → perspective' : 'Perspective → orthographic'} (5)</button>
+          <label>navigation <select value={navigation.value} aria-label="navigation" onChange={e => setNavigation((e.target as HTMLSelectElement).value as Navigation)}>
+            <option value="default">default (left-drag orbits)</option><option value="blender">Blender (middle-drag orbits)</option>
+          </select></label>
+          <div class="dim">overlays</div>
+          {(Object.keys(OVERLAYS) as (keyof Overlays)[]).map(k => (
+            <label key={k} class="check-label"><input type="checkbox" checked={st.overlays[k]} onChange={e => setOverlay(k, (e.target as HTMLInputElement).checked)} /> {OVERLAY_LABELS[k]}</label>
+          ))}
+        </div>
+      )}
+    </aside>
+  )
+}
+
+const OVERLAY_LABELS: Record<keyof Overlays, string> = { grid: 'floor grid', axes: 'axes', edges: 'edges', ghosts: '% and # ghosts', bounds: 'bounding boxes', faceOrientation: 'face orientation', stats: 'statistics' }
+
+const AXIS_VIEW: Record<string, [View, View]> = { x: ['right', 'left'], y: ['back', 'front'], z: ['top', 'bottom'] }
+
+/** Blender's navigation gizmo: the world axes as seen from the camera; click one to look along it. */
+function NavGizmo({ axes, pick }: { axes: Gizmo; pick: (v: View) => void }) {
+  if (!axes.length) return null
+  const R = 30, C = 38
+  // draw back to front so the nearer end overlaps
+  const ends = axes.flatMap(a => [{ ...a, sign: 1 }, { axis: a.axis, x: -a.x, y: -a.y, z: -a.z, sign: -1 }]).sort((p, q) => p.z - q.z)
+  return (
+    <svg class="nav-gizmo" width={C * 2} height={C * 2} viewBox={`0 0 ${C * 2} ${C * 2}`} role="group" aria-label="view axes">
+      {axes.map(a => <line key={a.axis} x1={C} y1={C} x2={C + a.x * R} y2={C + a.y * R} class={`gz-${a.axis}`} />)}
+      {ends.map(e => (
+        <g key={e.axis + e.sign} class={`gz-end gz-${e.axis} ${e.sign < 0 ? 'neg' : ''}`} transform={`translate(${C + e.x * R} ${C + e.y * R})`}
+          onClick={() => pick(AXIS_VIEW[e.axis][e.sign > 0 ? 0 : 1])} role="button" aria-label={`look from ${e.sign > 0 ? '+' : '-'}${e.axis.toUpperCase()}`}>
+          <circle r={e.sign > 0 ? 8 : 6} />
+          {e.sign > 0 && <text dy="3.5">{e.axis.toUpperCase()}</text>}
+        </g>
+      ))}
+    </svg>
+  )
+}
+
+/** Cross-section area of each part at the section plane (useful for stress and flow estimates). */
+function SectionReadout({ vp, section }: { vp: Viewport; section: Section }) {
+  const s = shown.value
+  const areas = useMemo(() => {
+    const at = vp.sectionAt(section) // the plane as set now, not as last applied
+    return at === null ? [] : sectionAreas('xyz'.indexOf(section.axis) as 0 | 1 | 2, at).map(a => ({ ...a, at }))
+  }, [section, s, vp])
+  if (!areas.length) return null
+  return (
+    <div class="section-readout" role="status">
+      <span class="dim">section {section.axis} = {areas[0].at.toFixed(2)} mm</span>
+      {areas.map(a => <span key={a.name}><span class="mono">{a.name}</span> {a.area.toFixed(1)} mm²</span>)}
+    </div>
+  )
+}
+
+function MeasureText({ m }: { m: Measure }) {
+  const d = m.b!.map((x, i) => x - m.a[i])
+  const f = (x: number) => x.toFixed(2)
+  return <><b>{f(Math.hypot(...d))} mm</b> <span class="dim">Δx {f(d[0])} · Δy {f(d[1])} · Δz {f(d[2])}</span></>
+}
+
+/** A header dropdown whose panel floats above everything, so a scrolling header can't clip it. */
+function Popover({ label, title, children }: { label: string; title: string; children: preact.ComponentChildren }) {
+  const [at, setAt] = useState<{ left: number; top: number } | null>(null)
+  const ref = useRef<HTMLDetailsElement>(null)
+  const menu = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!at) return
+    // click elsewhere closes it, like a menu
+    const away = (e: PointerEvent) => {
+      const t = e.target as Node
+      if (!ref.current?.contains(t) && !menu.current?.contains(t)) { ref.current!.open = false; setAt(null) }
+    }
+    addEventListener('pointerdown', away, true)
+    return () => removeEventListener('pointerdown', away, true)
+  }, [at])
+  return (
+    <details class="popover" ref={ref} onToggle={e => {
+      const d = e.currentTarget as HTMLDetailsElement
+      if (!d.open) return setAt(null)
+      const r = d.querySelector('summary')!.getBoundingClientRect()
+      setAt({ left: Math.min(r.left, innerWidth - 230), top: r.bottom + 4 })
+    }}>
+      <summary title={title}>{label}</summary>
+      {/* in <body>: inside the area, a filter or transform would make "fixed" relative to the area */}
+      {at && createPortal(<div class="menu popover-menu" ref={menu} style={{ position: 'fixed', left: at.left, top: at.top }}>{children}</div>, document.body)}
+    </details>
+  )
+}
+
+function ViewHeader({ id }: { id: string }) {
+  const state = viewState(id)
+  const st = state.value
+  const set = (patch: Partial<ViewState>) => { state.value = { ...st, ...patch } }
+  const vp = () => viewports.get(id)
+  const pv = !!preview.value
+  const COLORS: [ColorMode, string][] = [['part', 'part colours'], ['material', 'materials (Analysis)'], ['random', 'random per part'], ['single', 'clay']]
+  return (
+    <>
+      <select class="view-select" aria-label="view" value="" onChange={e => { const v = (e.target as HTMLSelectElement).value as View; if (v) { vp()?.view(v); track(`view:${v}`) } (e.target as HTMLSelectElement).value = '' }}>
+        <option value="">View</option>
+        {(['iso', 'front', 'back', 'right', 'left', 'top', 'bottom'] as View[]).map(v => <option key={v} value={v}>{v}</option>)}
+      </select>
+      <button title="perspective / orthographic (5)" aria-label="perspective or orthographic" onClick={() => vp()?.toggleOrtho()}>⧉</button>
+      <Popover label="Overlays ▾" title="viewport overlays">
+        {(Object.keys(OVERLAYS) as (keyof Overlays)[]).map(k => (
+          <label key={k} class="check-label"><input type="checkbox" checked={st.overlays[k]} onChange={e => set({ overlays: { ...st.overlays, [k]: (e.target as HTMLInputElement).checked } })} /> {OVERLAY_LABELS[k]}</label>
+        ))}
+      </Popover>
+      <span class="seg" role="group" aria-label="shading">
+        {(['wire', 'solid', 'xray'] as Display[]).map(d => (
+          <button key={d} class={st.display === d ? 'on' : ''} disabled={pv} onClick={() => set({ display: d })}
+            title={{ wire: 'wireframe (Shift Z)', solid: 'solid', xray: 'x-ray (Alt Z)' }[d]}>{d}</button>
+        ))}
+      </span>
+      <Popover label="Shading ▾" title="look and shading colour (Z for the pie)">
+        <label class="check-label" title="how the model is drawn">look
+          <select value={st.look} aria-label="look" onChange={e => { const v = (e.target as HTMLSelectElement).value as ViewState['look']; set({ look: v }); track(`view:look ${v}`) }}>
+            <option value="theme">theme's ({LOOKS[theme.value.scene.look].label})</option>
+            {(Object.keys(LOOKS) as Look[]).map(l => <option key={l} value={l}>{LOOKS[l].label}</option>)}
+          </select>
+        </label>
+        {COLORS.map(([c, l]) => <label key={c} class="check-label"><input type="radio" name={`color-${id}`} checked={st.color === c} onChange={() => set({ color: c })} /> {l}</label>)}
+        <label class="check-label"><input type="checkbox" checked={st.overlays.faceOrientation} onChange={e => set({ overlays: { ...st.overlays, faceOrientation: (e.target as HTMLInputElement).checked } })} /> face orientation</label>
+      </Popover>
+      <select value={st.section?.axis ?? ''} title="cut the model with a plane" aria-label="section plane"
+        onChange={e => { const axis = (e.target as HTMLSelectElement).value as Section['axis'] | ''; set({ section: axis ? { axis, at: st.section?.at ?? 0.5, flip: st.section?.flip ?? false } : null }) }}>
+        <option value="">no section</option>
+        <option value="x">section X</option>
+        <option value="y">section Y</option>
+        <option value="z">section Z</option>
+      </select>
+      {st.section && (
+        <>
+          <input type="range" min={0} max={1} step={0.002} value={st.section.at} title="section position" aria-label="section position"
+            onInput={e => set({ section: { ...st.section!, at: Number((e.target as HTMLInputElement).value) } })} />
+          <button title="keep the other side" onClick={() => set({ section: { ...st.section!, flip: !st.section!.flip } })}>flip</button>
+        </>
+      )}
+      <button title="save a PNG of this view" aria-label="screenshot" onClick={() => { screenshot(vp()); track('tool:screenshot') }}>📷</button>
+      <span class="grow" />
+      <button class={st.toolbar ? 'on' : ''} title="toolbar (T)" aria-label="toolbar" onClick={() => set({ toolbar: !st.toolbar })}>T</button>
+      <button class={st.sidebar ? 'on' : ''} title="sidebar (N)" aria-label="sidebar" onClick={() => set({ sidebar: !st.sidebar })}>N</button>
+    </>
+  )
+}
+
+
+// --- outliner -------------------------------------------------------------------
+
+/** Show or hide a part in every 3D view. */
+function setPartHidden(name: string, hide: boolean) {
+  const next = new Set(hiddenParts.value)
+  hide ? next.add(name) : next.delete(name)
+  hiddenParts.value = next
+  for (const v of viewports.values()) v.setHidden(name, hide)
+}
+
+/** Blender's Outliner: the parts with visibility and local view, opening into their instances. */
+function Outliner() {
+  const r = shown.value?.result
+  const [q, setQ] = useState('')
+  const [open, setOpen] = useState<Set<string>>(new Set())
+  if (!r?.parts.length) return <div class="empty">No geometry yet.</div>
+  const needle = q.trim().toLowerCase()
+  // the top-level instances that put triangles into each part
+  const roots = r.tree?.children ?? []
+  const of = (name: string) => roots.filter(n => partsOfNode(n).includes(name))
+  // local view in every 3D view: the Outliner isn't tied to one
+  const isolate = (name: string) => {
+    const ids = [...viewports.keys()]
+    const on = ids.some(id => { const i = viewState(id).value.isolated; return i?.length === 1 && i[0] === name })
+    for (const id of ids) patchView(id, { isolated: on ? null : [name] })
+  }
+  return (
+    <div class="outliner">
+      <input class="outliner-search" placeholder="filter…" aria-label="filter parts" value={q} onInput={e => setQ((e.target as HTMLInputElement).value)} />
+      <div class="tree" role="tree">
+        {r.parts.filter(p => !needle || p.name.toLowerCase().includes(needle)).map(p => {
+          const hidden = hiddenParts.value.has(p.name), isOpen = open.has(p.name)
+          return (
+            <div key={p.name}>
+              <div class="row outliner-row" role="treeitem" aria-expanded={isOpen}>
+                <span class="caret" onClick={() => { const n = new Set(open); isOpen ? n.delete(p.name) : n.add(p.name); setOpen(n) }}>{isOpen ? '▾' : '▸'}</span>
+                <span class="swatch" style={{ background: typeof p.color === 'string' ? p.color : '#9aa3ad' }} />
+                <span class="mono grow">{p.name}</span>
+                <span class="dim small">{(p.volume / 1000).toFixed(2)} cm³</span>
+                <button class="icon" title="local view: show only this part (/)" aria-label={`isolate ${p.name}`} onClick={() => isolate(p.name)}>◎</button>
+                <button class={`icon ${hidden ? 'off' : ''}`} title={hidden ? 'show' : 'hide (H)'} aria-label={`${hidden ? 'show' : 'hide'} ${p.name}`} aria-pressed={!hidden}
+                  onClick={() => { setPartHidden(p.name, !hidden); track('outliner:visibility') }}>{hidden ? '◌' : '👁'}</button>
+              </div>
+              {isOpen && of(p.name).map(n => <InstanceRow key={n.id} n={n} depth={1} sel={new Set(highlight.value)} open={new Set()} />)}
+            </div>
+          )
+        })}
+      </div>
+      {r.ghosts.length > 0 && <div class="dim small outliner-note">{r.ghosts.length} ghost{r.ghosts.length > 1 ? 's' : ''} (% / #): toggle them under Overlays.</div>}
+    </div>
+  )
+}
+
+// --- inspector (tabbed panel) -------------------------------------------------
 
 function Tabs() {
   const [tab, setTab] = useState<'instances' | 'ast' | 'parts' | 'console'>('instances')
@@ -386,12 +1092,12 @@ function Tabs() {
   const issues = r ? r.diags.length : 0
   const failing = r ? r.checks.filter(c => !c.pass).length : 0
   return (
-    <>
-      <nav class="tabs">
-        <button class={tab === 'instances' ? 'on' : ''} onClick={() => setTab('instances')}>Instances</button>
-        <button class={tab === 'ast' ? 'on' : ''} onClick={() => setTab('ast')}>AST</button>
-        <button class={tab === 'parts' ? 'on' : ''} onClick={() => setTab('parts')}>Parts & checks{failing ? ` (${failing}✗)` : ''}</button>
-        <button class={tab === 'console' ? 'on' : ''} onClick={() => setTab('console')}>Console{issues ? ` (${issues})` : ''}</button>
+    <div class="inspector">
+      <nav class="tabs" role="tablist">
+        <button role="tab" aria-selected={tab === 'instances'} class={tab === 'instances' ? 'on' : ''} onClick={() => setTab('instances')}>Instances</button>
+        <button role="tab" aria-selected={tab === 'ast'} class={tab === 'ast' ? 'on' : ''} onClick={() => setTab('ast')}>AST</button>
+        <button role="tab" aria-selected={tab === 'parts'} class={tab === 'parts' ? 'on' : ''} onClick={() => setTab('parts')}>Parts & checks{failing ? ` (${failing}✗)` : ''}</button>
+        <button role="tab" aria-selected={tab === 'console'} class={tab === 'console' ? 'on' : ''} onClick={() => setTab('console')}>Console{issues ? ` (${issues})` : ''}</button>
       </nav>
       <div class="tab-body">
         {tab === 'instances' && <Instances />}
@@ -399,7 +1105,7 @@ function Tabs() {
         {tab === 'parts' && <PartsPanel />}
         {tab === 'console' && <ConsolePanel />}
       </div>
-    </>
+    </div>
   )
 }
 
@@ -423,7 +1129,7 @@ function InstanceRow({ n, depth, sel, open }: { n: TreeNode; depth: number; sel:
   const site = n.site && n.site.file === active.value ? `L${lineOf(n.site.file, n.site.start)}` : n.site ? `${n.site.file.split('/').pop()}:${lineOf(n.site.file, n.site.start)}` : ''
   return (
     <div>
-      <div class={`row ${sel.has(n.id) ? 'sel' : ''} ${n.mod ? 'mod' : ''}`} style={{ paddingLeft: depth * 14 + 4 }} onClick={() => selectInstance(n.id)}>
+      <div class={`row ${sel.has(n.id) ? 'sel' : ''} ${n.mod ? 'mod' : ''}`} style={{ paddingLeft: depth * 14 + 4 }} onClick={() => selectInstance(n.id)} {...pressable(() => selectInstance(n.id))}>
         <span class="caret" onClick={e => { e.stopPropagation(); setExpanded(!isOpen) }}>{n.children.length ? (isOpen ? '▾' : '▸') : ' '}</span>
         <span class="mono">{n.mod}{n.label}</span>
         <span class="dim">{site}</span>
@@ -472,6 +1178,7 @@ function exprItem(e: Expr, src: string, name?: string | null): AstItem {
     case 'func': case 'let': case 'lc_for': case 'lc_let': sub.push(e.body); break
     case 'lc_if': sub.push(e.cond, e.then, ...(e.else ? [e.else] : [])); break
     case 'lc_each': sub.push(e.arg); break
+    case 'lc_cfor': label = 'for (;;)'; sub.push(...e.init.map(x => x.value), e.cond, ...e.update.map(x => x.value), e.body); break
   }
   return { label: pre + label, span: e.span, kids: sub.map(x => exprItem(x, src)) }
 }
@@ -495,7 +1202,7 @@ function AstRow({ it, depth }: { it: AstItem; depth: number }) {
   const [isOpen, setOpen] = useState(depth < 1)
   return (
     <div>
-      <div class="row" style={{ paddingLeft: depth * 14 + 4 }} onClick={() => editor.select(it.span)}>
+      <div class="row" style={{ paddingLeft: depth * 14 + 4 }} onClick={() => editor.select(it.span)} {...pressable(() => editor.select(it.span))}>
         <span class="caret" onClick={e => { e.stopPropagation(); setOpen(!isOpen) }}>{it.kids.length ? (isOpen ? '▾' : '▸') : ' '}</span>
         <span class="mono">{it.label}</span>
         <span class="dim">L{lineOf(active.value ?? '', it.span.start) || ''}</span>
@@ -530,24 +1237,25 @@ function ParamRow({ p }: { p: Param }) {
   let control
   if (p.options) {
     control = (
-      <select value={String(val)} onChange={e => { const raw = (e.target as HTMLSelectElement).value; set(typeof p.options![0].value === 'number' ? Number(raw) : raw) }}>
+      <select aria-label={p.name} value={String(val)} onChange={e => { const raw = (e.target as HTMLSelectElement).value; set(typeof p.options![0].value === 'number' ? Number(raw) : raw) }}>
         {p.options.map(o => <option key={String(o.value)} value={String(o.value)}>{o.label}</option>)}
       </select>
     )
   } else if (typeof val === 'boolean') {
-    control = <input type="checkbox" checked={val} onChange={e => set((e.target as HTMLInputElement).checked)} />
+    control = <input type="checkbox" aria-label={p.name} checked={val} onChange={e => set((e.target as HTMLInputElement).checked)} />
   } else if (typeof val === 'number') {
     const step = p.step ?? (String(val).includes('.') ? 0.1 : 1)
-    const num = (e: Event) => { const v = Number((e.target as HTMLInputElement).value); if (!isNaN(v)) set(v) }
+    // an emptied field means "still typing", not 0
+    const num = (e: Event) => { const el = e.target as HTMLInputElement; if (el.value.trim() !== '' && Number.isFinite(el.valueAsNumber)) set(el.valueAsNumber) }
     control = (
       <>
-        {p.min !== undefined && p.max !== undefined && <input type="range" min={p.min} max={p.max} step={step} value={val} onInput={num} />}
-        <input type="number" step={step} value={val} onChange={num} />
+        {p.min !== undefined && p.max !== undefined && <input type="range" aria-label={p.name} min={p.min} max={p.max} step={step} value={val} onInput={num} />}
+        <input type="number" aria-label={p.name} step={step} value={val} onChange={num} />
       </>
     )
   } else {
     control = (
-      <input type="text" value={Array.isArray(val) ? formatParam(val) : String(val)} onChange={e => {
+      <input type="text" aria-label={p.name} value={Array.isArray(val) ? formatParam(val) : String(val)} onChange={e => {
         const raw = (e.target as HTMLInputElement).value
         if (!Array.isArray(val)) return set(raw)
         try { const v = JSON.parse(raw); if (Array.isArray(v) && v.every(x => typeof x === 'number')) set(v) } catch { flash('expected a list like [1, 2, 3]') }
@@ -565,7 +1273,7 @@ function ParamRow({ p }: { p: Param }) {
 function PartsPanel() {
   const r = shown.value?.result
   const latest = result.value?.ok ? result.value : r // during an error, keep the last good checks
-  const [hidden, setHidden] = useState<Set<string>>(new Set())
+  const hidden = hiddenParts.value
   if (!r) return <div class="empty">No geometry yet.</div>
   const exportPart = (name: string) => act(async () => flash(`wrote ${(await exportStl(name)).join(', ')}`))()
   return (
@@ -575,12 +1283,12 @@ function PartsPanel() {
         <tbody>
           {r.parts.map(p => (
             <tr key={p.name}>
-              <td><input type="checkbox" checked={!hidden.has(p.name)} onChange={e => {
+              <td><input type="checkbox" aria-label={`show ${p.name}`} checked={!hidden.has(p.name)} onChange={e => {
                 const show = (e.target as HTMLInputElement).checked
                 const next = new Set(hidden)
                 show ? next.delete(p.name) : next.add(p.name)
-                setHidden(next)
-                viewport?.setHidden(p.name, !show)
+                hiddenParts.value = next
+                for (const v of viewports.values()) v.setHidden(p.name, !show)
               }} /></td>
               <td class="mono">{p.name}</td>
               <td>{fmtBox(p.bbox)}</td>
@@ -620,4 +1328,57 @@ function ConsolePanel() {
   )
 }
 
+// --- areas ------------------------------------------------------------------------
+
+defineArea('editor', { label: 'Code', icon: '✎', single: true, render: () => <div class="editor-area"><EditorPane /></div>, header: () => <EditorHeader /> })
+defineArea('viewport', { label: '3D View', icon: '◆', render: l => <ViewPane id={l.id} />, header: l => <ViewHeader id={l.id} /> })
+defineArea('files', { label: 'Files', icon: '🗀', render: () => <FileList /> })
+defineArea('params', { label: 'Parameters', icon: '⚙', render: () => <div class="params-area"><Params /></div> })
+defineArea('inspector', { label: 'Inspector', icon: '☰', render: () => <Tabs /> })
+defineArea('instances', { label: 'Instances', icon: '⌥', render: () => <div class="tab-body"><Instances /></div> })
+defineArea('ast', { label: 'AST', icon: '⟨⟩', render: () => <div class="tab-body"><AstPanel /></div> })
+defineArea('parts', { label: 'Parts & Checks', icon: '✓', render: () => <div class="tab-body"><PartsPanel /></div> })
+defineArea('console', { label: 'Console', icon: '›_', render: () => <div class="tab-body"><ConsolePanel /></div> })
+defineArea('chat', { label: 'Chat', icon: '✦', single: true, render: () => <Chat /> })
+defineArea('voice', { label: 'Voice', icon: '◉', single: true, render: () => <VoiceArea />, header: () => <VoiceHeader /> })
+defineArea('analysis', { label: 'Analysis', icon: '∿', render: () => <AnalysisPanel /> })
+defineArea('outliner', { label: 'Outliner', icon: '☷', render: () => <Outliner /> })
+defineArea('usage', { label: 'Usage', icon: '◷', render: () => <div class="tab-body"><UsageArea /></div> })
+defineArea('performance', { label: 'Performance', icon: '⏱', render: () => <div class="tab-body"><PerformanceArea /></div> })
+defineArea('spend', { label: 'LLM Spend', icon: '$', render: () => <div class="tab-body"><SpendArea /></div> })
+defineArea('server', { label: 'Server', icon: '⇄', render: () => <div class="tab-body"><ServerArea /></div> })
+defineArea('pcb', { label: 'PCB', icon: '▦', render: l => <PcbArea id={l.id} />, header: l => <PcbHeader id={l.id} /> })
+defineArea('schematic', { label: 'Schematic', icon: '⌁', render: l => <SchematicArea id={l.id} />, header: l => <SchematicHeader id={l.id} /> })
+defineArea('boardchecks', { label: 'Board Checks', icon: '☑', render: () => <BoardChecksArea /> })
+defineArea('circuit', { label: 'Circuit', icon: '⌇', render: () => <CircuitArea />, header: () => <CircuitHeader /> })
+defineArea('calculators', { label: 'Calculators', icon: 'Ω', render: () => <CalculatorsArea /> })
+
+// usage tracking: where time goes, sampled once a second (see usage.ts)
+const areaTypeOf = (id: string | null) => {
+  let t: string | null = null
+  const visit = (n: import('./areas').Node) => { if (n.kind === 'area') { if (n.id === id) t = n.type } else { visit(n.a); visit(n.b) } }
+  visit(activeSpace().root)
+  return t
+}
+sampleWith(() => {
+  const keys = [`workspace:${activeId.value}`, `theme:${theme.value.label}`]
+  const t = areaTypeOf(hovered.value)
+  if (t) keys.push(`area:${t}`)
+  const vp = hovered.value ? viewports.get(hovered.value) : undefined
+  if (vp && hovered.value) {
+    const st = viewState(hovered.value).value
+    keys.push(`view:${st.display}`, `view:${vp.isOrtho ? 'orthographic' : 'perspective'}`)
+    if (st.section) keys.push('view:section')
+    if (st.isolated) keys.push('view:local view')
+    if (heatmap.value) keys.push(`view:heatmap ${heatmap.value.legend.title}`)
+  }
+  return keys
+})
+
+function EditorHeader() {
+  return <span class="mono dim area-file">{active.value ?? 'no file'}{dirty.value && <span class="dot" title="unsaved"> ●</span>}</span>
+}
+
 render(<App />, document.getElementById('app')!)
+// this module owns WebGL contexts and global listeners: reload the page rather than hot-swap it
+import.meta.hot?.accept(() => location.reload())

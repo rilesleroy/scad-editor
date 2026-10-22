@@ -20,16 +20,38 @@ export const toast = signal<string | null>(null)
 export const preview = signal<{ path: string; positions: Float32Array; size: number[] } | null>(null)
 export const autosave = signal(stored('scad.autosave', 'on') !== 'off')
 
-/** Disk contents of every .scad in the project (the active file's buffer may differ). */
+/** Disk contents of every text file the editor opens (.scad models, .cir/.sp SPICE netlists);
+ *  the active file's buffer may differ. */
 export const disk = new Map<string, string>()
+/** Files the editor opens as text. Only .scad files are models (evaluated to geometry). */
+export const TEXT_FILE = /\.(scad|cir|sp)$/i
+export const isModel = (p: string | null | undefined): p is string => !!p && /\.scad$/i.test(p) // TEXT_FILE and the servers ignore case
+/** KiCad boards (.kicad_pcb) in the project: models read them through pcb_*(). */
+export const boards = new Map<string, string>()
+/** KiCad schematics (.kicad_sch) in the project, for the Schematic area and the agent. */
+export const schematics = new Map<string, string>()
+/** Bumped whenever a board or schematic is added, changed or removed (the maps aren't signals). */
+export const docsRev = signal(0)
+const KICAD = /\.kicad_(pcb|sch)$/i
+const kicadMap = (p: string) => (/\.kicad_pcb$/i.test(p) ? boards : schematics)
 
-/** Set by the Editor component. */
-export const editor = {
+/** Edits while no Code area is open (maximized 3D view, a workspace without code): the buffer
+ *  still changes, is evaluated and autosaved, exactly as the editor's onChange would do. */
+const detached = {
   focus: () => {},
-  setDoc: (_text: string, _external?: boolean) => {},
   select: (_span: Span) => {},
-  replace: (_span: Span, _text: string) => {},
+  setDoc(t: string, external = false) {
+    text.value = t
+    dirty.value = !external && t !== disk.get(active.value ?? '')
+    scheduleEval()
+    if (dirty.value) scheduleSave()
+  },
+  replace(span: Span, r: string) { editor.setDoc(text.value.slice(0, span.start) + r + text.value.slice(span.end)) },
 }
+
+/** Set by the Editor component while one is mounted. */
+export const editor = { ...detached }
+export const detachEditor = () => { Object.assign(editor, detached) }
 
 /** Set by the viewport: base64 PNG of the model from the given views. */
 export const view = {
@@ -47,31 +69,66 @@ let seq = 0
 let meshSeq = 0
 const meshWaiters = new Map<number, (p: Float32Array | null) => void>()
 const evalWaiters: { seq: number; resolve: (r: EvalResult) => void }[] = []
+/** The last evaluations, newest last, for the Performance area. */
+export type EvalRecord = { at: number; file: string; ok: boolean; evalMs: number; geomMs: number; tris: number; nodes: number; misses: number; hits: number }
+export const evalLog = signal<EvalRecord[]>([])
+
+/** Replies below this seq belong to a file that is no longer open. */
+let openSeq = 0
 
 worker.onmessage = (e: MessageEvent<WorkerReply>) => {
   const m = e.data
   if (m.type === 'mesh') return meshWaiters.get(m.seq)?.(m.positions)
   busy.value = m.seq !== seq
-  result.value = m.result
-  if (m.result.ok) shown.value = { result: m.result, seq: m.seq }
+  if (m.seq >= openSeq) {
+    const st = m.result.stats
+    evalLog.value = [...evalLog.value.slice(-199), { at: Date.now(), file: active.value ?? '', ok: m.result.ok, evalMs: st.evalMs, geomMs: st.geomMs, tris: st.tris, nodes: st.nodes, misses: st.misses, hits: st.hits }]
+    result.value = m.result
+    if (m.result.ok) {
+      highlight.value = remapSelection(shown.value?.result.tree, m.result.tree, highlight.value)
+      shown.value = { result: m.result, seq: m.seq }
+    }
+  }
   // the worker coalesces edits, so a reply answers every request up to its seq
   for (let i = evalWaiters.length - 1; i >= 0; i--) {
     if (evalWaiters[i].seq <= m.seq) { evalWaiters[i].resolve(m.result); evalWaiters.splice(i, 1) }
   }
 }
 
+/** Instance ids are per evaluation: carry a selection over to the new tree by call site and label
+ *  (the k-th instance from the same call), dropping instances that no longer exist. */
+function remapSelection(before: TreeNode | null | undefined, after: TreeNode | null, ids: number[]): number[] {
+  if (!ids.length) return ids
+  if (!before || !after) return []
+  const keys = (t: TreeNode) => {
+    const seen = new Map<string, number>(), byId = new Map<number, string>(), byKey = new Map<string, number>()
+    const visit = (n: TreeNode) => {
+      const site = `${n.site?.file}:${n.site?.start}:${n.label}`
+      const k = seen.get(site) ?? 0
+      seen.set(site, k + 1)
+      byId.set(n.id, `${site}#${k}`)
+      byKey.set(`${site}#${k}`, n.id)
+      n.children.forEach(visit)
+    }
+    visit(t)
+    return { byId, byKey }
+  }
+  const old = keys(before).byId, neu = keys(after).byKey
+  return ids.flatMap(id => { const k = old.get(id); const n = k === undefined ? undefined : neu.get(k); return n === undefined ? [] : [n] })
+}
+
 export function evaluate(): number {
   const entry = active.value
-  if (!entry) return seq
+  if (!isModel(entry)) return seq // a netlist: the Circuit area runs it
   busy.value = true
-  const req: EvalRequest = { type: 'eval', seq: ++seq, files: { ...Object.fromEntries(disk), [entry]: text.value }, entry }
+  const req: EvalRequest = { type: 'eval', seq: ++seq, files: { ...Object.fromEntries(boards), ...Object.fromEntries(disk), [entry]: text.value }, entry }
   worker.postMessage(req)
   return seq
 }
 
 /** Evaluate now and wait for the result. */
 export function evalNow(): Promise<EvalResult | null> {
-  if (!active.value) return Promise.resolve(null)
+  if (!isModel(active.value)) return Promise.resolve(null)
   const s = evaluate()
   return new Promise(resolve => evalWaiters.push({ seq: s, resolve }))
 }
@@ -117,21 +174,28 @@ export async function writeFile(p: string, body: string | Blob, create = false) 
   }
 }
 
-/** Re-read the file tree; load new .scad files, forget deleted ones. */
+/** Re-read the file tree; load new text files, forget deleted ones. */
 export async function refreshTree() {
   const r: { files: string[]; dirs: string[] } = await fetch('/api/files').then(x => x.json())
   files.value = r.files
   dirs.value = r.dirs
-  const scad = new Set(r.files.filter(f => f.endsWith('.scad')))
+  const scad = new Set(r.files.filter(f => TEXT_FILE.test(f)))
   for (const f of [...disk.keys()]) if (!scad.has(f)) disk.delete(f)
   if (preview.value && !r.files.includes(preview.value.path)) preview.value = null
   await Promise.all([...scad].filter(f => !disk.has(f)).map(async f => disk.set(f, await readFile(f))))
+  const docs = new Set(r.files.filter(f => KICAD.test(f)))
+  let changed = false
+  for (const m of [boards, schematics]) for (const f of [...m.keys()]) if (!docs.has(f)) { m.delete(f); changed = true }
+  const added = [...docs].filter(f => !kicadMap(f).has(f))
+  await Promise.all(added.map(async f => kicadMap(f).set(f, await readFile(f))))
+  if (added.length || changed) docsRev.value++
+  if (added.some(f => /\.kicad_pcb$/i.test(f))) scheduleEval(30) // a model may have been waiting for this board
 }
 
 export async function loadProject() {
   await refreshTree()
   const want = decodeURIComponent(location.hash.slice(1))
-  open(disk.has(want) ? want : files.value.find(f => f.endsWith('.scad')) ?? null)
+  open(disk.has(want) ? want : files.value.find(isModel) ?? null)
 }
 
 async function api(path: string, method: string) {
@@ -139,10 +203,10 @@ async function api(path: string, method: string) {
   if (!r.ok) throw new Error(await r.text())
 }
 
-export async function createFile(p: string) {
+export async function createFile(p: string, body?: string) {
   if (disk.has(p)) throw new Error(`${p} already exists`)
-  const name = p.split('/').pop()!.replace(/\.scad$/, '')
-  await writeFile(p, `// ${name}\n$fn = 48;\n\npart("${name}") cube([20, 20, 10]);\n`, true)
+  const name = p.split('/').pop()!.replace(/\.scad$/i, '')
+  await writeFile(p, body ?? (isModel(p) ? `// ${name}\n$fn = 48;\n\npart("${name}") cube([20, 20, 10]);\n` : ''), true)
   await refreshTree()
   open(p)
 }
@@ -163,7 +227,10 @@ export async function createFolder(p: string) {
 
 /** Rename or move a file or folder; the open file follows if it moved. */
 export async function move(from: string, to: string) {
-  if (active.value && (active.value === from || active.value.startsWith(from + '/')) && dirty.value) await save()
+  const inside = !!active.value && (active.value === from || active.value.startsWith(from + '/'))
+  // saving now would overwrite the outside change the conflict banner is asking about
+  if (inside && conflict.value) throw new Error(`${active.value} changed on disk; choose "Load disk version" or "Keep mine" first`)
+  if (inside && dirty.value) await save()
   await api(`/api/move?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`, 'POST')
   const was = active.value
   await refreshTree()
@@ -183,20 +250,21 @@ export async function remove(p: string) {
   if (wasOpen) {
     dirty.value = false
     active.value = null
-    open(files.value.find(f => f.endsWith('.scad')) ?? null)
+    open(files.value.find(isModel) ?? null)
   }
 }
 
 /** Write STL files for the open file's parts next to it: <name>.stl for a single unnamed
  *  part, else <name>_<part>.stl. Uses only a successful, current evaluation. */
 export async function exportStl(only?: string): Promise<string[]> {
-  const r = result.value
   const file = active.value
-  if (!file || !r) throw new Error('no file is open')
+  if (file && !isModel(file)) throw new Error(`${file} is a netlist, not a model: nothing to export`)
+  const r = await evalNow() // the geometry of the text as it is now, not an earlier evaluation
+  if (!file || !r || active.value !== file) throw new Error('no file is open')
   if (!r.ok) throw new Error(`${file} has errors; fix them before exporting`)
   const parts = r.parts.filter(p => !only || p.name === only)
   if (!parts.length) throw new Error(only ? `no part named "${only}" (parts: ${r.parts.map(p => p.name).join(', ')})` : 'nothing to export')
-  const base = file.replace(/\.scad$/, '')
+  const base = file.replace(/\.scad$/i, '')
   const written: string[] = []
   for (const p of parts) {
     const out = r.parts.length === 1 && p.name === 'main' ? `${base}.stl` : `${base}_${p.name.replace(/[^\w.-]+/g, '_')}.stl`
@@ -225,6 +293,7 @@ export function open(p: string | null): Promise<boolean> {
   text.value = p ? disk.get(p) ?? '' : ''
   dirty.value = conflict.value = false
   highlight.value = []
+  openSeq = seq + 1 // replies still on their way are for the previous file
   shown.value = result.value = null
   history.replaceState(null, '', p ? `#${p}` : '#')
   editor.setDoc(text.value)
@@ -331,13 +400,28 @@ export function flash(msg: string) {
 }
 
 // hot reload: any editor (Claude Code, VS Code, vim) saving a .scad re-runs the model
-import.meta.hot?.on('scad:file', async ({ path, kind }: { path: string; kind: string }) => {
+async function onFileEvent({ path, kind }: { path: string; kind: string }) {
+  // a board changed: models built around it re-evaluate
+  if (KICAD.test(path)) {
+    const m = kicadMap(path)
+    if (kind === 'unlink') m.delete(path)
+    else {
+      let t: string
+      try { t = await readFile(path) } catch { return }
+      if (m.get(path) === t) return // unchanged: a resync replays every document we hold
+      m.set(path, t)
+    }
+    docsRev.value++
+    if (m === boards) scheduleEval(30)
+    return
+  }
   if (kind === 'unlink') {
     disk.delete(path)
     files.value = files.value.filter(f => f !== path)
     return
   }
-  const t = await readFile(path)
+  let t: string
+  try { t = await readFile(path) } catch { return } // gone again already; a tree event follows
   if (!files.value.includes(path)) files.value = [...files.value, path].sort()
   if (disk.get(path) === t || writing.get(path) === t) return // nothing new, or our own write landing
   disk.set(path, t)
@@ -346,9 +430,46 @@ import.meta.hot?.on('scad:file', async ({ path, kind }: { path: string; kind: st
     else if (t !== text.value) conflict.value = true
   }
   scheduleEval(30)
-})
+}
 
-import.meta.hot?.on('scad:tree', () => { void refreshTree() })
+// file events: Vite's HMR channel under the Node dev server, Server-Sent Events from the Rust server
+if (import.meta.hot) {
+  import.meta.hot.on('scad:file', onFileEvent)
+  import.meta.hot.on('scad:tree', () => { void refreshTree() })
+} else {
+  // after a reconnect (server restart) or when the server dropped events, re-read everything we hold
+  const resync = async () => {
+    await refreshTree()
+    // boards and schematics too: refreshTree only loads ones it hasn't seen
+    for (const f of [...disk.keys(), ...boards.keys(), ...schematics.keys()]) void onFileEvent({ path: f, kind: 'change' })
+  }
+  let events: EventSource | null = null
+  const connect = () => {
+    if (events) return
+    events = new EventSource('/api/events')
+    events.addEventListener('scad:file', e => { void onFileEvent(JSON.parse((e as MessageEvent).data)) })
+    events.addEventListener('scad:tree', () => { void refreshTree() })
+    events.addEventListener('scad:resync', () => { void resync() })
+    events.addEventListener('open', () => { if (files.value.length) void resync() })
+  }
+  // An open stream holds one of the browser's 6 connections to this server, so background tabs
+  // let theirs go after a minute (and resync when they come back), unless agent work is running.
+  let idle: ReturnType<typeof setTimeout> | undefined
+  addEventListener('visibilitychange', () => {
+    clearTimeout(idle)
+    if (!document.hidden) return connect()
+    idle = setTimeout(() => {
+      if (!document.hidden || holdEvents > 0) return
+      events?.close()
+      events = null
+    }, 60_000)
+  })
+  connect()
+}
+
+/** While > 0 (an agent run), the file-event stream stays open even in a background tab. */
+let holdEvents = 0
+export const holdFileEvents = () => { holdEvents++; return () => { holdEvents-- } }
 
 export function takeDisk() {
   const p = active.value

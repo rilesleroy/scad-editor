@@ -1,8 +1,10 @@
 // Vite plugin: serves the CAD project folder to the browser, pushes file changes, stores
 // LLM API keys, and proxies LLM requests so keys never reach the browser.
-//   GET /api/files · GET|PUT|DELETE /api/file?path= (.scad / .stl only; PUT &create=1 won't overwrite)
+//   GET /api/files · GET|PUT|DELETE /api/file?path= (project files only; PUT &create=1 won't overwrite)
 //   POST /api/mkdir?path= · POST /api/move?from=&to=
 //   GET /api/chats · GET|PUT|DELETE /api/chat?id=  (chat history, kept beside the keys)
+//   POST /api/voice/session {settings} → { signed_url }  (ElevenLabs brainstorm agent, created on first use)
+//   GET /api/voice/voices → [{ id, name, category, preview, labels }]
 //   GET /api/keys · PUT /api/keys {provider, key}  (key "" removes it)
 //   ANY /llm/<provider>/<path> → <provider base>/<path> with the key added
 import { createHash } from 'node:crypto'
@@ -10,7 +12,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Plugin } from 'vite'
-import { PROVIDERS, provider, type KeyStatus } from '../src/agent/providers.ts'
+import { KEYED, VOICE, provider, type KeyStatus } from '../src/agent/providers.ts'
+import { applyVoiceSettings } from '../src/agent/voice-agent.ts'
 
 const LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/
 const SKIP_DIRS = new Set(['node_modules', '.git'])
@@ -38,9 +41,21 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
   const safe = (p: string) => {
     const abs = path.resolve(ROOT, p)
     if (!inside(abs)) throw new Error('path is outside the project')
+    // check the nearest entry that exists, so new subfolders work; lstat so a dangling link counts
+    let a = abs
+    while (!fs.lstatSync(a, { throwIfNoEntry: false })) a = path.dirname(a)
     let real: string
-    try { real = fs.realpathSync(abs) } catch { real = path.join(fs.realpathSync(path.dirname(abs)), path.basename(abs)) }
+    try { real = fs.realpathSync(a) } catch { throw new Error('path is outside the project') } // dangling link
     if (!inside(real)) throw new Error('path is outside the project')
+    return abs
+  }
+
+  // an entry to remove or rename: only its folder is resolved, never the entry itself, so a stale
+  // (dangling) link inside the project can be cleaned up; removing or moving a link never touches its target
+  const safeEntry = (p: string) => {
+    const abs = path.resolve(ROOT, p)
+    if (!inside(abs) || abs === ROOT) throw new Error('path is outside the project')
+    safe(path.relative(ROOT, path.dirname(abs)) || '.')
     return abs
   }
 
@@ -49,11 +64,16 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
       if (e.name.startsWith('.') || SKIP_DIRS.has(e.name)) continue
       const p = path.join(dir, e.name)
       if (e.isDirectory()) { out.dirs.push(rel(p)); list(p, out) }
-      else if (/\.(scad|stl)$/i.test(e.name)) out.files.push(rel(p))
+      else if (PROJECT_FILE.test(e.name)) out.files.push(rel(p))
     }
     return out
   }
-  const PROJECT_FILE = /\.(scad|stl)$/i
+  // models, their exports, the KiCad boards/schematics they're built around, and SPICE netlists
+  // (not KiCad's _autosave-<name> copies, which would show up as a second board or schematic)
+  const PROJECT_FILE = /^(?!.*(?:^|[/\\])_autosave-[^/\\]*$).*\.(scad|stl|kicad_pcb|kicad_sch|cir|sp)$/i
+  // everything but exports: an open page re-reads these when they change on disk
+  const LIVE_FILE = /^(?!.*(?:^|[/\\])_autosave-[^/\\]*$).*\.(scad|kicad_pcb|kicad_sch|cir|sp)$/i
+  const TYPES = '.scad, .stl, .kicad_pcb, .kicad_sch, .cir or .sp'
   // names the UI may create: no dot-files, no separators beyond '/', nothing odd
   const validName = (p: string) => p.split('/').every(seg => /^[\w][\w .()+-]*$/.test(seg))
 
@@ -95,6 +115,54 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
     } finally { fs.closeSync(fd) }
   }
 
+  // The voice agent's id, and a hash of the config it was last given, beside the keys.
+  const voiceFile = path.join(path.dirname(keyFile), 'voice.json')
+  const elevenlabs = () => {
+    const [key] = keyFor(VOICE.id)
+    if (!key) throw new Error('No ElevenLabs API key. Paste one under 🔑 API keys.')
+    const base = (process.env.ELEVENLABS_BASE_URL ?? VOICE.base).replace(/\/+$/, '')
+    return async (method: string, p: string, body?: unknown) => {
+      const r = await fetch(`${base}${p}`, { method, headers: { 'xi-api-key': key, 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) })
+      const text = await r.text()
+      if (!r.ok) throw Object.assign(new Error(`ElevenLabs ${r.status}: ${text.slice(0, 300)}`), { status: r.status })
+      return JSON.parse(text)
+    }
+  }
+
+  async function voiceVoices() {
+    const r = await elevenlabs()('GET', '/v2/voices?page_size=100&include_total_count=false&sort=name&sort_direction=asc')
+    return (r.voices ?? []).map((v: Record<string, unknown>) => ({ id: v.voice_id, name: v.name, category: v.category, preview: v.preview_url, labels: v.labels }))
+  }
+
+  async function voiceSession(settings: unknown): Promise<{ signed_url: string }> {
+    const agent = applyVoiceSettings(settings) // the Voice area's choices over voice-agent.json
+    const call = elevenlabs()
+    const hash = createHash('sha1').update(JSON.stringify(agent)).digest('hex')
+    let saved: { agent_id?: string; hash?: string } = {}
+    try { saved = JSON.parse(fs.readFileSync(voiceFile, 'utf8')) } catch { /* first use */ }
+    const save = (agent_id: string) => {
+      fs.mkdirSync(path.dirname(voiceFile), { recursive: true, mode: 0o700 })
+      const tmp = `${voiceFile}.${process.pid}.tmp`
+      fs.writeFileSync(tmp, JSON.stringify({ agent_id, hash }), { mode: 0o600 })
+      fs.renameSync(tmp, voiceFile)
+    }
+    if (saved.agent_id && saved.hash !== hash) {
+      try { await call('PATCH', `/v1/convai/agents/${saved.agent_id}`, agent); save(saved.agent_id) }
+      catch (e) { if ((e as { status?: number }).status === 404) saved = {}; else throw e } // deleted in the dashboard
+    }
+    const create = async () => {
+      const id = (await call('POST', '/v1/convai/agents/create', agent)).agent_id as string
+      save(id)
+      return id
+    }
+    const signed = (id: string) => call('GET', `/v1/convai/conversation/get-signed-url?agent_id=${encodeURIComponent(id)}`)
+    if (!saved.agent_id) saved.agent_id = await create()
+    // the agent can vanish with the config unchanged (deleted in the dashboard, key for another account)
+    try { return await signed(saved.agent_id) }
+    catch (e) { if ((e as { status?: number }).status !== 404) throw e }
+    return signed(await create())
+  }
+
   const json = (res: ServerResponse, status: number, data: unknown) => {
     res.statusCode = status
     res.setHeader('content-type', 'application/json')
@@ -105,7 +173,7 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
     const url = new URL(req.url ?? '/', 'http://local')
     const [, id, ...rest] = url.pathname.split('/')
     const p = provider(id)
-    if (!p) return json(res, 404, { error: { message: `unknown provider ${id}` } })
+    if (!p || p.kind === 'voice') return json(res, 404, { error: { message: `unknown provider ${id}` } })
     const [key] = keyFor(id)
     if (p.needsKey && !key) return json(res, 401, { error: { message: `No API key for ${p.label}. Paste one in the chat panel (Keys).` } })
     // <NAME>_BASE_URL overrides the upstream, as it does for the providers' own SDKs
@@ -145,7 +213,7 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
     configureServer(server) {
       server.watcher.add(ROOT)
       const notify = (kind: string) => (file: string) => {
-        if (inside(file) && file.endsWith('.scad')) server.ws.send({ type: 'custom', event: 'scad:file', data: { path: rel(file), kind } })
+        if (inside(file) && LIVE_FILE.test(file)) server.ws.send({ type: 'custom', event: 'scad:file', data: { path: rel(file), kind } })
       }
       server.watcher.on('change', notify('change')).on('add', notify('add')).on('unlink', notify('unlink'))
       // anything appearing or disappearing (files, folders, STLs) refreshes the file tree
@@ -178,12 +246,18 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
           }
           if (url.pathname === '/move' && req.method === 'POST') {
             const from = url.searchParams.get('from') ?? '', to = url.searchParams.get('to') ?? ''
-            const a = safe(from), b = safe(to)
-            if (a === ROOT) throw new Error('cannot move the project root')
+            if (path.resolve(ROOT, from) === ROOT) throw new Error('cannot move the project root')
+            const a = safeEntry(from), b = safe(to)
             if (!validName(to)) throw new Error(`invalid name: ${to}`)
-            const isDir = fs.statSync(a).isDirectory()
-            if (!isDir && !PROJECT_FILE.test(to)) throw new Error('files must stay .scad or .stl')
-            if (fs.existsSync(b)) throw new Error(`${to} already exists`)
+            const isDir = fs.lstatSync(a).isDirectory()
+            if (!isDir && !PROJECT_FILE.test(to)) throw new Error(`files must stay ${TYPES}`)
+            // the same entry under another case is a case-only rename on a case-insensitive disk;
+            // lstat, so a link renamed onto its own target can't replace the file with the link
+            const lb = fs.lstatSync(b, { throwIfNoEntry: false })
+            if (lb) {
+              const la = fs.lstatSync(a)
+              if (la.ino !== lb.ino || la.dev !== lb.dev || a.toLowerCase() !== b.toLowerCase()) throw new Error(`${to} already exists`)
+            }
             if (isDir && (b + path.sep).startsWith(a + path.sep)) throw new Error('cannot move a folder into itself')
             fs.mkdirSync(path.dirname(b), { recursive: true })
             fs.renameSync(a, b)
@@ -216,6 +290,15 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
               return res.end('ok')
             }
           }
+          if (url.pathname === '/voice/voices' && req.method === 'GET') {
+            try { return json(res, 200, await voiceVoices()) }
+            catch (e) { return json(res, 502, { error: { message: (e as Error).message } }) }
+          }
+          if (url.pathname === '/voice/session' && req.method === 'POST') {
+            const raw = String(await body(req))
+            try { return json(res, 200, await voiceSession(raw ? JSON.parse(raw) : {})) }
+            catch (e) { return json(res, 502, { error: { message: (e as Error).message } }) }
+          }
           if (url.pathname === '/keys') {
             if (req.method === 'PUT') {
               const { provider: id, key } = JSON.parse(String(await body(req))) as { provider: string; key: string }
@@ -225,7 +308,7 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
               else delete keys[id]
               writeKeys(keys)
             }
-            const status: KeyStatus[] = PROVIDERS.map(p => {
+            const status: KeyStatus[] = KEYED.map(p => {
               const [k, source] = keyFor(p.id)
               return { id: p.id, hasKey: !!k, hint: k ? `…${k.slice(-4)}` : '', source }
             })
@@ -233,24 +316,27 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
           }
           if (url.pathname === '/file') {
             const p = url.searchParams.get('path') ?? ''
-            const abs = safe(p)
+            const abs = req.method === 'DELETE' ? '' : safe(p) // delete checks the entry itself (safeEntry)
             if (req.method === 'GET') {
               res.setHeader('content-type', 'text/plain; charset=utf-8')
               return res.end(fs.readFileSync(abs))
             }
             if (req.method === 'DELETE') {
-              if (abs === ROOT) throw new Error('cannot delete the project root')
-              if (fs.statSync(abs).isDirectory()) {
-                if (fs.readdirSync(abs).some(n => n !== '.DS_Store')) throw new Error(`${p} is not empty`)
-                fs.rmSync(abs, { recursive: true }) // only a stray .DS_Store can be inside
+              if (path.resolve(ROOT, p) === ROOT) throw new Error('cannot delete the project root')
+              const entry = safeEntry(p)
+              if (fs.lstatSync(entry).isDirectory()) {
+                if (fs.readdirSync(entry).some(n => n !== '.DS_Store')) throw new Error(`${p} is not empty`)
+                // rmdir fails if a file appeared since the check, instead of deleting it with the folder
+                fs.rmSync(path.join(entry, '.DS_Store'), { force: true })
+                fs.rmdirSync(entry)
               } else {
-                if (!PROJECT_FILE.test(p)) throw new Error('only .scad and .stl files can be deleted')
-                fs.unlinkSync(abs)
+                if (!PROJECT_FILE.test(p)) throw new Error(`only ${TYPES} files can be deleted`)
+                fs.unlinkSync(entry) // a link goes, its target stays
               }
               return res.end('ok')
             }
             if (req.method === 'PUT') {
-              if (!PROJECT_FILE.test(p)) throw new Error('only .scad and .stl files can be written')
+              if (!PROJECT_FILE.test(p)) throw new Error(`only ${TYPES} files can be written`)
               const exists = fs.existsSync(abs)
               if (exists && url.searchParams.has('create')) throw new Error(`${p} already exists`)
               if (!exists && !validName(p)) throw new Error(`invalid file name: ${p}`) // existing files may keep odd names

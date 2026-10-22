@@ -146,9 +146,10 @@ export class Kernel {
         const lo = u.g.dim === 3 ? u.g.m.boundingBox().min : [...u.g.cs.bounds().min, 0]
         const hi = u.g.dim === 3 ? u.g.m.boundingBox().max : [...u.g.cs.bounds().max, 1]
         const size = [0, 1, 2].map(i => hi[i] - lo[i])
-        const k = [0, 1, 2].map(i => (a.size[i] > 0 && size[i] > 0 ? a.size[i] / size[i] : NaN))
-        const auto = Math.max(...k.filter(x => !isNaN(x)), 1)
-        const s = k.map((x, i) => (isNaN(x) ? (a.auto[i] ? auto : 1) : x))
+        const k = [0, 1, 2].map(i => (a.size[i] > 0 && size[i] > 0 ? a.size[i] / size[i] : 1))
+        // as OpenSCAD: auto axes take the scale of the axis with the largest new size (x, y only in 2D)
+        const maxdim = [0, 1, 2].slice(0, u.g.dim).reduce((m, i) => (a.size[i] > a.size[m] ? i : m), 0)
+        const s = k.map((x, i) => (a.auto[i] && !(a.size[i] > 0) ? k[maxdim] : x))
         n.matrix = M.scale(s)
         const g = this.apply(u.g, n.matrix)
         if (u.temp) this.free(u.g)
@@ -216,12 +217,25 @@ export class Kernel {
         return [{ dim: 3, m }, true]
       }
       case 'rotate_extrude': {
+        if (!a.angle) return [null, true] // OpenSCAD builds nothing for a zero sweep
         const u = this.union(kids.filter(k => k.dim === 2), n)
         if (!u.g || u.g.dim !== 2) return [null, true]
-        const maxX = u.g.cs.bounds().max[0]
-        const segs = fragmentsFor(maxX, a.fn, a.fs, a.fa)
-        const m = u.g.cs.revolve(segs, a.angle)
+        const b = u.g.cs.bounds()
+        // Manifold drops x < 0; OpenSCAD accepts a profile wholly on either side of the axis
+        if (b.min[0] < 0 && b.max[0] > 0) this.warn('rotate_extrude profile crosses the Y axis; the x < 0 side is dropped', n)
+        const left = b.min[0] < 0 && b.max[0] <= 0
+        const prof = left ? u.g.cs.mirror([1, 0]) : u.g.cs
+        // OpenSCAD spreads the fragments over the sweep; Manifold puts all of them into it
+        const deg = Math.min(Math.abs(a.angle), 360)
+        const f = fragmentsFor(Math.max(-b.min[0], b.max[0]), a.fn, a.fs, a.fa)
+        let m = prof.revolve(deg >= 360 ? f : Math.max(3, Math.ceil((f * deg) / 360)), deg)
+        if (left) prof.delete()
         if (u.temp) this.free(u.g)
+        // negative sweeps run clockwise; a left profile sweeps from -X
+        const re = (t: Manifold) => { m.delete(); m = t }
+        if (a.angle < 0) re(m.mirror([0, 1, 0]))
+        if (left) re(m.rotate([0, 0, 180]))
+        if (m.originalID() < 0) re(m.asOriginal()) // transforms drop the ID provenance needs
         return [{ dim: 3, m }, true]
       }
       case 'offset': {
@@ -256,11 +270,12 @@ export class Kernel {
   private polyhedron(points: number[][], faces: number[][]): Manifold {
     const vert = new Float32Array(points.length * 3)
     points.forEach((p, i) => vert.set([p[0], p[1], p[2] ?? 0], i * 3))
+    const tris: number[] = []
+    for (const f of faces) tris.push(...this.face(points, f))
     const build = (flip: boolean) => {
-      const tris: number[] = []
-      for (const f of faces) for (let i = 1; i + 1 < f.length; i++)
-        flip ? tris.push(f[0], f[i + 1], f[i]) : tris.push(f[0], f[i], f[i + 1])
-      const mesh = new this.w.Mesh({ numProp: 3, vertProperties: vert, triVerts: Uint32Array.from(tris) })
+      const tv = Uint32Array.from(tris)
+      if (flip) for (let i = 0; i < tv.length; i += 3) [tv[i + 1], tv[i + 2]] = [tv[i + 2], tv[i + 1]]
+      const mesh = new this.w.Mesh({ numProp: 3, vertProperties: vert, triVerts: tv })
       mesh.merge()
       return new this.w.Manifold(mesh)
     }
@@ -269,6 +284,26 @@ export class Kernel {
     if (m.status() !== 'NoError' || m.volume() < 0) { m.delete(); m = build(false) }
     if (m.status() !== 'NoError') { const s = m.status(); m.delete(); throw new Error(`polyhedron is not a closed solid (${s})`) }
     return m
+  }
+
+  /** Triangles of one polyhedron face, wound like the face. A fan folds over concave faces,
+   *  so n-gons are projected onto their dominant plane and triangulated. */
+  private face(points: number[][], f: number[]): number[] {
+    const fan = () => f.slice(1, -1).flatMap((_, i) => [f[0], f[i + 1], f[i + 2]])
+    if (f.length < 4) return fan()
+    const p = f.map(i => points[i] ?? [0, 0, 0]).map(q => [q[0], q[1], q[2] ?? 0])
+    const nrm = [0, 0, 0] // Newell normal
+    p.forEach((a, i) => {
+      const b = p[(i + 1) % p.length]
+      for (let k = 0; k < 3; k++) nrm[k] += (a[(k + 1) % 3] - b[(k + 1) % 3]) * (a[(k + 2) % 3] + b[(k + 2) % 3])
+    })
+    const d = [0, 1, 2].reduce((m, k) => (Math.abs(nrm[k]) > Math.abs(nrm[m]) ? k : m), 0)
+    // drop axis d; swap the other two when the normal points down it, so the face projects CCW
+    const [u, v] = nrm[d] >= 0 ? [(d + 1) % 3, (d + 2) % 3] : [(d + 2) % 3, (d + 1) % 3]
+    // ponytail: one WASM call per n-gon (~5 us, so 10k quads ~ 55 ms); fan convex faces if that shows up
+    const t = this.w.triangulate([p.map(q => [q[u], q[v]] as Vec2)])
+    if (t.length !== f.length - 2) return fan() // degenerate face: keep the old behaviour
+    return t.flatMap(tri => tri.map(i => f[i]))
   }
 
   /** Top-down pass: world transforms, world-space bboxes, and the provenance registry. */

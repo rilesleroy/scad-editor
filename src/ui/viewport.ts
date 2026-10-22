@@ -1,22 +1,79 @@
-// three.js viewport: parts colored per instance, click-to-pick, highlight + ghost overlays.
+// three.js viewport: parts coloured per instance, click-to-pick, highlight + ghost overlays,
+// section plane, display modes, analysis heatmaps. Several can be open at once (quad view);
+// each renders only when something changed.
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js'
 import type { EvalResult, TreeNode } from '../kernel/run'
+import type { SceneColors } from './themes'
 
-const PALETTE = ['#f2c14e', '#5fa8d3', '#e07a5f', '#81b29a', '#b388eb', '#f4a261']
-export type View = 'iso' | 'front' | 'top' | 'right'
+export type View = 'iso' | 'front' | 'back' | 'top' | 'bottom' | 'right' | 'left'
 export type Display = 'solid' | 'wire' | 'xray'
 export type Section = { axis: 'x' | 'y' | 'z'; at: number; flip: boolean }
+export type Navigation = 'default' | 'blender'
+/** Blender's viewport overlays. */
+export type Overlays = { grid: boolean; axes: boolean; edges: boolean; ghosts: boolean; bounds: boolean; faceOrientation: boolean; stats: boolean }
+export const OVERLAYS: Overlays = { grid: true, axes: true, edges: true, ghosts: true, bounds: false, faceOrientation: false, stats: true }
+/** Solid-shading colour: each part's own colour, its analysis material, a random colour per part, or plain clay. */
+export type ColorMode = 'part' | 'material' | 'random' | 'single'
+
+/** How the model itself is drawn. Each theme picks one (SceneColors.look); a 3D view can override it. */
+export type Look = 'standard' | 'cad' | 'phosphor' | 'glass' | 'clay'
+type LookSpec = {
+  label: string
+  /** smooth shading across edges under 30° (cylinders read round), else flat facets */
+  smooth: boolean
+  /** multiplies the part colours; with partColors off it is the colour */
+  tint: string
+  partColors: boolean
+  opacity: number
+  roughness: number
+  metalness: number
+  /** feature edges: the theme's edge colour, each part's palette colour, or white */
+  edges: 'theme' | 'palette' | 'white'
+  edgeOpacity: number
+  /** the edges are the look: shown even with the edges overlay off */
+  forceEdges?: boolean
+  /** a constant-width silhouette around each part, like CAD's "shaded with edges" */
+  outline?: boolean
+  /** a bright Fresnel rim where the surface turns away, like glass */
+  rim?: boolean
+}
+export const LOOKS: Record<Look, LookSpec> = {
+  standard: { label: 'Standard', smooth: false, tint: '#ffffff', partColors: true, opacity: 1, roughness: 0.75, metalness: 0.05, edges: 'theme', edgeOpacity: 0.55 },
+  cad: { label: 'CAD (shaded with edges)', smooth: true, tint: '#ffffff', partColors: true, opacity: 1, roughness: 0.42, metalness: 0.12, edges: 'theme', edgeOpacity: 1, outline: true },
+  phosphor: { label: 'Phosphor (vector scope)', smooth: false, tint: '#04100a', partColors: false, opacity: 1, roughness: 1, metalness: 0, edges: 'palette', edgeOpacity: 1, forceEdges: true },
+  glass: { label: 'Glass', smooth: true, tint: '#ffffff', partColors: true, opacity: 0.38, roughness: 0.1, metalness: 0, edges: 'white', edgeOpacity: 0.35, rim: true },
+  clay: { label: 'Clay', smooth: true, tint: '#d9d4cc', partColors: false, opacity: 1, roughness: 0.95, metalness: 0, edges: 'theme', edgeOpacity: 0.18 },
+}
+// ponytail: smoothing hashes every vertex on the main thread; past this many triangles parts stay faceted
+const SMOOTH_LIMIT = 150_000
+export type Measure = { a: [number, number, number]; b: [number, number, number] | null }
+/** Screen direction (x right, y down, unit length) and depth of each world axis, for the navigation gizmo. */
+export type Gizmo = { axis: 'x' | 'y' | 'z'; x: number; y: number; z: number }[]
 const OFF = 1e9 // a section plane this far away clips nothing
-const CUT = 0xc8553d // back faces seen through a section read as the cut surface
+
+/** Direction from the target to the camera, and the camera's up, per view (OpenSCAD is Z-up). */
+const VIEWS: Record<View, { dir: [number, number, number]; up: [number, number, number] }> = {
+  iso: { dir: [1, -1.3, 0.9], up: [0, 0, 1] },
+  front: { dir: [0, -1, 0], up: [0, 0, 1] },
+  back: { dir: [0, 1, 0], up: [0, 0, 1] },
+  right: { dir: [1, 0, 0], up: [0, 0, 1] },
+  left: { dir: [-1, 0, 0], up: [0, 0, 1] },
+  // a hair off vertical keeps Z up, so orbiting afterwards doesn't roll the model onto its side
+  top: { dir: [0, -1e-3, 1], up: [0, 0, 1] },
+  bottom: { dir: [0, -1e-3, -1], up: [0, 0, 1] },
+}
 
 function parseColor(c: unknown): THREE.Color | null {
   if (typeof c === 'string') {
     const name = c.toLowerCase() as keyof typeof THREE.Color.NAMES
     if (name in THREE.Color.NAMES) return new THREE.Color(THREE.Color.NAMES[name])
-    return /^#([0-9a-f]{3}){1,2}$/i.test(c) ? new THREE.Color(c) : null
+    if (!/^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(c)) return null
+    return new THREE.Color(c.length === 5 ? c.slice(0, 4) : c.length === 9 ? c.slice(0, 7) : c) // alpha isn't drawn
   }
-  if (Array.isArray(c) && c.length >= 3 && c.every(x => typeof x === 'number')) return new THREE.Color(c[0], c[1], c[2])
+  // OpenSCAD's [r,g,b] are sRGB like its hex colours, not linear
+  if (Array.isArray(c) && c.length >= 3 && c.every(x => typeof x === 'number')) return new THREE.Color().setRGB(c[0], c[1], c[2], THREE.SRGBColorSpace)
   return null
 }
 
@@ -28,59 +85,199 @@ function triGeometry(positions: Float32Array) {
   return g
 }
 
+// ponytail: feature edges are built on the main thread (~2 µs/triangle); past this size they're
+// skipped so huge meshes don't freeze typing. Upgrade: compute edges in the worker from the indexed mesh.
+const EDGE_LIMIT = 200_000
+const edgesOf = (geo: THREE.BufferGeometry) =>
+  geo.getAttribute('position').count / 3 > EDGE_LIMIT ? new THREE.BufferGeometry() : new THREE.EdgesGeometry(geo, 25)
+
+/** Glass: where the surface turns away from the eye it brightens and goes opaque (Fresnel). */
+function glassRim(m: THREE.MeshStandardMaterial) {
+  m.onBeforeCompile = sh => {
+    sh.fragmentShader = sh.fragmentShader.replace('#include <opaque_fragment>', `
+      float rim = pow(1.0 - abs(dot(normalize(normal), normalize(vViewPosition))), 2.5);
+      outgoingLight = mix(outgoingLight, vec3(1.0), rim * 0.65);
+      diffuseColor.a = mix(diffuseColor.a, 1.0, rim * 0.75);
+      #include <opaque_fragment>`)
+  }
+  m.customProgramCacheKey = () => 'glass-rim'
+}
+
+/** colors: what solid shading shows (colour mode applied); own: the model's own colours, for agent snapshots */
+type PartMesh = { mesh: THREE.Mesh; edges: THREE.LineSegments; cap: THREE.Mesh; tri: Int32Array; name: string; colors: Float32Array; own: Float32Array }
+
 export class Viewport {
-  renderer = new THREE.WebGLRenderer({ antialias: true })
+  renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true })
   scene = new THREE.Scene()
-  camera = new THREE.PerspectiveCamera(40, 1, 0.1, 1e5)
+  persp = new THREE.PerspectiveCamera(40, 1, 0.1, 1e5)
+  ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 1e5)
+  camera: THREE.PerspectiveCamera | THREE.OrthographicCamera = this.persp
   controls: OrbitControls
-  grid = new THREE.GridHelper(200, 20, 0x555a63, 0x33363c)
+  grid: THREE.GridHelper
   parts = new THREE.Group()
   overlays = new THREE.Group()
+  ghosts = new THREE.Group()
+  boxes = new THREE.Group()
+  axes = new THREE.AxesHelper(20)
+  overlayFlags: Overlays = { ...OVERLAYS }
+  colorMode: ColorMode = 'part'
+  /** Colours for colorMode 'material', by part name. */
+  materialColors = new Map<string, string>()
+  /** Local view (Blender's /): only these parts show; null shows all. */
+  isolated: Set<string> | null = null
   highlightMesh: THREE.Mesh | null = null
-  meshes: { mesh: THREE.Mesh; edges: THREE.LineSegments; cap: THREE.Mesh; tri: Int32Array; name: string }[] = []
+  meshes: PartMesh[] = []
   hidden = new Set<string>()
   /** Shared by every material, so moving it never needs a shader rebuild. */
   clip = new THREE.Plane(new THREE.Vector3(0, 0, -1), OFF)
   display: Display = 'solid'
+  look: Look = 'standard'
+  /** shared by every outline material: the canvas size in px (for a constant-width line) */
+  private outline = { uRes: { value: new THREE.Vector2(1, 1) }, uWidth: { value: 1.6 } }
   section: Section | null = null
   /** An .stl shown instead of the model. */
   preview: THREE.Mesh | null = null
+  /** Per-part vertex colours replacing the model's own (analysis heatmaps), by part name. */
+  heat: Map<string, Float32Array> | null = null
+  colors: SceneColors | null = null
+  private darkTheme = true
   private fitted = false
   private down = { x: 0, y: 0 }
+  private dirty = true
+  private observer: ResizeObserver
+  private sun = new THREE.DirectionalLight(0xffffff, 1.6)
+  private hemi = new THREE.HemisphereLight(0xffffff, 0x404050, 1.4)
+  private navigation: Navigation = 'default'
+  /** Measure mode: clicks place points instead of selecting; `onMeasure` reports them. */
+  measuring = false
+  onMeasure: (m: Measure | null) => void = () => {}
+  /** Called after each render with where the world axes point on screen. */
+  onGizmo: (g: Gizmo) => void = () => {}
+  private measure: Measure | null = null
+  private measureGroup = new THREE.Group()
 
-  constructor(private el: HTMLElement, private onPick: (id: number | null) => void) {
+  constructor(private el: HTMLElement, private onPick: (id: number | null) => void, initial: View = 'iso') {
     this.renderer.setPixelRatio(devicePixelRatio)
     this.renderer.localClippingEnabled = true
     el.appendChild(this.renderer.domElement)
-    this.scene.background = new THREE.Color(0x1b1d21)
-    this.camera.up.set(0, 0, 1) // OpenSCAD is Z-up
-    this.camera.position.set(120, -160, 110)
+    for (const cam of [this.persp, this.ortho]) {
+      cam.up.set(0, 0, 1)
+      cam.position.set(120, -160, 110)
+    }
     this.controls = new OrbitControls(this.camera, this.renderer.domElement)
     this.controls.enableDamping = true
-    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x404050, 1.4))
-    const sun = new THREE.DirectionalLight(0xffffff, 1.6)
-    sun.position.set(1, -1.2, 2)
-    this.camera.add(sun)
-    this.scene.add(this.camera)
-    this.grid.rotation.x = Math.PI / 2
-    this.scene.add(this.grid, new THREE.AxesHelper(20), this.parts, this.overlays)
+    this.controls.addEventListener('change', () => { this.dirty = true })
+    this.sun.position.set(1, -1.2, 2)
+    this.persp.add(this.sun)
+    this.scene.add(this.hemi, this.persp, this.ortho, this.sun.target) // the sun aims at what the camera orbits
+    this.grid = this.makeGrid('#555a63', '#33363c')
+    this.scene.add(this.axes, this.parts, this.ghosts, this.overlays, this.boxes, this.measureGroup)
 
     const canvas = this.renderer.domElement
-    canvas.addEventListener('pointerdown', e => { this.down = { x: e.clientX, y: e.clientY } })
+    canvas.addEventListener('pointerdown', e => {
+      this.down = { x: e.clientX, y: e.clientY }
+      // Blender: middle drag orbits, Shift+middle pans, Ctrl+middle zooms
+      if (this.navigation === 'blender' && e.button === 1) {
+        this.controls.mouseButtons.MIDDLE = e.shiftKey ? THREE.MOUSE.PAN : e.ctrlKey ? THREE.MOUSE.DOLLY : THREE.MOUSE.ROTATE
+      }
+    }, { capture: true })
     canvas.addEventListener('pointerup', e => {
-      if (Math.hypot(e.clientX - this.down.x, e.clientY - this.down.y) < 4) this.pick(e)
+      if (e.button === 0 && Math.hypot(e.clientX - this.down.x, e.clientY - this.down.y) < 4) this.pick(e)
     })
-    new ResizeObserver(() => this.resize()).observe(el)
+    this.observer = new ResizeObserver(() => this.resize())
+    this.observer.observe(el)
     this.resize()
-    this.renderer.setAnimationLoop(() => { this.controls.update(); this.renderer.render(this.scene, this.camera) })
+    // a move to a monitor with another pixel ratio doesn't resize the element: watch the ratio itself
+    const watchRatio = () => matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener('change', () => { if (!this.gone) { this.resize(); watchRatio() } }, { once: true })
+    watchRatio()
+    this.view(initial)
+    this.renderer.setAnimationLoop(() => {
+      // damping keeps `change` firing while the view settles; otherwise idle viewports cost nothing
+      this.controls.update()
+      if (!this.dirty) return
+      this.dirty = false
+      this.sun.target.position.copy(this.controls.target)
+      this.renderer.render(this.scene, this.camera)
+      const inv = this.camera.matrixWorldInverse
+      this.onGizmo((['x', 'y', 'z'] as const).map((axis, i) => {
+        const v = new THREE.Vector3().setComponent(i, 1).transformDirection(inv)
+        return { axis, x: v.x, y: -v.y, z: v.z }
+      }))
+    })
   }
+
+  private gone = false
+
+  /** Show this viewport in another element (its area moved, or came back with its workspace). */
+  attach(el: HTMLElement) {
+    this.el = el
+    el.appendChild(this.renderer.domElement)
+    this.observer.disconnect()
+    this.observer.observe(el)
+    this.resize()
+  }
+
+  /** Take the canvas out of the page but keep the camera and scene (the area may come back). */
+  detach() {
+    this.observer.disconnect()
+    this.renderer.domElement.remove()
+  }
+
+  /** Free the GPU context; the area showing this viewport is gone for good. */
+  destroy() {
+    this.gone = true
+    this.renderer.setAnimationLoop(null)
+    this.observer.disconnect()
+    this.controls.dispose()
+    dispose(this.scene)
+    this.renderer.dispose()
+    this.renderer.forceContextLoss()
+    this.renderer.domElement.remove()
+    this.snapRenderer?.dispose()
+    this.snapRenderer?.forceContextLoss()
+  }
+
+  requestRender() { this.dirty = true }
 
   resize() {
     const { clientWidth: w, clientHeight: h } = this.el
     if (!w || !h) return
+    // browser zoom or a move to another monitor changes the ratio
+    if (this.renderer.getPixelRatio() !== devicePixelRatio) this.renderer.setPixelRatio(devicePixelRatio)
     this.renderer.setSize(w, h)
-    this.camera.aspect = w / h
-    this.camera.updateProjectionMatrix()
+    this.outline.uRes.value.set(w, h)
+    this.persp.aspect = w / h
+    this.persp.updateProjectionMatrix()
+    this.fitOrtho()
+    this.dirty = true
+  }
+
+  private makeGrid(a: string, b: string) {
+    const g = new THREE.GridHelper(200, 20, a, b)
+    g.rotation.x = Math.PI / 2
+    this.scene.add(g)
+    return g
+  }
+
+  /** Colours from the active theme. */
+  setColors(c: SceneColors, dark: boolean) {
+    this.colors = c
+    this.darkTheme = dark
+    this.scene.background = c.background ? new THREE.Color(c.background) : null
+    const scale = this.grid.scale.clone()
+    dispose(this.grid)
+    this.scene.remove(this.grid)
+    this.grid = this.makeGrid(c.grid[0], c.grid[1])
+    this.grid.scale.copy(scale)
+    this.grid.visible = this.overlayFlags.grid
+    this.hemi.intensity = c.light[0]
+    this.sun.intensity = c.light[1]
+    // the selection keeps its geometry; only its colour follows the theme
+    this.highlightMesh?.traverse(o => { if (o instanceof THREE.Mesh || o instanceof THREE.LineSegments) (o.material as THREE.MeshBasicMaterial).color.set(c.select) })
+    const last = this.last
+    this.last = null
+    this.setResult(last) // rebuild with the new palette, edge and cut colours
+    this.dirty = true
   }
 
   private last: EvalResult | null = null
@@ -89,40 +286,71 @@ export class Viewport {
   setResult(r: EvalResult | null) {
     if (r === this.last) return
     this.last = r
-    const colors = instanceColors(r?.tree ?? null)
-    for (const c of [...this.parts.children, ...this.overlays.children]) dispose(c)
+    const palette = this.colors?.palette ?? ['#f2c14e', '#5fa8d3', '#e07a5f', '#81b29a', '#b388eb', '#f4a261']
+    const instColors = instanceColors(r?.tree ?? null)
+    // the selection highlight (in overlays) stays: a rebuild for colours or theme keeps it
+    for (const c of [...this.parts.children, ...this.ghosts.children]) dispose(c)
     this.parts.clear()
-    this.overlays.clear()
-    this.highlightMesh = null
+    this.ghosts.clear()
     this.meshes = []
+    this.dirty = true
     if (!r) return
     r.parts.forEach((p, i) => {
       const geo = triGeometry(p.positions)
-      const base = parseColor(p.color) ?? new THREE.Color(PALETTE[i % PALETTE.length])
-      const col = new Float32Array(p.positions.length)
+      const base = parseColor(p.color) ?? new THREE.Color(palette[i % palette.length])
+      const mode = this.colorMode
+      const flat = mode === 'single' ? new THREE.Color('#b9b4ad')
+        : mode === 'random' ? new THREE.Color().setHSL((hash(p.name) % 360) / 360, 0.55, 0.6)
+        : mode === 'material' ? new THREE.Color(this.materialColors.get(p.name) ?? '#9aa3ad')
+        : null
+      const col = new Float32Array(p.positions.length), own = new Float32Array(p.positions.length)
       for (let t = 0; t < p.tri.length; t++) {
-        const c = colors.get(p.tri[t]) ?? base
-        for (let k = 0; k < 3; k++) col.set([c.r, c.g, c.b], 9 * t + 3 * k)
+        const o = instColors.get(p.tri[t]) ?? base, c = flat ?? o
+        for (let k = 0; k < 3; k++) { col.set([c.r, c.g, c.b], 9 * t + 3 * k); own.set([o.r, o.g, o.b], 9 * t + 3 * k) }
       }
-      geo.setAttribute('color', new THREE.BufferAttribute(col, 3))
+      geo.setAttribute('color', new THREE.BufferAttribute(col.slice(), 3))
       const clippingPlanes = [this.clip]
-      const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 0.75, metalness: 0.05, clippingPlanes }))
-      const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo, 25), new THREE.LineBasicMaterial({ color: 0x15171a, transparent: true, opacity: 0.55, clippingPlanes }))
-      const cap = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: CUT, side: THREE.BackSide, clippingPlanes }))
+      const look = LOOKS[this.look]
+      if (look.smooth && p.tri.length <= SMOOTH_LIMIT) toCreasedNormals(geo, Math.PI / 6)
+      const surface = new THREE.MeshStandardMaterial({ flatShading: !geo.getAttribute('normal'), roughness: look.roughness, metalness: look.metalness, clippingPlanes })
+      if (look.rim) glassRim(surface)
+      const mesh = new THREE.Mesh(geo, surface)
+      const edgeColor = look.edges === 'palette' ? palette[i % palette.length] : look.edges === 'white' ? '#ffffff' : this.colors?.edges ?? '#15171a'
+      const edges = new THREE.LineSegments(edgesOf(geo), new THREE.LineBasicMaterial({ color: edgeColor, transparent: look.edgeOpacity < 1, opacity: look.edgeOpacity, clippingPlanes }))
+      const cap = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: this.colors?.cut ?? '#c8553d', side: THREE.BackSide, clippingPlanes }))
       mesh.add(edges, cap)
-      mesh.visible = !this.hidden.has(p.name)
+      if (look.outline) mesh.add(this.silhouette(geo, this.colors?.edges ?? '#15171a'))
+      mesh.visible = this.shows(p.name)
       this.parts.add(mesh)
-      this.meshes.push({ mesh, edges, cap, tri: p.tri, name: p.name })
+      this.meshes.push({ mesh, edges, cap, tri: p.tri, name: p.name, colors: col, own })
     })
     for (const g of r.ghosts) {
       const mat = g.mod === '%'
         ? new THREE.MeshBasicMaterial({ color: 0x9aa0a6, transparent: true, opacity: 0.18, depthWrite: false, clippingPlanes: [this.clip] })
         : new THREE.MeshBasicMaterial({ color: 0xff5fa2, transparent: true, opacity: 0.3, depthWrite: false, clippingPlanes: [this.clip] })
-      this.overlays.add(new THREE.Mesh(triGeometry(g.positions), mat))
+      this.ghosts.add(new THREE.Mesh(triGeometry(g.positions), mat))
     }
+    this.applyHeat()
+    this.applyOverlays()
     this.applyDisplay()
-    if (!this.fitted && r.parts.length) { this.fitted = true; this.view('iso') }
+    if (!this.fitted && r.parts.length) { this.fitted = true; this.view(this.lastView) }
     this.placeSection()
+  }
+
+  /** Replace part colours with per-vertex colours (r,g,b per vertex) by part name; null restores. */
+  setHeat(heat: Map<string, Float32Array> | null) {
+    this.heat = heat
+    this.applyHeat()
+  }
+
+  private applyHeat() {
+    for (const m of this.meshes) {
+      const attr = m.mesh.geometry.getAttribute('color') as THREE.BufferAttribute
+      const h = this.heat?.get(m.name)
+      ;(attr.array as Float32Array).set(h && h.length === m.colors.length ? h : m.colors)
+      attr.needsUpdate = true
+    }
+    this.dirty = true
   }
 
   setDisplay(d: Display) {
@@ -132,17 +360,56 @@ export class Viewport {
 
   private applyDisplay() {
     const d = this.display
+    const fo = this.overlayFlags.faceOrientation
+    const look = LOOKS[this.look]
+    // a heatmap or an explicit colour mode is information: it shows even in a look that ignores part colours
+    const colored = look.partColors || !!this.heat || this.colorMode !== 'part'
+    const see = look.opacity < 1 // glass: see-through, so no depth writes and both sides of the wall
     for (const { mesh, edges, cap } of this.meshes) {
       const m = mesh.material as THREE.MeshStandardMaterial
+      // face orientation (Blender): outward faces blue, faces seen from behind red
+      m.vertexColors = !fo && colored
+      m.color.set(fo ? '#3b6fd6' : colored && look.partColors ? look.tint : colored ? '#ffffff' : look.tint)
+      ;(cap.material as THREE.MeshBasicMaterial).color.set(fo ? '#d43c3c' : this.colors?.cut ?? '#c8553d')
       m.wireframe = d === 'wire'
-      m.transparent = d === 'xray'
-      m.opacity = d === 'xray' ? 0.3 : 1
-      m.depthWrite = d !== 'xray'
+      m.transparent = d === 'xray' || (see && !fo)
+      m.opacity = d === 'xray' ? 0.3 : fo ? 1 : look.opacity
+      m.depthWrite = !m.transparent
       m.side = d === 'xray' ? THREE.DoubleSide : THREE.FrontSide // x-ray shows inner walls too
       m.needsUpdate = true
-      edges.visible = d !== 'wire'
-      cap.visible = d === 'solid' && !!this.section // only needed where the model is cut open
+      edges.visible = d !== 'wire' && (this.overlayFlags.edges || !!look.forceEdges)
+      cap.visible = d === 'solid' && (!!this.section || fo) // only needed where the model is cut open
+      for (const o of mesh.children) if (o.userData.silhouette) o.visible = d === 'solid' && !fo
     }
+    this.renderer.domElement.dataset.look = this.look // themes.css: the phosphor glow
+    this.dirty = true
+  }
+
+  /** Draw the model in another look (a rebuild: smoothing and materials differ). */
+  setLook(look: Look) {
+    if (look === this.look || !LOOKS[look]) return
+    this.look = look
+    const last = this.last
+    this.last = null
+    this.setResult(last)
+  }
+
+  /** Inverted hull: back faces pushed out along their normals by a constant number of pixels. */
+  private silhouette(geo: THREE.BufferGeometry, color: string) {
+    const m = new THREE.MeshBasicMaterial({ color, side: THREE.BackSide, clippingPlanes: [this.clip] })
+    m.onBeforeCompile = sh => {
+      Object.assign(sh.uniforms, this.outline)
+      sh.vertexShader = sh.vertexShader
+        .replace('#include <common>', '#include <common>\nuniform vec2 uRes;\nuniform float uWidth;')
+        .replace('#include <project_vertex>', `#include <project_vertex>
+          vec4 clipN = projectionMatrix * modelViewMatrix * vec4(normal, 0.0);
+          if (dot(clipN.xy, clipN.xy) > 0.0) gl_Position.xy += normalize(clipN.xy) * uWidth * 2.0 / uRes * gl_Position.w;`)
+    }
+    m.customProgramCacheKey = () => 'silhouette'
+    const o = new THREE.Mesh(geo, m)
+    o.userData.silhouette = true
+    o.renderOrder = -1
+    return o
   }
 
   /** Cut the model with a plane across `axis`, `at` 0..1 of the way through its bounds. */
@@ -153,6 +420,7 @@ export class Viewport {
   }
 
   private placeSection() {
+    this.dirty = true
     const s = this.section
     if (!s) { this.clip.set(new THREE.Vector3(0, 0, -1), OFF); return }
     const i = 'xyz'.indexOf(s.axis)
@@ -165,19 +433,29 @@ export class Viewport {
     this.clip.set(n, s.flip ? -at : at)
   }
 
+  /** World position of a section plane along its axis, for readouts (the given one, which may be newer than ours). */
+  sectionAt(s = this.section): number | null {
+    if (!s) return null
+    const i = 'xyz'.indexOf(s.axis)
+    const box = this.bounds()
+    return box.min.getComponent(i) + (box.max.getComponent(i) - box.min.getComponent(i)) * s.at
+  }
+
   /** Show an .stl instead of the model; null goes back to the model. */
   showPreview(positions: Float32Array | null) {
     if (!positions && !this.preview) return
     if (this.preview) { dispose(this.preview); this.scene.remove(this.preview); this.preview = null }
     this.parts.visible = this.overlays.visible = !positions
+    this.ghosts.visible = !positions && this.overlayFlags.ghosts
+    this.boxes.visible = this.measureGroup.visible = !positions // they belong to the model, not the STL
     if (positions) {
       const geo = triGeometry(positions)
       const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0x9fb4c8, flatShading: true, roughness: 0.7, side: THREE.DoubleSide, clippingPlanes: [this.clip] }))
-      mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo, 25), new THREE.LineBasicMaterial({ color: 0x15171a, transparent: true, opacity: 0.55, clippingPlanes: [this.clip] })))
+      mesh.add(new THREE.LineSegments(edgesOf(geo), new THREE.LineBasicMaterial({ color: this.colors?.edges ?? '#15171a', transparent: true, opacity: 0.55, clippingPlanes: [this.clip] })))
       this.preview = mesh
       this.scene.add(mesh)
     }
-    this.view('iso')
+    this.view(this.lastView)
     this.placeSection()
   }
 
@@ -186,18 +464,77 @@ export class Viewport {
 
   setHighlight(positions: Float32Array | null) {
     if (this.highlightMesh) { dispose(this.highlightMesh); this.overlays.remove(this.highlightMesh); this.highlightMesh = null }
+    this.dirty = true
     if (!positions?.length) return
     const geo = triGeometry(positions)
-    const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: 0xff9f1c, transparent: true, opacity: 0.35, depthTest: false, depthWrite: false, clippingPlanes: [this.clip] }))
-    mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo, 25), new THREE.LineBasicMaterial({ color: 0xff9f1c, depthTest: false, clippingPlanes: [this.clip] })))
+    const color = this.colors?.select ?? '#ff9f1c'
+    const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.35, depthTest: false, depthWrite: false, clippingPlanes: [this.clip] }))
+    mesh.add(new THREE.LineSegments(edgesOf(geo), new THREE.LineBasicMaterial({ color, depthTest: false, clippingPlanes: [this.clip] })))
     mesh.renderOrder = 10
     this.highlightMesh = mesh
     this.overlays.add(mesh)
   }
 
+  private shows(name: string) { return !this.hidden.has(name) && (!this.isolated || this.isolated.has(name)) }
+
+  private applyVisibility() {
+    for (const m of this.meshes) m.mesh.visible = this.shows(m.name)
+    this.applyOverlays()
+    this.dirty = true
+  }
+
+  /** Show every part again, including names from other files (Alt H). */
+  showAll() {
+    this.hidden.clear()
+    this.applyVisibility()
+  }
+
   setHidden(name: string, hide: boolean) {
     hide ? this.hidden.add(name) : this.hidden.delete(name)
-    for (const m of this.meshes) if (m.name === name) m.mesh.visible = !hide
+    this.applyVisibility()
+  }
+
+  /** Local view: show only these parts (null: all) and frame them. */
+  setIsolated(names: string[] | null) {
+    this.isolated = names?.length ? new Set(names) : null
+    this.applyVisibility()
+    this.frame(this.bounds())
+  }
+
+  /** Name of the part a picked instance belongs to. */
+  partOf(id: number) { return this.meshes.find(m => m.tri.includes(id))?.name ?? null }
+
+  setOverlays(o: Overlays) {
+    this.overlayFlags = o
+    this.applyOverlays()
+    this.applyDisplay()
+  }
+
+  private applyOverlays() {
+    const o = this.overlayFlags
+    this.grid.visible = o.grid
+    this.axes.visible = o.axes
+    this.ghosts.visible = o.ghosts && !this.preview
+    for (const c of this.boxes.children) dispose(c)
+    this.boxes.clear()
+    if (o.bounds) for (const m of this.meshes) if (m.mesh.visible) this.boxes.add(new THREE.BoxHelper(m.mesh, this.colors?.palette[1] ?? '#5fa8d3'))
+    this.dirty = true
+  }
+
+  setColorMode(mode: ColorMode, materialColors?: Map<string, string>) {
+    if (mode === this.colorMode && !materialColors) return
+    this.colorMode = mode
+    if (materialColors) this.materialColors = materialColors
+    const last = this.last
+    this.last = null
+    this.setResult(last)
+  }
+
+  setFov(deg: number) {
+    this.persp.fov = deg
+    this.persp.updateProjectionMatrix()
+    this.fitOrtho()
+    this.dirty = true
   }
 
   bounds() {
@@ -207,42 +544,173 @@ export class Viewport {
     return box.isEmpty() ? new THREE.Box3(new THREE.Vector3(-10, -10, 0), new THREE.Vector3(10, 10, 10)) : box
   }
 
+  // --- camera ------------------------------------------------------------------------
+
+  lastView: View = 'iso'
+  /** Orthographic projection on (Blender: numpad 5); axis views switch to it automatically. */
+  get isOrtho() { return this.camera === this.ortho }
+
+  private useCamera(cam: THREE.PerspectiveCamera | THREE.OrthographicCamera) {
+    if (cam === this.camera) return
+    // leaving ortho: zoom changed the apparent size, so move the perspective camera to match it
+    if (this.camera === this.ortho && cam === this.persp) cam.position.copy(this.controls.target).addScaledVector(this.camera.position.clone().sub(this.controls.target), 1 / this.ortho.zoom)
+    else cam.position.copy(this.camera.position)
+    cam.up.copy(this.camera.up)
+    cam.quaternion.copy(this.camera.quaternion)
+    this.camera = cam
+    this.controls.object = cam
+    this.persp.remove(this.sun)
+    this.ortho.remove(this.sun)
+    cam.add(this.sun)
+    this.fitOrtho()
+    this.controls.update()
+    this.dirty = true
+  }
+
+  /** Size the orthographic frustum to match what the perspective camera sees at the target. */
+  private fitOrtho() {
+    const { clientWidth: w, clientHeight: h } = this.el
+    if (!w || !h) return
+    const dist = this.camera.position.distanceTo(this.controls?.target ?? new THREE.Vector3())
+    const halfH = Math.tan((this.persp.fov * Math.PI) / 360) * dist
+    const aspect = w / h
+    Object.assign(this.ortho, { left: -halfH * aspect, right: halfH * aspect, top: halfH, bottom: -halfH, zoom: this.camera === this.ortho ? this.ortho.zoom : 1 })
+    this.ortho.updateProjectionMatrix()
+  }
+
+  toggleOrtho() {
+    this.useCamera(this.isOrtho ? this.persp : this.ortho)
+  }
+
   view(v: View) {
+    this.lastView = v
+    if (v !== 'iso') this.useCamera(this.ortho)
+    else this.useCamera(this.persp)
     const box = this.bounds()
+    this.frame(box, VIEWS[v])
+    this.grid.scale.setScalar(Math.max(1, Math.ceil(box.getSize(new THREE.Vector3()).length() / 150)))
+  }
+
+  /** Point the camera at `box` from direction `setup` (default: the current direction). */
+  frame(box: THREE.Box3, setup?: { dir: number[]; up: number[] }) {
+    this.stopMomentum()
     const c = box.getCenter(new THREE.Vector3())
     const r = box.getSize(new THREE.Vector3()).length() || 20
-    const dir = { iso: [1, -1.3, 0.9], front: [0, -1, 0], top: [0, -0.0001, 1], right: [1, 0, 0] }[v]
-    const d = new THREE.Vector3(...dir).normalize().multiplyScalar(r * 2.1)
+    // clip planes fit the whole scene, so framing a small feature and zooming out doesn't cut the model
+    const R = Math.max(r, this.bounds().getSize(new THREE.Vector3()).length() || 20)
+    const dir = setup ? new THREE.Vector3(...setup.dir).normalize() : this.camera.position.clone().sub(this.controls.target).normalize()
+    if (setup) this.camera.up.set(setup.up[0], setup.up[1], setup.up[2])
     this.controls.target.copy(c)
-    this.camera.position.copy(c).add(d)
-    this.camera.near = r / 500
-    this.camera.far = r * 100
-    this.camera.updateProjectionMatrix()
-    this.grid.scale.setScalar(Math.max(1, Math.ceil(r / 150)))
+    this.camera.position.copy(c).addScaledVector(dir, r * 2.1)
+    for (const cam of [this.persp, this.ortho]) {
+      cam.near = r / 500
+      cam.far = R * 100
+    }
+    this.ortho.zoom = 1
+    this.fitOrtho()
+    this.persp.updateProjectionMatrix()
+    this.camera.lookAt(c)
+    this.controls.update()
+    this.dirty = true
   }
+
+  /** Frame the selection (Blender: numpad .), or everything (Home). */
+  frameSelected() {
+    if (this.highlightMesh) this.frame(new THREE.Box3().setFromObject(this.highlightMesh))
+    else this.frame(this.bounds())
+  }
+
+  /** Orbit by `deg` around the up axis (yaw) or the camera's right axis (pitch); numpad 4/6/8/2. */
+  orbit(yawDeg: number, pitchDeg: number) {
+    this.stopMomentum()
+    const t = this.controls.target
+    const offset = this.camera.position.clone().sub(t)
+    offset.applyAxisAngle(new THREE.Vector3(0, 0, 1), (yawDeg * Math.PI) / 180)
+    const right = new THREE.Vector3().crossVectors(offset, this.camera.up).normalize()
+    offset.applyAxisAngle(right, (pitchDeg * Math.PI) / 180)
+    this.camera.position.copy(t).add(offset)
+    this.camera.lookAt(t)
+    this.controls.update()
+    this.dirty = true
+  }
+
+  /** Drop leftover orbit momentum, so a view snap isn't carried on by the last drag. */
+  private stopMomentum() {
+    this.controls.enableDamping = false
+    this.controls.update()
+    this.controls.enableDamping = true
+  }
+
+  setNavigation(n: Navigation) {
+    this.navigation = n
+    this.controls.mouseButtons = n === 'blender'
+      ? { LEFT: null, MIDDLE: THREE.MOUSE.ROTATE, RIGHT: null }
+      : { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN }
+  }
+
+  /** Blender viewport keys. Returns true when handled. */
+  key(e: KeyboardEvent): boolean {
+    const ctrl = e.ctrlKey || e.metaKey
+    // numpad keys, or the top-row digits as Blender's "emulate numpad"
+    const k = e.code.startsWith('Numpad') ? e.code.slice(6) : /^Digit[0-9]$/.test(e.code) ? e.code.slice(5) : e.code
+    const go = (v: View) => { this.view(v); return true }
+    switch (k) {
+      case '1': return go(ctrl ? 'back' : 'front')
+      case '3': return go(ctrl ? 'left' : 'right')
+      case '7': return go(ctrl ? 'bottom' : 'top')
+      case '0': return go('iso')
+      case '5': this.toggleOrtho(); return true
+      case '4': this.orbit(-15, 0); return true
+      case '6': this.orbit(15, 0); return true
+      case '8': this.orbit(0, 15); return true
+      case '2': this.orbit(0, -15); return true
+      case 'Decimal': case 'Period': this.frameSelected(); return true
+      case 'Home': this.frame(this.bounds()); return true
+    }
+    return false
+  }
+
+  // --- agent snapshots ---------------------------------------------------------------
 
   private snapRenderer: THREE.WebGLRenderer | null = null
 
   /** Labeled grid of views (iso, front, top, right) as base64 PNG, for the agent. */
   snapshot(views: string[]): string | null {
     if (!this.meshes.length) return null
-    // the agent sees the model, not the user's view state: all parts, solid, uncut, no selection or preview
-    const { display, section, preview } = this
+    // the agent sees the model, not the user's view state: all parts, solid, uncut, own colours, no selection or preview
+    const { display, section, preview, heat, look } = this
+    const background = this.scene.background
+    this.setLook('standard') // the agent reads shapes best in the plain look
     for (const m of this.meshes) m.mesh.visible = true
     if (this.highlightMesh) this.highlightMesh.visible = false
+    const { overlayFlags } = this
+    this.overlayFlags = { ...OVERLAYS }
+    this.boxes.visible = this.measureGroup.visible = false
     this.setDisplay('solid')
+    this.setHeat(null)
+    for (const m of this.meshes) { // the model's own colours, whatever the colour mode
+      const attr = m.mesh.geometry.getAttribute('color') as THREE.BufferAttribute
+      ;(attr.array as Float32Array).set(m.own)
+      attr.needsUpdate = true
+    }
     this.preview = null
     this.setSection(null)
     if (preview) { preview.visible = false; this.parts.visible = this.overlays.visible = true }
+    this.scene.background = new THREE.Color(this.darkTheme ? '#1b1d21' : '#e9ecf1')
     try {
       return this.drawViews(views)
     } finally {
-      for (const m of this.meshes) m.mesh.visible = !this.hidden.has(m.name)
+      this.scene.background = background
+      this.overlayFlags = overlayFlags
+      this.boxes.visible = this.measureGroup.visible = !preview
+      for (const m of this.meshes) m.mesh.visible = this.shows(m.name)
       if (this.highlightMesh) this.highlightMesh.visible = true
       if (preview) { preview.visible = true; this.parts.visible = this.overlays.visible = false }
       this.preview = preview
+      this.setHeat(heat)
       this.setDisplay(display)
       this.setSection(section)
+      this.setLook(look)
     }
   }
 
@@ -251,6 +719,7 @@ export class Viewport {
     const r = (this.snapRenderer ??= new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true }))
     r.setPixelRatio(1)
     r.setSize(S, S, false)
+    r.localClippingEnabled = true
     const cols = views.length > 1 ? 2 : 1
     const out = document.createElement('canvas')
     out.width = S * cols
@@ -260,16 +729,14 @@ export class Viewport {
     const c = box.getCenter(new THREE.Vector3())
     const size = box.getSize(new THREE.Vector3())
     const rad = Math.max(size.length() / 2, 1)
+    // lit the same way whatever the user's camera is doing: their camera's sun stays off
     const light = new THREE.DirectionalLight(0xffffff, 1.6)
-    this.scene.add(light)
-    const SETUP: Record<string, { dir: number[]; up: number[]; label: string }> = {
-      iso: { dir: [1, -1.3, 0.9], up: [0, 0, 1], label: 'iso' },
-      front: { dir: [0, -1, 0], up: [0, 0, 1], label: 'front (looking +Y)' },
-      top: { dir: [0, 0, 1], up: [0, 1, 0], label: 'top (looking -Z)' },
-      right: { dir: [1, 0, 0], up: [0, 0, 1], label: 'right (looking -X)' },
-    }
+    light.target.position.copy(c)
+    this.scene.add(light, light.target)
+    this.sun.visible = false
+    const LABEL: Record<string, string> = { iso: 'iso', front: 'front (looking +Y)', top: 'top (looking -Z)', right: 'right (looking -X)' }
     views.forEach((v, i) => {
-      const s = SETUP[v] ?? SETUP.iso
+      const s = VIEWS[v as View] ?? VIEWS.iso
       const cam = v === 'iso'
         ? new THREE.PerspectiveCamera(35, 1, rad / 100, rad * 100)
         : new THREE.OrthographicCamera(-rad * 1.1, rad * 1.1, rad * 1.1, -rad * 1.1, rad / 100, rad * 100)
@@ -284,17 +751,46 @@ export class Viewport {
       ctx.drawImage(r.domElement, x, y)
       ctx.fillStyle = '#e8e8e8'
       ctx.font = '600 18px system-ui, sans-serif'
-      ctx.fillText(s.label, x + 10, y + 26)
+      ctx.fillText(LABEL[v] ?? v, x + 10, y + 26)
     })
-    this.scene.remove(light)
+    this.scene.remove(light, light.target)
+    this.sun.visible = true
     ctx.font = '15px system-ui, sans-serif'
     ctx.fillStyle = '#bbb'
     ctx.fillText(`model ${size.toArray().map(n => +n.toFixed(2)).join(' × ')} mm · axes: X red, Y green, Z blue`, 10, out.height - 12)
     return out.toDataURL('image/png').split(',')[1]
   }
 
-  private pick(e: PointerEvent) {
-    if (this.preview) return
+  setMeasuring(on: boolean) {
+    this.measuring = on
+    if (!on) this.setMeasure(null)
+  }
+
+  private setMeasure(m: Measure | null) {
+    this.measure = m
+    for (const c of this.measureGroup.children) dispose(c)
+    this.measureGroup.clear()
+    this.dirty = true
+    this.onMeasure(m)
+    if (!m) return
+    const r = (this.bounds().getSize(new THREE.Vector3()).length() || 20) / 160
+    const mat = new THREE.MeshBasicMaterial({ color: this.colors?.palette[1] ?? '#5fa8d3', depthTest: false })
+    const pts = [m.a, ...(m.b ? [m.b] : [])].map(p => new THREE.Vector3(...p))
+    for (const p of pts) {
+      const dot = new THREE.Mesh(new THREE.SphereGeometry(r, 12, 8), mat.clone())
+      dot.position.copy(p)
+      dot.renderOrder = 20
+      this.measureGroup.add(dot)
+    }
+    if (pts.length === 2) {
+      const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: mat.color, depthTest: false }))
+      line.renderOrder = 20
+      this.measureGroup.add(line)
+    }
+  }
+
+  /** The visible, uncut surface point under a pointer event, with what was hit. */
+  private hitAt(e: PointerEvent) {
     const rect = this.renderer.domElement.getBoundingClientRect()
     const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1)
     const ray = new THREE.Raycaster()
@@ -303,6 +799,19 @@ export class Viewport {
     // ignore geometry the section plane has cut away; the red cut faces (back faces) pick their part
     const targets = visible.flatMap(m => (this.section ? [m.mesh, m.cap] : [m.mesh]))
     const hit = ray.intersectObjects(targets, false).find(h => this.clip.distanceToPoint(h.point) >= 0)
+    return { hit, visible }
+  }
+
+  private pick(e: PointerEvent) {
+    if (this.preview) return
+    const { hit, visible } = this.hitAt(e)
+    if (this.measuring) {
+      if (!hit) return
+      const p = hit.point.toArray() as [number, number, number]
+      // first click starts, second finishes, a third starts over
+      this.setMeasure(this.measure && !this.measure.b ? { a: this.measure.a, b: p } : { a: p, b: null })
+      return
+    }
     if (!hit || hit.faceIndex == null) return this.onPick(null)
     const owner = visible.find(m => m.mesh === hit.object || m.cap === hit.object)!
     const id = owner.tri[hit.faceIndex]
@@ -310,7 +819,9 @@ export class Viewport {
   }
 }
 
-/** Color of each instance: its nearest color()/part() ancestor. */
+const hash = (s: string) => { let h = 0; for (const c of s) h = (Math.imul(h, 31) + c.charCodeAt(0)) >>> 0; return h }
+
+/** Colour of each instance: its nearest color()/part() ancestor. */
 function instanceColors(tree: TreeNode | null): Map<number, THREE.Color> {
   const out = new Map<number, THREE.Color>()
   const visit = (n: TreeNode, inherited: THREE.Color | null) => {

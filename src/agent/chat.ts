@@ -5,7 +5,7 @@ import { callModel, listModels, type AssistantMsg, type Msg, type Result } from 
 import { ideContext, systemPrompt } from './prompt'
 import { PROVIDERS, provider, type KeyStatus } from './providers'
 import { TOOLS, runTool, type ToolOutput } from './tools'
-import { beginJournal, endJournal, revert } from '../ui/store'
+import { beginJournal, endJournal, holdFileEvents, revert } from '../ui/store'
 
 const MAX_STEPS = 30
 
@@ -38,6 +38,7 @@ export const model = () => chosenModels.value[providerId.value] || provider(prov
 
 export function setProvider(id: string) {
   providerId.value = id
+  chatError.value = null // an old "key rejected" belongs to the previous provider
   store('scad.provider', id)
   void refreshModels()
 }
@@ -116,6 +117,7 @@ export async function loadChat(id: string) {
   const r = await fetch(`/api/chat?id=${encodeURIComponent(id)}`)
   if (!r.ok) throw new Error(await r.text())
   const c: { system: string | null; messages: Msg[] } = await r.json()
+  if (running.value) return // a send started while this loaded; it owns the conversation now
   newChat()
   // the saved system prompt, not today's: Claude checks earlier thinking against the exact prefix
   system = c.system
@@ -128,6 +130,7 @@ export async function loadChat(id: string) {
 }
 
 export async function deleteChat(id: string) {
+  await saving // a save still queued would write the file back
   const r = await fetch(`/api/chat?id=${encodeURIComponent(id)}`, { method: 'DELETE' })
   if (!r.ok) throw new Error(await r.text())
   if (chatId.value === id) newChat()
@@ -157,6 +160,7 @@ export async function send(text: string) {
   pendingNote = ''
   beginJournal()
   running.value = true
+  const release = holdFileEvents() // keep hearing about outside edits while the agent works
   abort = new AbortController()
   const { signal: aborted } = abort
   // Stop must work even while a tool waits on a long evaluation; the result still pairs with its call
@@ -193,6 +197,7 @@ export async function send(text: string) {
   } finally {
     streaming.value = ''
     running.value = false
+    release()
     abort = null
     const j = endJournal()
     if (j.size) lastEdit.value = j

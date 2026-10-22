@@ -82,14 +82,16 @@ const FALLBACK = new Set(['claude-fable-5-1', 'claude-opus-5-5', 'claude-opus-5'
 
 export async function callClaude(model: string, system: string, history: Msg[], tools: ToolSpec[], signal: AbortSignal, onText: (d: string) => void): Promise<AssistantMsg> {
   const client = new Anthropic({ apiKey: 'added-by-proxy', baseURL: `${location.origin}/llm/anthropic`, dangerouslyAllowBrowser: true })
+  // the built-in editor only when asked for: a tool-less call (e.g. condensing a plan) must not go viewing files
+  const aTools = [
+    ...(tools.some(t => t.name === EDIT) ? [{ type: 'text_editor_20250728', name: CLAUDE_EDIT }] : []),
+    ...tools.filter(t => t.name !== EDIT).map(t => ({ name: t.name, description: t.description, input_schema: t.schema })),
+  ]
   const params = {
     model,
     max_tokens: 32000,
     system: [{ type: 'text', text: system }],
-    tools: [
-      { type: 'text_editor_20250728', name: CLAUDE_EDIT },
-      ...tools.filter(t => t.name !== EDIT).map(t => ({ name: t.name, description: t.description, input_schema: t.schema })),
-    ],
+    ...(aTools.length ? { tools: aTools } : {}),
     messages: toAnthropic(history),
     cache_control: { type: 'ephemeral' }, // caches the system prompt, tools and history prefix
     ...(EFFORT.test(model) ? { output_config: { effort: 'high' } } : {}),
@@ -157,6 +159,9 @@ export function toOpenAI(history: Msg[], system: string, providerId = '', images
 
 /** provider/model pairs that rejected an image; later requests leave images out */
 const noVision = new Set<string>()
+// OpenAI and these stream usage only when asked; others send it anyway or may 422 on the field.
+// ponytail: hand-kept list; move to providers.json if it grows
+const ASK_USAGE = new Set(['openai', 'xai', 'groq', 'openrouter', 'deepseek', 'ollama'])
 
 export async function callOpenAI(providerId: string, model: string, system: string, history: Msg[], tools: ToolSpec[], signal: AbortSignal, onText: (d: string) => void): Promise<AssistantMsg> {
   const client = new OpenAI({ apiKey: 'added-by-proxy', baseURL: `${location.origin}/llm/${providerId}`, dangerouslyAllowBrowser: true })
@@ -164,21 +169,24 @@ export async function callOpenAI(providerId: string, model: string, system: stri
     const stream = client.chat.completions.stream({
       model,
       messages: toOpenAI(history, system, providerId, images),
-      tools: tools.map(t => ({ type: 'function' as const, function: { name: t.name, description: t.description, parameters: t.schema } })),
+      // OpenAI rejects an empty tools array
+      ...(tools.length ? { tools: tools.map(t => ({ type: 'function' as const, function: { name: t.name, description: t.description, parameters: t.schema } })) } : {}),
+      ...(ASK_USAGE.has(providerId) ? { stream_options: { include_usage: true } } : {}),
     }, { signal })
     stream.on('content', d => onText(d))
     return stream.finalChatCompletion()
   }
   const key = `${providerId}/${model}`
-  const hasImages = history.some(m => m.role === 'tool' && m.results.some(r => r.image))
+  const images = !noVision.has(key) && history.some(m => m.role === 'tool' && m.results.some(r => r.image))
   let done: Awaited<ReturnType<typeof run>>
   try {
-    done = await run(hasImages && !noVision.has(key))
+    done = await run(images)
   } catch (e) {
-    // text-only models reject image parts; retry once without them and remember
-    if (!(hasImages && !noVision.has(key) && e instanceof OpenAI.APIError && (e.status === 400 || e.status === 422))) throw e
+    // text-only models reject image parts; retry once without them, and remember only if that
+    // fixed it (a 400 for another reason, e.g. context length, would fail again)
+    if (!(images && e instanceof OpenAI.APIError && (e.status === 400 || e.status === 422))) throw e
+    done = await run(false).catch(() => { throw e })
     noVision.add(key)
-    done = await run(false)
   }
   const choice = done.choices[0]
   const calls = (choice?.message.tool_calls ?? []).flatMap((tc, i) => {
@@ -198,7 +206,13 @@ export async function callOpenAI(providerId: string, model: string, system: stri
     stop: choice?.finish_reason ?? null,
     model: done.model ?? model,
     provider: providerId,
-    usage: done.usage ? { input: done.usage.prompt_tokens, output: done.usage.completion_tokens, cacheRead: done.usage.prompt_tokens_details?.cached_tokens ?? 0 } : undefined,
+    // xAI leaves reasoning tokens out of completion_tokens (they're only in total_tokens) but bills
+    // them as output; OpenAI counts them in completion_tokens. The larger reading is the output.
+    usage: done.usage ? {
+      input: done.usage.prompt_tokens,
+      output: Math.max(done.usage.completion_tokens, (done.usage.total_tokens ?? 0) - done.usage.prompt_tokens),
+      cacheRead: done.usage.prompt_tokens_details?.cached_tokens ?? 0,
+    } : undefined,
   }
 }
 
@@ -217,20 +231,35 @@ export async function listModels(providerId: string): Promise<string[]> {
   })
   if (!r.ok) throw new Error((await r.json().catch(() => null))?.error?.message ?? `${r.status} ${r.statusText}`)
   const data: { id: string; created?: number }[] = (await r.json()).data ?? []
-  const chat = data.filter(m => !/embed|tts|whisper|dall-e|moderation|transcribe|audio|realtime|image|search|davinci|babbage|sora|rerank/i.test(m.id))
+  const chat = data.filter(m => !/embed|tts|whisper|dall-e|moderation|transcribe|audio|realtime|image|video|imagine|search|davinci|babbage|sora|rerank/i.test(m.id))
   return (p.kind === 'anthropic' ? chat : chat.sort((a, b) => (b.created ?? 0) - (a.created ?? 0) || a.id.localeCompare(b.id))).map(m => m.id)
 }
 
 // --- usage ---------------------------------------------------------------------------
 
 // $ per million tokens: [model id prefix, input, output, cache read]; cache writes bill 1.25× input (5-minute TTL).
-// ponytail: Claude only, rates from Anthropic's model docs as of 2026-10; other models show tokens without a cost.
+// ponytail: Claude and Grok only, rates from Anthropic's and xAI's model docs as of 2026-10; other models show
+// tokens without a cost.
 const PRICES: [string, number, number, number][] = [
   ['claude-fable-5-1', 10, 50, 0.25],
   ['claude-fable-5', 10, 50, 1],
   ['claude-opus-5-5', 4, 20, 0.2],
   ['claude-sonnet-5-5', 2, 10, 0.2],
 ]
+// xAI, same layout (docs.x.ai/docs/models, matching GET /v1/language-models on 2026-10-21). A request
+// whose prompt reaches 200k tokens bills all of its tokens at double these rates. grok-build-latest is
+// an alias of grok-4.5; grok-code-fast of grok-build-0.1.
+const XAI_PRICES: [string, number, number, number][] = [
+  ['grok-4.7', 2, 6, 0.5],
+  ['grok-4.6', 2, 6, 0.5],
+  ['grok-4.5', 2, 6, 0.3],
+  ['grok-build-latest', 2, 6, 0.3],
+  ['grok-4.3', 1.25, 2.5, 0.2],
+  ['grok-4.20', 1.25, 2.5, 0.2],
+  ['grok-build-0.1', 1, 2, 0.2],
+  ['grok-code-fast', 1, 2, 0.2],
+]
+const XAI_LONG = 200_000
 
 /** Total input tokens of one turn, whatever the provider's convention. */
 export const inputTokens = (m: AssistantMsg) =>
@@ -247,7 +276,10 @@ export function tally(history: Msg[]) {
     t.cached += u.cacheRead
     t.output += u.output
     const p = m.provider === 'anthropic' ? PRICES.find(([id]) => m.model.startsWith(id)) : undefined
+    const x = m.provider === 'xai' ? XAI_PRICES.find(([id]) => m.model.startsWith(id)) : undefined
     if (p) t.dollars += (u.input * p[1] + (u.cacheWrite ?? 0) * p[1] * 1.25 + u.cacheRead * p[3] + u.output * p[2]) / 1e6
+    // OpenAI-style usage: prompt tokens include the cached ones
+    else if (x) t.dollars += (u.input >= XAI_LONG ? 2 : 1) * ((u.input - u.cacheRead) * x[1] + u.cacheRead * x[3] + u.output * x[2]) / 1e6
     else t.priced = false
   }
   return t

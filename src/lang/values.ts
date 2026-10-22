@@ -53,6 +53,8 @@ export function neg(a: Value): Value {
   return undefined
 }
 const isMatrix = (v: Value): v is Value[][] => Array.isArray(v) && v.length > 0 && v.every(Array.isArray)
+// mismatched or ragged matrices multiply to undef, as in OpenSCAD
+const isNumMat = (b: Value[][]): b is number[][] => b.every(r => isNumVec(r) && r.length === b[0].length)
 export function mul(a: Value, b: Value): Value {
   if (typeof a === 'number' && typeof b === 'number') return a * b
   if (typeof a === 'number' && Array.isArray(b)) return b.map(x => mul(a, x))
@@ -60,8 +62,11 @@ export function mul(a: Value, b: Value): Value {
   if (!Array.isArray(a) || !Array.isArray(b)) return undefined
   if (isNumVec(a) && isNumVec(b)) return a.length === b.length ? a.reduce((s, x, i) => s + x * b[i], 0) : undefined
   if (isMatrix(a) && isNumVec(b)) return a.map(row => mul(row, b))
-  if (isNumVec(a) && isMatrix(b)) return b[0].map((_, j) => a.reduce((s: number, x, i) => s + x * (b[i][j] as number), 0))
-  if (isMatrix(a) && isMatrix(b)) return a.map(row => b[0].map((_, j) => row.reduce((s: number, x, i) => s + (x as number) * (b[i][j] as number), 0)))
+  if (isNumVec(a) && isMatrix(b)) return a.length === b.length && isNumMat(b) ? b[0].map((_, j) => a.reduce((s, x, i) => s + x * b[i][j], 0)) : undefined
+  if (isMatrix(a) && isMatrix(b)) {
+    if (!isNumMat(b) || !a.every(r => isNumVec(r) && r.length === b.length)) return undefined
+    return (a as number[][]).map(row => b[0].map((_, j) => row.reduce((s, x, i) => s + x * b[i][j], 0)))
+  }
   return undefined
 }
 export function div(a: Value, b: Value): Value {
@@ -147,7 +152,7 @@ const DEG = 180 / Math.PI
 const minmax = (pick: (a: number, b: number) => number) => (args: Value[]) => {
   const xs = args.length === 1 && Array.isArray(args[0]) ? args[0] : args
   if (!xs.length || !xs.every(x => typeof x === 'number')) return undefined
-  return (xs as number[]).reduce(pick)
+  return (xs as number[]).reduce((a, b) => pick(a, b)) // not reduce(pick): Math.max would also get the index and array
 }
 
 export const FUNCTIONS: Record<string, (args: Value[]) => Value> = {
@@ -183,15 +188,19 @@ export const FUNCTIONS: Record<string, (args: Value[]) => Value> = {
     if (typeof k !== 'number' || !Array.isArray(table)) return undefined
     const rows = table.filter(isNumVec) as number[][]
     if (!rows.length) return undefined
-    if (k <= rows[0][0]) return rows[0][1]
-    for (let i = 1; i < rows.length; i++) {
-      const [x0, y0] = rows[i - 1], [x1, y1] = rows[i]
-      if (k <= x1) return y0 + ((k - x0) / (x1 - x0)) * (y1 - y0)
+    // nearest key at or below k and at or above it, from every row: the table needn't be sorted (OpenSCAD's algorithm)
+    let lo = rows[0], hi = rows[0]
+    for (const r of rows) {
+      if (r[0] <= k && (r[0] > lo[0] || lo[0] > k)) lo = r
+      if (r[0] >= k && (r[0] < hi[0] || hi[0] < k)) hi = r
     }
-    return rows[rows.length - 1][1]
+    if (k <= lo[0]) return hi[1]
+    if (k >= hi[0]) return lo[1]
+    const f = (k - lo[0]) / (hi[0] - lo[0])
+    return hi[1] * f + lo[1] * (1 - f)
   },
   str: args => args.map(a => fmt(a, false)).join(''),
-  chr: args => args.flatMap(a => iterValues(a)).map(c => (typeof c === 'number' ? String.fromCodePoint(c) : '')).join(''),
+  chr: args => args.flatMap(a => iterValues(a)).map(c => (typeof c === 'number' && c >= 1 && c <= 0x10ffff ? String.fromCodePoint(Math.trunc(c)) : '')).join(''),
   ord: ([s]) => (typeof s === 'string' && [...s].length === 1 ? s.codePointAt(0) : undefined),
   rands: ([lo, hi, n, seed]) => {
     if (typeof lo !== 'number' || typeof hi !== 'number' || typeof n !== 'number') return undefined

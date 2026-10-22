@@ -1,0 +1,86 @@
+import { readFileSync } from 'node:fs'
+import { beforeEach, describe, expect, test, vi } from 'vitest'
+
+// src/agent/tools.ts against a fake store whose open/dirty/evalNow behave like the real ones
+const st = vi.hoisted(() => ({
+  files: new Map<string, string>(),
+  active: { value: null as string | null },
+  dirty: { value: false },
+  opened: [] as string[],
+  boards: new Map<string, string>(),
+}))
+vi.mock('../src/ui/store', () => ({
+  isModel: (p: string | null | undefined) => !!p && /\.scad$/i.test(p),
+  active: st.active, dirty: st.dirty, result: { value: null }, shown: { value: null },
+  fileText: (p: string) => st.files.get(p), disk: st.files,
+  boards: st.boards, schematics: new Map(),
+  files: { get value() { return [...st.files.keys(), ...st.boards.keys()].sort() } },
+  applyFile: async (p: string, next: string) => { st.files.set(p, next) },
+  // like the real open(): switches synchronously unless the user has unsaved edits
+  open: (p: string) => { st.opened.push(p); if (!st.dirty.value) st.active.value = p },
+  // like the real evalNow(): only a .scad is evaluated
+  evalNow: async () => (/\.scad$/.test(st.active.value ?? '') ? { ok: true, diags: [], parts: [], checks: [], echo: [], stats: { evalMs: 0, geomMs: 0, nodes: 0 } } : null),
+}))
+vi.mock('../src/agent/prompt', () => ({ systemPrompt: () => 'SYS', ideContext: () => '' }))
+
+import { EDIT } from '../src/agent/llm'
+import { runTool } from '../src/agent/tools'
+
+beforeEach(() => {
+  st.files.clear(); st.boards.clear(); st.opened.length = 0
+  st.active.value = null; st.dirty.value = false
+})
+
+describe('board_info paging', () => {
+  test('a single detail cut at 8000 characters can be paged with offset', async () => {
+    const src = readFileSync(new URL('./fixtures/sensor.kicad_pcb', import.meta.url), 'utf8')
+    const i = src.indexOf('(footprint "Capacitor_SMD:C_0805_2012Metric"'), j = src.indexOf('\n\t)\n', i) + 4
+    const copies = Array.from({ length: 150 }, (_, k) => src.slice(i, j).replace('"Reference" "C1"', `"Reference" "C${k + 100}"`)).join('\t')
+    st.boards.set('b.kicad_pcb', `${src.slice(0, j)}\t${copies}${src.slice(j)}`)
+    const first = (await runTool('board_info', { path: 'b.kicad_pcb', detail: 'components' })).text
+    const next = Number(first.match(/pass offset (\d+) for the rest$/)?.[1])
+    expect(next).toBeGreaterThan(0)
+    expect(first).not.toContain('ask for one detail')
+    const rest = (await runTool('board_info', { path: 'b.kicad_pcb', detail: 'components', offset: next })).text
+    expect(rest).toMatch(/^C249 /m)
+    // no line lost or repeated at the seam
+    const last = first.split('\n').at(-2)!
+    expect(rest.split('\n')[0]).not.toBe(last)
+    const refs = `${first.split('\n').slice(0, -1).join('\n')}\n${rest}`.match(/^C\d{3} /gm)!
+    expect(new Set(refs).size).toBe(150)
+    expect(refs.length).toBe(150)
+    expect((await runTool('board_info', { path: 'b.kicad_pcb', detail: 'components', offset: 10_000 })).text).toMatch(/past the end/)
+  })
+})
+
+describe('netlist open', () => {
+  test('status names the open netlist instead of saying no file is open', async () => {
+    st.files.set('psu.cir', 'psu\n.end\n')
+    st.active.value = 'psu.cir'
+    expect((await runTool('status', {})).text).toMatch(/^psu\.cir is not a \.scad model/)
+  })
+
+  test('editing a .scad while a dirty netlist is open says it was not evaluated', async () => {
+    st.files.set('psu.cir', 'psu\n.end\n').set('case.scad', 'cube(2);')
+    st.active.value = 'psu.cir'; st.dirty.value = true
+    const out = await runTool(EDIT, { command: 'str_replace', path: 'case.scad', old_str: 'cube(2);', new_str: 'cube(2' })
+    expect(st.files.get('case.scad')).toBe('cube(2')
+    expect(out.text).toMatch(/^edited case\.scad\n\nsaved, not evaluated: psu\.cir is open with unsaved edits/)
+  })
+
+  test('editing a .scad while another dirty .scad is open does not report that file', async () => {
+    st.files.set('a.scad', 'cube(1);').set('b.scad', 'cube(2);')
+    st.active.value = 'a.scad'; st.dirty.value = true
+    const out = await runTool(EDIT, { command: 'create', path: 'b.scad', file_text: 'sphere(1);' })
+    expect(out.text).toContain('saved, not evaluated: a.scad')
+    expect(out.text).not.toContain('a.scad: ok')
+  })
+
+  test('editing a .scad with nothing dirty switches to it and evaluates it', async () => {
+    st.files.set('psu.cir', 'psu\n.end\n').set('case.scad', 'cube(2);')
+    st.active.value = 'psu.cir'
+    const out = await runTool(EDIT, { command: 'create', path: 'case.scad', file_text: 'cube(3);' })
+    expect(st.opened).toEqual(['case.scad'])
+    expect(out.text).toContain('case.scad: ok')
+  })
+})

@@ -60,8 +60,13 @@ function lex(src: string, file: string): Tok[] {
       while (i < n && src[i] !== '"') {
         if (src[i] === '\\') {
           const x = src[i + 1]
-          if (x === 'x') { out += String.fromCharCode(parseInt(src.slice(i + 2, i + 4), 16)); i += 4; continue }
-          if (x === 'u') { out += String.fromCodePoint(parseInt(src.slice(i + 2, i + 6), 16)); i += 6; continue }
+          if (x === 'x' || x === 'u') {
+            // bad hex (e.g. `"\u` mid-typing) must be a ParseError, not a RangeError out of parse()
+            const hex = (x === 'x' ? /^[0-9a-fA-F]{2}/ : /^[0-9a-fA-F]{4}/).exec(src.slice(i + 2, i + 6))?.[0] ?? err('invalid escape', i, i + 2)
+            out += String.fromCodePoint(parseInt(hex, 16))
+            i += 2 + hex.length
+            continue
+          }
           out += ESC[x] ?? x
           i += 2
         } else out += src[i++]
@@ -220,9 +225,10 @@ class Parser {
     return out
   }
 
-  args(close: string): Arg[] {
+  /** Comma-separated args up to `close`, which is consumed; stops before `alt` instead if that comes first. */
+  args(close: string, alt?: string): Arg[] {
     const out: Arg[] = []
-    while (!this.is(close)) {
+    while (!this.is(close) && !(alt && this.is(alt))) {
       const s = this.peek().s
       let name: string | null = null
       if (this.peek().t === 'id' && this.is('=', 1)) { name = this.next().v; this.next() }
@@ -230,6 +236,7 @@ class Parser {
       if (!this.is(',')) break
       this.next()
     }
+    if (alt && this.is(alt)) return out
     this.expect(close)
     return out
   }
@@ -352,7 +359,14 @@ class Parser {
     const s = this.peek().s
     if (this.is('for') && this.is('(', 1)) {
       this.next(); this.next()
-      const args = this.args(')')
+      const args = this.args(')', ';')
+      if (this.is(';')) { // C-style: for (init; cond; update)
+        this.next()
+        const cond = this.expr()
+        this.expect(';')
+        const update = this.args(')')
+        return { type: 'lc_cfor', init: args, cond, update, body: this.element(), span: this.span(s) }
+      }
       return { type: 'lc_for', args, body: this.element(), span: this.span(s) }
     }
     if (this.is('if') && this.is('(', 1)) {

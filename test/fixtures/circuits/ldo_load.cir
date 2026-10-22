@@ -1,0 +1,16 @@
+3.3 V LDO (behavioural): error amplifier and pass resistance, with a 10 mA to 110 mA load step
+* the error amplifier is OPAMP5 run from the input, so the output drops out when Vin gets low;
+* the output capacitor's ESR puts the zero that keeps the loop stable, as for many real LDOs
+.subckt LDO33 in out com params: vref=3.3 rpass=0.5
+Vref ref com {vref}
+XEA ref out drv in com OPAMP5
+Rpass drv out {rpass}
+.ends
+Vin in 0 5
+X1 in out 0 LDO33
+Cout out esr 10u
+Resr esr 0 1
+Rload out 0 330
+Iload out 0 PULSE(0 100m 1m 1u 1u 2m)
+.tran 1u 4m
+.end

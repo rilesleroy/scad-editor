@@ -1,0 +1,7 @@
+Half-wave rectifier: 10 V peak at 50 Hz through a 1N4007 into 1k with a 47u reservoir
+V1 in 0 SIN(0 10 50)
+D1 in out 1N4007
+R1 out 0 1k
+C1 out 0 47u
+.tran 0.1m 60m
+.end

@@ -1,0 +1,38 @@
+/* Board checks & BOM area (boardchecks.tsx). Theme variables only; tables reuse .grid-table. */
+.boardchecks { container-type: inline-size; }
+.boardchecks .tabs { overflow-x: auto; scrollbar-width: none; }
+.boardchecks .tabs button { flex: none; }
+.bc-files { display: flex; flex-wrap: wrap; gap: 2px 12px; padding: 3px 10px; border-bottom: 1px solid var(--line); flex: none; min-width: 0; }
+.bc-files button.link { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.boardchecks h5 { margin: 10px 0 4px; font-size: 12px; font-weight: 600; }
+
+.bc-rules { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 4px 14px; }
+.bc-rules label { display: grid; grid-template-columns: minmax(80px, 1fr) 64px minmax(0, auto); align-items: center; gap: 6px; }
+.bc-rules input { width: 100%; min-width: 0; padding: 1px 4px; font-variant-numeric: tabular-nums; }
+.bc-mil { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@container (max-width: 300px) { .bc-rules label { grid-template-columns: 1fr 64px; } .bc-mil { display: none; } }
+
+.bc-counts { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0 8px; }
+.bc-count { padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); font-size: 12px; white-space: nowrap; }
+.bc-group { margin: 2px 0 6px; }
+.bc-group > summary { cursor: pointer; padding: 3px 0; font-weight: 600; }
+.bc-item { display: flex; gap: 6px; width: 100%; text-align: left; border: none; background: transparent; padding: 3px 4px; border-radius: calc(var(--radius) - 2px);
+  white-space: normal; overflow-wrap: anywhere; box-shadow: none; }
+.bc-item:hover:not(:disabled) { background: var(--hover); }
+.bc-item.sel { background: var(--select); }
+.bc-sev { flex: none; width: 14px; text-align: center; }
+
+.bc-scroll { overflow-x: auto; max-width: 100%; }
+.bc-table tbody tr { cursor: pointer; }
+.bc-table tbody tr:hover { background: var(--hover); }
+.bc-table tbody tr.sel { background: var(--select); }
+.bc-table tbody tr:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.bc-table td.wrap { white-space: normal; min-width: 60px; max-width: 220px; }
+.bc-table td.cut { max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
+.bc-table tr.power td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+
+.bc-refs { display: flex; flex-wrap: wrap; gap: 4px; }
+.bc-ref { padding: 0 6px; font-size: 11px; }
+.bc-kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 4px 0; font-size: 12px; }
+.bc-kv dt { color: var(--dim); }
+.bc-kv dd { margin: 0; overflow-wrap: anywhere; }

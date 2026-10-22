@@ -2,6 +2,7 @@
 // conditionals expand). Geometry happens later, in the kernel.
 import type { Arg, Diag, Expr, Param, Span, Stmt } from './ast'
 import { parse } from './parser'
+import { board, type Board } from './kicad'
 import * as M from './matrix'
 import {
   FUNCTIONS, Range, type Value, add, cmp, div, eq, fmt, isFn, isNumVec, iterValues, mul, neg, sub, truthy,
@@ -37,6 +38,8 @@ class Abort extends Error {}
 const STEP_LIMIT = 20_000_000
 const DEPTH_LIMIT = 1000
 export const QUERY_FUNCTIONS = ['bbox', 'size', 'volume', 'bodies', 'gap', 'overlap']
+/** KiCad board data for models (lib/pcb.scad builds modules on these). */
+export const PCB_FUNCTIONS = ['pcb_info', 'pcb_outline', 'pcb_holes', 'pcb_components']
 const SHIM = 'scad-editor.scad'
 
 export class Scope {
@@ -57,7 +60,10 @@ export class Scope {
   findKids() { for (let s: Scope | null = this; s; s = s.parent) if (s.kids) return s.kids }
 }
 
-const isInst = (s: Stmt) => s.type === 'call' || s.type === 'if' || s.type === 'block'
+// a `*` statement is dropped at parse time in OpenSCAD, so it is not a child either
+const isInst = (s: Stmt) => ((s.type === 'call' || s.type === 'if') && !s.modifier.includes('*')) || s.type === 'block'
+// a module's child statements, with nested `{ }` flattened into the same list (as OpenSCAD's grammar does)
+const kidStmts = (c: Stmt | null): Stmt[] => (!c ? [] : c.type === 'block' ? c.body.flatMap(kidStmts) : [c])
 
 export function normPath(p: string) {
   const out: string[] = []
@@ -71,10 +77,21 @@ export function normPath(p: string) {
 function fragments(r: number, fn: number, fs: number, fa: number) {
   if (r < 0.00000095367431640625) return 3
   if (fn > 0) return fn >= 3 ? Math.floor(fn) : 3
+  fs = Math.max(fs, 0.01); fa = Math.max(fa, 0.01) // OpenSCAD's F_MINIMUM; 0 would mean infinite fragments
   return Math.ceil(Math.max(Math.min(360 / fa, (r * 2 * Math.PI) / fs), 5))
 }
 
-const short = (v: Value) => { const s = fmt(v); return s.length > 48 ? s.slice(0, 45) + '…' : s }
+const cut = (s: string) => (s.length > 48 ? s.slice(0, 45) + '…' : s)
+// source text on one line: comments dropped (strings kept, so "a//b" survives), whitespace runs collapsed
+const oneLine = (s: string) => s.replace(/("(?:[^"\\]|\\.)*")|\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)/g, (m, str) => str ?? ' ').replace(/\s+/g, ' ').trim()
+// bounded: stops once past the cut, so labelling a big list argument costs O(1), not O(len)
+const short = (v: Value): string => {
+  if (typeof v === 'string') return cut(fmt(v.slice(0, 48)))
+  if (!Array.isArray(v)) return cut(fmt(v))
+  let s = '['
+  for (let i = 0; i < v.length && s.length <= 48; i++) s += (i ? ', ' : '') + short(v[i])
+  return cut(s.length <= 48 ? s + ']' : s)
+}
 const num = (v: Value, d: number) => (typeof v === 'number' && isFinite(v) ? v : d)
 
 type Bound = { v: Record<string, Value>; specials: Map<string, Value>; label: string }
@@ -87,6 +104,7 @@ export class Evaluator {
   private seen = new Set<string>()
   private steps = 0
   private depth = 0
+  private modStack: string[] = [] // user modules being instantiated, for $parent_modules / parent_module()
   private nextId = 1
   private parsed = new Map<string, Stmt[]>()
   private used = new Map<string, Scope>()
@@ -100,6 +118,7 @@ export class Evaluator {
 
   /** Evaluate a file. Returns null (with diags) on syntax or runtime errors. */
   run(entry: string): Node | null {
+    this.entry = entry
     try {
       const scope = new Scope(this.root, this.root)
       const children = this.block(this.load(entry), scope)
@@ -107,8 +126,11 @@ export class Evaluator {
     } catch (e) {
       if (e instanceof Abort) return null
       if (e instanceof EvalError) { this.diags.push({ severity: 'error', message: e.message, span: e.span }); return null }
-      if (e instanceof RangeError) { this.diags.push({ severity: 'error', message: 'recursion too deep (stack overflow)', span: null }); return null }
-      throw e
+      if (e instanceof TypeError) throw e // a bug in the evaluator, not the model: keep the stack
+      // V8 throws RangeError "call stack"; Firefox throws InternalError "too much recursion"
+      const overflow = (e instanceof RangeError && /call stack/.test(e.message)) || (e as Error)?.name === 'InternalError' || /too much recursion/.test((e as Error)?.message)
+      this.diags.push({ severity: 'error', message: overflow ? 'recursion too deep (stack overflow)' : (e as Error).message, span: null })
+      return null
     }
   }
 
@@ -223,12 +245,10 @@ export class Evaluator {
   private inst(s: Stmt, scope: Scope): Node[] {
     if (s.type === 'block') return this.block(s.body, scope.child())
     if (s.type === 'if') {
-      if (s.modifier.includes('*')) return []
       const branch = truthy(this.expr(s.cond, scope)) ? s.then : s.else
       return this.modify(s.modifier, this.body(branch, scope), s.span)
     }
     if (s.type === 'call') {
-      if (s.modifier.includes('*')) return []
       return this.modify(s.modifier, this.call(s, scope), s.head)
     }
     return []
@@ -262,6 +282,7 @@ export class Evaluator {
       case 'assert': this.assertArgs(s.args, scope, s.head); return this.body(s.child, scope)
       case 'children': return this.childrenCall(s, scope)
       case 'check': {
+        if (scope.module('check')) break // a user module named check wins, like any builtin
         const cond = s.args[1]?.value
         if (!cond) { this.warn('check(label, condition) needs a condition', s.head); return [] }
         const label = this.expr(s.args[0].value, scope)
@@ -279,7 +300,8 @@ export class Evaluator {
   }
 
   private forLoop(s: CallStmt, scope: Scope, isect: boolean): Node {
-    const label = s.args.map(a => `${a.name} = ${short(this.expr(a.value, scope))}`).join(', ')
+    // from source: evaluating here would run each iterable twice, and later ones outside their loop variables
+    const label = s.args.map(a => `${a.name} = ${cut(oneLine(this.source(a.value.span)))}`).join(', ')
     const node = this.node(isect ? 'intersection' : 'group', s, label)
     const loop = (k: number, sc: Scope) => {
       if (k === s.args.length) {
@@ -303,7 +325,7 @@ export class Evaluator {
   private childrenCall(s: CallStmt, scope: Scope): Node[] {
     const k = scope.findKids()
     if (!k?.child) return []
-    const stmts = k.child.type === 'block' ? k.child.body : [k.child]
+    const stmts = kidStmts(k.child)
     let picked = stmts.filter(isInst)
     if (s.args.length) {
       const v = this.expr(s.args[0].value, scope)
@@ -316,18 +338,20 @@ export class Evaluator {
 
   private userModule(def: ModDef, s: CallStmt, scope: Scope): Node {
     if (++this.depth > DEPTH_LIMIT) throw new EvalError('recursion too deep', s.head)
+    this.modStack.push(s.name)
     try {
       const ms = new Scope(def.scope, scope)
       const label = this.bindParams(def.def.params, s.args, ms, scope)
       ms.kids = { child: s.child, scope }
-      const kids = !s.child ? 0 : s.child.type === 'block' ? s.child.body.filter(isInst).length : isInst(s.child) ? 1 : 0
-      ms.vars.set('$children', kids)
+      ms.vars.set('$children', kidStmts(s.child).filter(isInst).length)
+      ms.vars.set('$parent_modules', this.modStack.length)
       const node = this.node('module', s, label)
       const body = def.def.body
       node.children = this.block(body.type === 'block' ? body.body : [body], ms)
       return node
     } finally {
       this.depth--
+      this.modStack.pop()
     }
   }
 
@@ -482,6 +506,18 @@ export class Evaluator {
   private element(e: Expr, sc: Scope, out: Value[]) {
     switch (e.type) {
       case 'lc_for': this.lcFor(e.args, 0, sc, s2 => this.element(e.body, s2, out)); return
+      case 'lc_cfor': {
+        // as OpenSCAD: one scope for the loop; each update is evaluated in a child of it, then copied back
+        const s2 = sc.child()
+        for (const a of e.init) if (a.name) s2.vars.set(a.name, this.expr(a.value, s2))
+        while (truthy(this.expr(e.cond, s2))) {
+          this.element(e.body, s2, out)
+          const up = s2.child()
+          for (const a of e.update) if (a.name) up.vars.set(a.name, this.expr(a.value, up))
+          for (const [k, v] of up.vars) s2.vars.set(k, v)
+        }
+        return
+      }
       case 'lc_if':
         if (truthy(this.expr(e.cond, sc))) this.element(e.then, sc, out)
         else if (e.else) this.element(e.else, sc, out)
@@ -522,6 +558,14 @@ export class Evaluator {
         if (!this.queries) throw new EvalError(`${name}() only works inside check()`, e.span)
         return this.queries[name](e.args.map(a => this.expr(a.value, sc)), e.span)
       }
+      const a0 = e.args[0]?.value
+      // is_undef(name) is how you ask whether name is defined, so it mustn't warn (as OpenSCAD)
+      if (name === 'is_undef' && e.args.length === 1 && a0.type === 'id') return sc.get(a0.name)[1] === undefined
+      if (name === 'parent_module') {
+        const n = a0 ? this.expr(a0, sc) : 1
+        return typeof n === 'number' && n >= 0 ? this.modStack[this.modStack.length - 1 - Math.trunc(n)] : undefined
+      }
+      if (PCB_FUNCTIONS.includes(name)) return this.pcb(name, e.args.map(a => this.expr(a.value, sc)), e.span)
       const builtin = FUNCTIONS[name]
       if (builtin) return builtin(e.args.map(a => this.expr(a.value, sc)))
       this.warn(`unknown function '${name}'`, e.callee.span)
@@ -533,15 +577,82 @@ export class Evaluator {
     return undefined
   }
 
+  private pcbWarned = new Set<string>()
+  private entry = ''
+
+  /** pcb_info(file) → [[w, h], thickness, origin]; pcb_outline(file) → [points, paths] for polygon();
+   *  pcb_holes(file, min_d = 0) → [[x, y, d], …]; pcb_components(file, heights = [[ref, h], …]) →
+   *  [[ref, footprint, side, [x, y], rot, [cx, cy], [w, d], height, [[x0, y0], [x1, y1]], value, watts], …]. */
+  private pcb(name: string, args: Value[], span: Span): Value {
+    const path = args[0]
+    if (typeof path !== 'string') throw new EvalError(`${name}() needs the board's .kicad_pcb path`, span)
+    // relative to the calling file, or to the design (a path handed through a library like lib/pcb.scad)
+    const file = this.resolve(path, span.file) ?? this.resolve(path, this.entry)
+    if (!file) throw new EvalError(`can't find the board ${path} (paths are relative to the design)`, span)
+    let b: Board
+    try { b = board(this.files[file]) } catch (err) { throw new EvalError(`${path}: ${(err as Error).message}`, span) }
+    if (!this.pcbWarned.has(file)) { this.pcbWarned.add(file); for (const w of b.warnings) this.warn(`${path}: ${w}`, span) }
+    switch (name) {
+      case 'pcb_info': return [b.size, b.thickness, b.origin]
+      case 'pcb_outline': return [b.outline.points, b.outline.paths]
+      case 'pcb_holes': {
+        const min = typeof args[1] === 'number' ? args[1] : 0
+        return b.holes.filter(h => h.d >= min).map(h => [h.at[0], h.at[1], h.d])
+      }
+      default: {
+        // [[ref, height], …] overrides the board's (or guessed) heights
+        const own = new Map((Array.isArray(args[1]) ? args[1] : []).filter((x): x is Value[] => Array.isArray(x) && typeof x[0] === 'string' && typeof x[1] === 'number').map(x => [x[0] as string, x[1] as number]))
+        return b.components.map(c => [c.ref, c.footprint, c.side, c.at, c.rot, c.centre, c.size, own.get(c.ref) ?? c.height, c.bbox, c.value, c.power ?? 0])
+      }
+    }
+  }
+
   private apply(params: Param[], body: Expr, defScope: Scope, args: Arg[], caller: Scope, span: Span): Value {
     if (++this.depth > DEPTH_LIMIT) throw new EvalError('recursion too deep', span)
     try {
-      const s2 = new Scope(defScope, caller)
-      this.bindParams(params, args, s2, caller)
-      return this.expr(body, s2)
+      let sc = new Scope(defScope, caller), e = body
+      this.bindParams(params, args, sc, caller)
+      let carry: Scope | null = null, loops = 0
+      // A self call in tail position (through ?:, let, echo, assert) loops instead of recursing, as in
+      // OpenSCAD, so accumulator-style recursion isn't limited by DEPTH_LIMIT or the JS stack.
+      for (;;) {
+        if (e.type === 'ternary') { this.tick(e.span); e = truthy(this.expr(e.cond, sc)) ? e.then : e.else }
+        else if (e.type === 'let') {
+          this.tick(e.span)
+          sc = sc.child()
+          for (const a of e.args) if (a.name) sc.vars.set(a.name, this.expr(a.value, sc))
+          e = e.body
+        } else if ((e.type === 'echo' || e.type === 'assert') && e.body) {
+          this.tick(e.span)
+          if (e.type === 'echo') this.echoArgs(e.args, sc)
+          else this.assertArgs(e.args, sc, e.span)
+          e = e.body
+        } else if (e.type === 'call' && e.callee.type === 'id' && this.isSelf(e.callee.name, sc, body, defScope)) {
+          this.tick(e.span)
+          // OpenSCAD's own cap: a wrong base case fails fast instead of running out STEP_LIMIT
+          if (++loops > 1_000_000) throw new EvalError(`Recursion detected calling function '${e.callee.name}'`, e.span)
+          // $-vars follow the caller chain, but chaining each dropped frame would keep them all alive:
+          // carry their $-bindings (innermost, latest wins) in one scope over the original caller instead
+          const own: Scope[] = []
+          for (let s = sc; s !== defScope; s = s.parent!) own.unshift(s)
+          for (const s of own) for (const [k, v] of s.vars) if (k[0] === '$') (carry ??= new Scope(null, caller)).vars.set(k, v)
+          const next = new Scope(defScope, carry ?? caller)
+          this.bindParams(params, e.args, next, sc)
+          sc = next
+          e = body
+        } else return this.expr(e, sc)
+      }
     } finally {
       this.depth--
     }
+  }
+
+  /** Does calling `name` from `sc` reach the function with this body and scope? (callExpr's lookup order) */
+  private isSelf(name: string, sc: Scope, body: Expr, defScope: Scope) {
+    const fd = sc.func(name)
+    if (fd) return fd.def.body === body && fd.scope === defScope
+    const v = sc.get(name)[1]
+    return isFn(v) && v.body === body && v.scope === defScope
   }
 }
 
@@ -558,7 +669,7 @@ const vec = (v: Value, n: number, fill: number): number[] | null => {
 }
 
 const NAMES: Record<string, string[]> = {
-  translate: ['v'], rotate: ['a', 'v'], scale: ['v'], mirror: ['v'], multmatrix: ['m'],
+  translate: ['v'], rotate: ['a', 'v'], scale: ['v'], multmatrix: ['m'],
 }
 function transform(f: (b: Bound) => M.M4 | null): Builtin {
   return (ev, s, sc) => {
@@ -623,7 +734,8 @@ export const MODULES: Record<string, Builtin> = {
     const paths = Array.isArray(b.v.paths) ? b.v.paths : [pts.map((_, i) => i)]
     return [ev.mk('polygon', s, b, { points: pts, paths })]
   },
-  translate: transform(({ v }) => { const t = vec(v.v ?? [0, 0, 0], 3, 0); return t && M.translate(t) }),
+  // translate takes only vectors (OpenSCAD warns on a number); scale alone broadcasts one
+  translate: transform(({ v }) => { const t = v.v ?? [0, 0, 0]; return isNumVec(t) ? M.translate(vec(t, 3, 0)!) : null }),
   rotate: transform(({ v }) => {
     const a = v.a ?? 0
     if (typeof a === 'number') {
@@ -634,7 +746,15 @@ export const MODULES: Record<string, Builtin> = {
     return e && M.rotateEuler(e)
   }),
   scale: transform(({ v }) => { const k = vec(v.v ?? 1, 3, 1); return k && M.scale(k) }),
-  mirror: transform(({ v }) => { const n = vec(v.v ?? [1, 0, 0], 3, 0); return n && M.mirror(n) }),
+  // OpenSCAD warns on a non-vector but still mirrors across x
+  mirror(ev, s, sc) {
+    const b = ev.bind(s, sc, ['v'])
+    const n = b.v.v ?? [1, 0, 0]
+    const kids = ev.kids(s, sc, b)
+    const ok = isNumVec(n) && (n.length === 2 || n.length === 3) // OpenSCAD's getVec3 takes only these
+    if (!ok) ev.warn('invalid arguments to mirror()', s.head)
+    return [ev.mk('transform', s, b, { m: M.mirror(ok ? vec(n, 3, 0)! : [1, 0, 0]) }, kids)]
+  },
   multmatrix: transform(({ v }) => (Array.isArray(v.m) && v.m.every(r => isNumVec(r)) ? M.fromRows(v.m as number[][]) : null)),
   resize(ev, s, sc) {
     const b = ev.bind(s, sc, ['newsize', 'auto'])

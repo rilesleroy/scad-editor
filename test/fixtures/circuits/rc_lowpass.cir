@@ -1,0 +1,8 @@
+RC low-pass filter: 1k and 100n, so tau = 100 us and fc = 1/(2*pi*R*C) = 1.59 kHz
+* AC 1 drives the frequency response; the pulse a 5 ms step for the transient
+V1 in 0 DC 0 AC 1 PULSE(0 1 0 1n 1n 5m 10m)
+R1 in out 1k
+C1 out 0 100n
+.ac dec 20 10 1meg
+.tran 10u 1m
+.end

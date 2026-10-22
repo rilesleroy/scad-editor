@@ -1,0 +1,123 @@
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { Readable } from 'node:stream'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { scadFiles } from '../server/plugin'
+import { VOICE_AGENT } from '../src/agent/voice-agent'
+
+// Drives the plugin's /api middleware with a stub Vite server, no listening socket.
+let tmp: string, root: string, keyFile: string
+let api: (req: unknown, res: unknown) => Promise<void>
+let sent: unknown[], watch: Record<string, ((p: string) => void)[]>
+
+beforeEach(() => {
+  tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'scad-plugin-')))
+  root = path.join(tmp, 'root')
+  fs.mkdirSync(root)
+  keyFile = path.join(tmp, 'cfg', 'keys.json')
+  const handlers: Record<string, typeof api> = {}
+  sent = []
+  watch = {}
+  const watcher = { add() {}, on(ev: string, h: (p: string) => void) { (watch[ev] ??= []).push(h); return watcher } }
+  const server = { watcher, ws: { send: (m: unknown) => sent.push(m) }, middlewares: { use: (p: string, h: typeof api) => { handlers[p] = h } } }
+  ;(scadFiles(root, keyFile).configureServer as (s: unknown) => void)(server)
+  api = handlers['/api']
+})
+afterEach(() => { fs.rmSync(tmp, { recursive: true, force: true }); vi.unstubAllGlobals() })
+
+async function call(method: string, url: string, data = '') {
+  const req = Object.assign(Readable.from([Buffer.from(data)]), { method, url, headers: { host: 'localhost:5173' } })
+  const out = { status: 200, body: '' }
+  const res = { set statusCode(s: number) { out.status = s }, setHeader() {}, end(b?: unknown) { out.body = String(b ?? '') }, headersSent: false }
+  await api(req, res)
+  return out
+}
+
+describe('paths', () => {
+  test('creates files and folders under new subfolders', async () => {
+    expect(await call('PUT', '/file?path=brackets/l.scad&create=1', 'cube(1);')).toMatchObject({ status: 200 })
+    expect(fs.readFileSync(path.join(root, 'brackets/l.scad'), 'utf8')).toBe('cube(1);')
+    expect(await call('POST', '/mkdir?path=a/b')).toMatchObject({ status: 200 })
+    expect(await call('POST', '/move?from=brackets/l.scad&to=new/deep/l.scad')).toMatchObject({ status: 200 })
+    expect(fs.existsSync(path.join(root, 'new/deep/l.scad'))).toBe(true)
+  })
+  test('refuses a dangling link, so a write cannot land outside the project', async () => {
+    fs.mkdirSync(path.join(tmp, 'outside'))
+    fs.symlinkSync('../outside/target.scad', path.join(root, 'untitled.scad'))
+    fs.symlinkSync('../outside/gone', path.join(root, 'd'))
+    expect(await call('PUT', '/file?path=untitled.scad&create=1', 'x')).toEqual({ status: 400, body: 'path is outside the project' })
+    expect(await call('PUT', '/file?path=d/x.scad&create=1', 'x')).toMatchObject({ status: 400 })
+    expect(fs.readdirSync(path.join(tmp, 'outside'))).toEqual([])
+  })
+  test('a stale link can be deleted or renamed; its target is never touched', async () => {
+    fs.mkdirSync(path.join(tmp, 'outside'))
+    fs.writeFileSync(path.join(tmp, 'outside/real.scad'), 'keep')
+    fs.symlinkSync('Gone.scad', path.join(root, 'alias.scad'))
+    fs.symlinkSync('../outside/real.scad', path.join(root, 'out.scad'))
+    expect(await call('POST', '/move?from=alias.scad&to=renamed.scad')).toMatchObject({ status: 200 })
+    expect(fs.lstatSync(path.join(root, 'renamed.scad')).isSymbolicLink()).toBe(true)
+    expect(await call('DELETE', '/file?path=renamed.scad')).toMatchObject({ status: 200 })
+    expect(await call('DELETE', '/file?path=out.scad')).toMatchObject({ status: 200 })
+    expect(fs.readdirSync(root)).toEqual([])
+    expect(fs.readFileSync(path.join(tmp, 'outside/real.scad'), 'utf8')).toBe('keep')
+    expect(await call('DELETE', '/file?path=../outside/real.scad')).toMatchObject({ status: 400 })
+  })
+  test('case-only rename works, but a different file is never clobbered', async () => {
+    fs.writeFileSync(path.join(root, 'Bracket.scad'), 'a')
+    fs.writeFileSync(path.join(root, 'other.scad'), 'b')
+    expect(await call('POST', '/move?from=Bracket.scad&to=bracket.scad')).toMatchObject({ status: 200 })
+    expect(fs.readdirSync(root)).toContain('bracket.scad')
+    expect(await call('POST', '/move?from=bracket.scad&to=other.scad')).toEqual({ status: 400, body: 'other.scad already exists' })
+    expect(fs.readFileSync(path.join(root, 'other.scad'), 'utf8')).toBe('b')
+  })
+  test('schematics and SPICE netlists are project files; other types are still refused', async () => {
+    expect(await call('PUT', '/file?path=psu.cir&create=1', '* psu')).toMatchObject({ status: 200 })
+    expect(await call('PUT', '/file?path=main.kicad_sch&create=1', '(kicad_sch)')).toMatchObject({ status: 200 })
+    expect(await call('PUT', '/file?path=psu.cir&create=1', 'x')).toEqual({ status: 400, body: 'psu.cir already exists' })
+    expect(await call('GET', '/file?path=psu.cir')).toEqual({ status: 200, body: '* psu' })
+    expect(await call('PUT', '/file?path=notes.txt&create=1', 'x')).toEqual({ status: 400, body: 'only .scad, .stl, .kicad_pcb, .kicad_sch, .cir or .sp files can be written' })
+    expect(await call('POST', '/move?from=psu.cir&to=sim/psu.sp')).toMatchObject({ status: 200 })
+    expect(await call('POST', '/move?from=main.kicad_sch&to=main.txt')).toMatchObject({ status: 400 })
+    expect(JSON.parse((await call('GET', '/files')).body)).toMatchObject({ files: ['main.kicad_sch', 'sim/psu.sp'], dirs: ['sim'] })
+    fs.writeFileSync(path.join(root, 'notes.txt'), 'keep')
+    expect(await call('DELETE', '/file?path=notes.txt')).toMatchObject({ status: 400 })
+    expect(await call('DELETE', '/file?path=sim/psu.sp')).toMatchObject({ status: 200 })
+    expect(await call('DELETE', '/file?path=main.kicad_sch')).toMatchObject({ status: 200 })
+    expect(fs.readdirSync(root).sort()).toEqual(['notes.txt', 'sim'])
+  })
+  test("KiCad's _autosave- copies aren't listed", async () => {
+    fs.writeFileSync(path.join(root, 'board.kicad_pcb'), '(kicad_pcb)')
+    fs.writeFileSync(path.join(root, '_autosave-board.kicad_pcb'), '(kicad_pcb)')
+    expect(JSON.parse((await call('GET', '/files')).body).files).toEqual(['board.kicad_pcb'])
+    fs.rmSync(path.join(root, 'board.kicad_pcb')); fs.rmSync(path.join(root, '_autosave-board.kicad_pcb'))
+  })
+  test('model, board, schematic and netlist changes reach the page; exports only refresh the tree', () => {
+    for (const f of ['a.scad', 'b.kicad_pcb', 'b.kicad_sch', 'psu.cir', 'sim/PSU.SP', 'a.stl']) for (const h of watch.change) h(path.join(root, f))
+    const files = ['a.scad', 'b.kicad_pcb', 'b.kicad_sch', 'psu.cir', 'sim/PSU.SP']
+    expect(sent).toEqual(files.map(p => ({ type: 'custom', event: 'scad:file', data: { path: p, kind: 'change' } })))
+  })
+  test('a link renamed onto its own target never replaces the file', async () => {
+    fs.writeFileSync(path.join(root, 'Bracket.scad'), 'a')
+    fs.symlinkSync('Bracket.scad', path.join(root, 'alias.scad'))
+    expect(await call('POST', '/move?from=alias.scad&to=Bracket.scad')).toEqual({ status: 400, body: 'Bracket.scad already exists' })
+    expect(fs.readFileSync(path.join(root, 'Bracket.scad'), 'utf8')).toBe('a')
+  })
+})
+
+test('voice session recreates an agent that vanished with the config unchanged', async () => {
+  fs.mkdirSync(path.dirname(keyFile), { recursive: true })
+  fs.writeFileSync(keyFile, JSON.stringify({ elevenlabs: 'k' }))
+  const voiceFile = path.join(path.dirname(keyFile), 'voice.json')
+  const hash = createHash('sha1').update(JSON.stringify(VOICE_AGENT)).digest('hex')
+  fs.writeFileSync(voiceFile, JSON.stringify({ agent_id: 'old', hash }))
+  vi.stubGlobal('fetch', async (url: string) => {
+    const r = (status: number, b: unknown) => new Response(JSON.stringify(b), { status })
+    if (url.includes('/agents/create')) return r(200, { agent_id: 'new' })
+    if (url.includes('agent_id=new')) return r(200, { signed_url: 'wss://ok' })
+    return r(404, { detail: 'agent not found' })
+  })
+  expect(await call('POST', '/voice/session')).toEqual({ status: 200, body: JSON.stringify({ signed_url: 'wss://ok' }) })
+  expect(JSON.parse(fs.readFileSync(voiceFile, 'utf8')).agent_id).toBe('new')
+})

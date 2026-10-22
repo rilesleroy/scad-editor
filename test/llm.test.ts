@@ -1,5 +1,5 @@
-import { describe, expect, test } from 'vitest'
-import { toAnthropic, toOpenAI, type Msg } from '../src/agent/llm'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { EDIT, callClaude, callOpenAI, listModels, tally, toAnthropic, toOpenAI, type Msg, type ToolSpec } from '../src/agent/llm'
 
 const history: Msg[] = [
   { role: 'user', text: 'make it wider\n\n[IDE · open file: a.scad]', shown: 'make it wider' },
@@ -59,4 +59,85 @@ describe('provider switches', () => {
     expect(o[3].content).toContain('image omitted')
     expect(o[o.length - 1]).toMatchObject({ role: 'assistant', content: '(no reply)' })
   })
+})
+
+describe('requests', () => {
+  // the request bodies the SDKs send; each reply is a 400 unless the test queues a stream
+  let bodies: any[]
+  let replies: (() => Response)[]
+  const bad = () => new Response(JSON.stringify({ error: { message: 'bad request' } }), { status: 400, headers: { 'content-type': 'application/json' } })
+  const sse = (...chunks: object[]) => () => new Response([...chunks.map(c => `data: ${JSON.stringify(c)}\n\n`), 'data: [DONE]\n\n'].join(''), { headers: { 'content-type': 'text/event-stream' } })
+  const chunk = (delta: object, finish: string | null = null) => ({ id: 'c', object: 'chat.completion.chunk', created: 0, model: 'm', choices: [{ index: 0, delta, finish_reason: finish }] })
+  const ok = sse(chunk({ role: 'assistant', content: 'hi' }), chunk({}, 'stop'), { id: 'c', object: 'chat.completion.chunk', created: 0, model: 'm', choices: [], usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 } })
+  const editTool: ToolSpec = { name: EDIT, description: 'edit', schema: { type: 'object' } }
+  const user: Msg = { role: 'user', text: 'x', shown: 'x' }
+  const never = new AbortController().signal
+  beforeEach(() => {
+    bodies = []
+    replies = []
+    vi.stubGlobal('location', { origin: 'http://localhost:5173' })
+    vi.stubGlobal('fetch', async (_url: unknown, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)))
+      return (replies.shift() ?? bad)()
+    })
+  })
+  afterEach(() => { vi.unstubAllGlobals() })
+
+  test('a call without tools sends no tools (OpenAI 400s on []; Claude must not get the file viewer)', async () => {
+    await expect(callOpenAI('openai', 'm-notools', 'S', [user], [], never, () => {})).rejects.toThrow()
+    expect(bodies[0]).not.toHaveProperty('tools')
+    await expect(callClaude('claude-x', 'S', [user], [], never, () => {})).rejects.toThrow()
+    expect(bodies[1]).not.toHaveProperty('tools')
+    await expect(callClaude('claude-x', 'S', [user], [editTool], never, () => {})).rejects.toThrow()
+    expect(bodies[2].tools).toEqual([{ type: 'text_editor_20250728', name: 'str_replace_based_edit_tool' }])
+  })
+
+  test("xAI's reasoning tokens (only in total_tokens) count as output", async () => {
+    replies.push(sse(chunk({ role: 'assistant', content: 'hi' }), chunk({}, 'stop'), { id: 'c', object: 'chat.completion.chunk', created: 0, model: 'grok-4.7', choices: [], usage: { prompt_tokens: 1307, completion_tokens: 5, total_tokens: 1343, prompt_tokens_details: { cached_tokens: 1152 } } }))
+    expect((await callOpenAI('xai', 'grok-4.7', 'S', [user], [], never, () => {})).usage).toEqual({ input: 1307, output: 36, cacheRead: 1152 })
+  })
+
+  test('asks for usage on the stream where the provider needs asking', async () => {
+    replies.push(ok)
+    const turn = await callOpenAI('openai', 'm-usage', 'S', [user], [editTool], never, () => {})
+    expect(bodies[0].stream_options).toEqual({ include_usage: true })
+    expect(turn.usage).toMatchObject({ input: 5, output: 2 })
+    await expect(callOpenAI('mistral', 'm-usage', 'S', [user], [], never, () => {})).rejects.toThrow()
+    expect(bodies[1]).not.toHaveProperty('stream_options')
+  })
+
+  const withImage = history.slice(0, 3)
+  const sentImage = (b: any) => JSON.stringify(b.messages).includes('image_url')
+
+  test('a 400 that dropping images does not fix keeps images and reports the first error', async () => {
+    await expect(callOpenAI('openai', 'm-ctx', 'S', withImage, [], never, () => {})).rejects.toThrow('bad request')
+    expect(bodies.map(sentImage)).toEqual([true, false])
+    await expect(callOpenAI('openai', 'm-ctx', 'S', withImage, [], never, () => {})).rejects.toThrow()
+    expect(sentImage(bodies[2])).toBe(true)
+  })
+
+  test('a model that only works without images gets none from then on', async () => {
+    replies.push(bad, ok, ok)
+    await callOpenAI('openai', 'm-text', 'S', withImage, [], never, () => {})
+    await callOpenAI('openai', 'm-text', 'S', withImage, [], never, () => {})
+    expect(bodies.map(sentImage)).toEqual([true, false, false])
+  })
+})
+
+test("Grok's model list keeps chat models and drops its image and video generators", async () => {
+  const ids = ['grok-4.7', 'grok-4.20-0309-reasoning', 'grok-imagine-image', 'grok-imagine-video-1.5', 'grok-imagine-image-quality']
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ data: ids.map(id => ({ id })) }))))
+  try {
+    expect((await listModels('xai')).sort()).toEqual(['grok-4.20-0309-reasoning', 'grok-4.7'])
+  } finally { vi.unstubAllGlobals() }
+})
+
+test('Grok turns are priced: cached prompt tokens at the cache rate, and double rates from 200k prompt tokens', () => {
+  const turn = (model: string, input: number, cacheRead: number, output: number): Msg =>
+    ({ role: 'assistant', text: '', calls: [], stop: 'stop', model, provider: 'xai', usage: { input, output, cacheRead } })
+  // 6000 fresh × $2 + 4000 cached × $0.50 + 1000 out × $6, per million
+  expect(tally([turn('grok-4.7', 10_000, 4000, 1000)])).toMatchObject({ dollars: 0.02, priced: true, input: 10_000, cached: 4000, output: 1000 })
+  expect(tally([turn('grok-4.20-0309-reasoning', 250_000, 0, 1000)]).dollars).toBeCloseTo((250_000 * 2.5 + 1000 * 5) / 1e6, 12)
+  expect(tally([turn('grok-code-fast-1', 100_000, 0, 0)]).dollars).toBeCloseTo(0.1, 12) // an alias of grok-build-0.1
+  expect(tally([turn('grok-9', 1000, 0, 10)]).priced).toBe(false)
 })

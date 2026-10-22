@@ -1,3 +1,4 @@
+import { signal } from '@preact/signals'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import {
   PROVIDERS, chatError, chatId, chats, deleteChat, keys, lastEdit, loadChat, messages, model, modelList, modelListError,
@@ -5,8 +6,10 @@ import {
   streaming, undoLast,
 } from '../agent/chat'
 import { inputTokens, tally, type Call, type Msg, type Result } from '../agent/llm'
-import { provider } from '../agent/providers'
+import { VOICE, provider, type Provider } from '../agent/providers'
+import { voiceError } from '../agent/voice'
 import { flash } from './store'
+import { track } from './usage'
 
 export function Chat() {
   const [showKeys, setShowKeys] = useState(false)
@@ -33,7 +36,7 @@ export function Chat() {
         <button onClick={newChat} disabled={running.value} title="start a new conversation">New</button>
       </div>
       <History />
-      {(showKeys || needsKey || keyRejected) && <KeyPanel rejected={keyRejected} />}
+      {(showKeys || needsKey || keyRejected) && <KeyPanel p={p} rejected={keyRejected} />}
       {modelListError.value && <div class="chat-note bad">couldn't list models: {modelListError.value}</div>}
       <Messages />
       <Footer />
@@ -88,16 +91,40 @@ function Footer() {
   )
 }
 
-function KeyPanel({ rejected }: { rejected: boolean }) {
+/** Every key in one place: each chat provider and ElevenLabs, each with its own paste field. */
+export const keysOpen = signal(false)
+
+export function KeysDialog() {
+  const box = useRef<HTMLDivElement>(null)
+  // take focus so Escape reaches onKeyDown below when opened from the topbar or the palette
+  useEffect(() => { void refreshKeys(); box.current?.focus() }, [])
+  const close = () => { keysOpen.value = false }
+  return (
+    <div class="modal-bg" onClick={close} onKeyDown={e => { if (e.key === 'Escape') close() }}>
+      <div class="quick keys-dialog" role="dialog" aria-label="API keys" tabIndex={-1} ref={box} onClick={e => e.stopPropagation()}>
+        <div class="voice-head"><h3>API keys</h3><span class="grow" /><button onClick={close}>Close</button></div>
+        <p class="dim small">Paste a key and press Enter or Save. Keys stay with the local server in <code>~/.config/scad-editor/keys.json</code> (owner-only); the page never sees them again.</p>
+        {[...PROVIDERS, VOICE].map(x => <KeyPanel key={x.id} p={x} rejected={false} compact />)}
+      </div>
+    </div>
+  )
+}
+
+export function KeyPanel({ p, rejected, compact }: { p: Provider; rejected: boolean; compact?: boolean }) {
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
-  const p = provider(providerId.value)!
   const k = keys.value.find(x => x.id === p.id)
   const act = async (key: string) => {
     setBusy(true)
     setErr(null)
-    try { await saveKey(p.id, key); setDraft('') } catch (e) { setErr((e as Error).message) } finally { setBusy(false) }
+    try {
+      await saveKey(p.id, key)
+      setDraft('')
+      // the old error would keep saying the new key was rejected
+      if (p.kind === 'voice') voiceError.value = null
+      else if (p.id === providerId.value) chatError.value = null
+    } catch (e) { setErr((e as Error).message) } finally { setBusy(false) }
   }
   return (
     <div class="keys">
@@ -113,15 +140,16 @@ function KeyPanel({ rejected }: { rejected: boolean }) {
             {p.keyUrl && <a href={p.keyUrl} target="_blank" rel="noreferrer"> get one ↗</a>}
           </div>
           <form class="key-row" onSubmit={e => { e.preventDefault(); if (draft.trim()) void act(draft) }}>
-            <input type="password" autocomplete="off" placeholder="paste API key" value={draft} onInput={e => setDraft((e.target as HTMLInputElement).value)} />
+            <input type="password" autocomplete="off" spellcheck={false} placeholder={`paste ${p.label} key`} aria-label={`${p.label} API key`} value={draft}
+              onInput={e => setDraft((e.target as HTMLInputElement).value)} />
             <button type="submit" disabled={busy || !draft.trim()}>Save</button>
-            {k?.source === 'pasted' && <button type="button" disabled={busy} onClick={() => act('')}>Remove</button>}
+            {k?.source === 'pasted' && <button type="button" disabled={busy} onClick={() => { if (confirm(`Remove the saved ${p.label} key? The page can't show it again.`)) void act('') }}>Remove</button>}
           </form>
           {err && <div class="bad">{err}</div>}
-          <div class="dim small">Stored by the local dev server in <code>~/.config/scad-editor/keys.json</code> (owner-only). The browser never sees the key; requests go through the server.</div>
+          {!compact && <div class="dim small">Stored by the local server in <code>~/.config/scad-editor/keys.json</code> (owner-only). The browser never sees the key; requests go through the server. <button class="link" onClick={() => { keysOpen.value = true }}>All keys…</button></div>}
         </>
       )}
-      <button class="link" onClick={() => void refreshModels()}>refresh model list</button>
+      {p.kind !== 'voice' && !compact && <button class="link" onClick={() => void refreshModels()}>refresh model list</button>}
     </div>
   )
 }
@@ -189,7 +217,7 @@ function ToolCard({ call, result }: { call: Call; result?: Result }) {
 
 function Composer({ disabled }: { disabled: boolean }) {
   const [draft, setDraft] = useState('')
-  const submit = () => { if (draft.trim() && !running.value) { void send(draft); setDraft('') } }
+  const submit = () => { if (draft.trim() && !running.value) { track('chat:message'); void send(draft); setDraft('') } }
   return (
     <div class="composer">
       <textarea

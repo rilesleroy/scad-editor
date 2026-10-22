@@ -24,6 +24,7 @@ export type Expr =
   | { type: 'echo' | 'assert'; args: Arg[]; body: Expr | null; span: Span }
   // list-comprehension elements, only valid inside `vec`
   | { type: 'lc_for'; args: Arg[]; body: Expr; span: Span }
+  | { type: 'lc_cfor'; init: Arg[]; cond: Expr; update: Arg[]; body: Expr; span: Span }
   | { type: 'lc_if'; cond: Expr; then: Expr; else: Expr | null; span: Span }
   | { type: 'lc_let'; args: Arg[]; body: Expr; span: Span }
   | { type: 'lc_each'; arg: Expr; span: Span }

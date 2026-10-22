@@ -18,7 +18,8 @@ export function corpus(dir = CAD): Record<string, string> {
     for (const f of readdirSync(d)) {
       const p = join(d, f)
       if (statSync(p).isDirectory()) visit(p)
-      else if (f.endsWith('.scad')) out[relative(dir, p)] = readFileSync(p, 'utf8')
+      // boards too: enclosure models read them through pcb_*()
+      else if (/\.(scad|kicad_pcb)$/i.test(f)) out[relative(dir, p)] = readFileSync(p, 'utf8')
     }
   }
   visit(dir)
