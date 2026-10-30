@@ -1,5 +1,5 @@
-// The chair macropad board (cad/chair_macropad): its schematic and board agree, both are clean, and the board
-// fits the case modelled in cad/chair_macropad/chair_macropad.scad.
+// The chair macropad board (hardware/chair_macropad): its schematic and board agree, both are clean, and the board
+// fits the case modelled in hardware/chair_macropad/chair_macropad.scad.
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
@@ -7,7 +7,7 @@ import { connectivity, drc, DEFAULT_RULES } from '../src/electronics/checks'
 import { erc, netlist, parseSchematic } from '../src/electronics/schematic'
 import { parseBoard, type Vec2 } from '../src/lang/kicad'
 
-const dir = join(import.meta.dirname, '../../cad/chair_macropad')
+const dir = join(import.meta.dirname, '../../hardware/chair_macropad')
 const board = parseBoard(readFileSync(join(dir, 'chair_macropad.kicad_pcb'), 'utf8'))
 const sch = parseSchematic(readFileSync(join(dir, 'chair_macropad.kicad_sch'), 'utf8'))
 

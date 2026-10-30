@@ -32,7 +32,7 @@ Decisions taken while building:
 
 ## 2. Starting point
 
-- `cad/` has ~1.3k lines of OpenSCAD: `chair_macropad.scad` (5 iterations, older ones in git history) and `scad_tutorial/` with `print_lib.scad` (calibrated tolerances and print helpers). By frequency: `translate`, `cube`, `module`, `cylinder`, `for`, `difference`, then `hull`, `linear_extrude`, `rotate_extrude`, `offset`, `polygon`, list comprehensions with `let`/`each`, `include`/`use`, `children()`, `color()`, `minkowski` (1×), `text()` (3×, tutorials only).
+- `hardware/` (then `cad/`) has ~1.3k lines of OpenSCAD: `chair_macropad.scad` (5 iterations, older ones in git history) and `scad_tutorial/`, with `print_lib.scad` now in `lib/` (calibrated tolerances and print helpers). By frequency: `translate`, `cube`, `module`, `cylinder`, `for`, `difference`, then `hull`, `linear_extrude`, `rotate_extrude`, `offset`, `polygon`, list comprehensions with `let`/`each`, `include`/`use`, `children()`, `color()`, `minkowski` (1×), `text()` (3×, tutorials only).
 - Today's loop: Claude Code + the `openscad` skill (PNG renders via the OpenSCAD CLI) and the `scad-view` mod (re-exports STL on every Write/Edit; a three.js page polls for it).
 - What this project fixes:
   1. **The native `openscad` binary no longer runs on this Mac.** The installed `OpenSCAD-2021.01.app` is x86_64-only and fails with `bad CPU type in executable`, and both the skill and scad-view depend on it. A WASM kernel in the browser removes the dependency.
@@ -50,7 +50,7 @@ Decisions taken while building:
 | | A. Stock OpenSCAD (official WASM build) | B. OpenSCAD dialect, own evaluator | C. New language |
 |---|---|---|---|
 | LLM priors | strong | strong (same syntax) | none; must be taught in the prompt |
-| Opens existing `cad/` files | all | core subset now, `text()` later | needs a translator |
+| Opens existing `hardware/` files | all | core subset now, `text()` later | needs a translator |
 | Geometry ↔ source links | no (black box) | yes (per-triangle provenance) | yes |
 | Incremental re-eval | no; full re-render per edit | yes; memoized per node | yes |
 | Checks and geometric queries | only after the fact, re-running per part | in the language (`check()`, `bbox()`, `gap()`) | first-class |
@@ -177,7 +177,7 @@ Conventions (documented and taught to the agent, not enforced): units mm, Z up, 
 
 ### 5.2 Files and hot reload from disk
 
-- Project root is a directory, defaulting to `../cad` (env `CAD_ROOT`). The plugin exposes list/read/write and pushes change events using Vite's own file watcher and WebSocket, so no new dependencies.
+- Project root is a directory, defaulting to `../hardware` (env `CAD_ROOT`). The plugin exposes list/read/write and pushes change events using Vite's own file watcher and WebSocket, so no new dependencies.
 - An edit from any editor (Claude Code, VS Code, vim) to a `.scad` under the root runs the same pipeline. Includes are tracked: saving `print_lib.scad` re-evaluates every open file that includes it.
 - Conflicts: if the IDE buffer is clean, disk wins silently. If it is dirty, a banner offers "keep mine / take disk".
 
@@ -244,7 +244,7 @@ House style comes from `print_lib.scad`: `wall_min`, fit clearances, EPS oversho
 
 - **Claude**: the official `@anthropic-ai/sdk` in the browser, with `baseURL` pointed at the local proxy. Default `claude-opus-5-5`, adaptive thinking (always on for this model), `effort` set explicitly (default `high` in our UI; the model's own default is `medium`), streaming, prompt caching, context editing (beta `context-management-2025-06-27`), and refusal fallback (`fallbacks: "default"`, beta `server-side-fallback-2026-07-01`). A model picker offers other Claude models.
 - **Everything else**: the `openai` SDK against any OpenAI-compatible endpoint (OpenAI, OpenRouter, Ollama, LM Studio, vLLM, Gemini's compatible endpoint). Chat Completions `tool` messages are text-only, so the adapter appends render images as a user message right after the tool results. OpenAI's Responses API does accept images in `function_call_output`, if native OpenAI support is ever worth a third adapter.
-- Keys live in `scad-editor/.env` and are read only by the proxy. The browser never sees them.
+- Keys live in `~/.config/scad-editor/keys.json` (or `*_API_KEY` env vars) and are read only by the proxy. The browser never sees them.
 
 ### 6.5 MCP: driving the IDE from Claude Code
 
@@ -301,7 +301,7 @@ House style comes from `print_lib.scad`: `wall_min`, fit clearances, EPS oversho
 ```
 scad-editor/
   PLAN.md
-  package.json  vite.config.ts  index.html  .env.example
+  package.json  vite.config.ts  index.html
   server/plugin.ts        fs + watch, key store, LLM proxy (MCP bridge in Phase 4)
   src/lang/               lexer, parser, ast, evaluator, builtins
   src/kernel/             worker, Manifold mapping, cache
@@ -321,7 +321,7 @@ Each phase ends in something usable. Sizes are rough lines of TypeScript.
 *Exit:* geometry on screen, timings recorded here, and a decision: adopt or fork a candidate, or build Phase 1 from scratch.
 
 **Phase 1: language core (~2.5k LOC from scratch; much less if a candidate is adopted).** Lexer, parser, AST with spans and stable ids, statement-level error recovery; evaluator with the §4.1 semantics; builtins; Manifold mapping with exact faceting; instance tree, diagnostics, `echo`; `part()` and scalar `check()`.
-*Exit:* every `cad/**/*.scad` except the three `text()` tutorials evaluates; the macropad case, lid, and clip match the exported STLs' bbox and volume within 0.1%; a one-param edit on `chair_macropad.scad` re-evaluates in under 100 ms.
+*Exit:* every `hardware/**/*.scad` except the three `text()` tutorials evaluates; the macropad case, lid, and clip match the exported STLs' bbox and volume within 0.1%; a one-param edit on `chair_macropad.scad` re-evaluates in under 100 ms.
 
 **Phase 2: IDE + hot reload (~1.5k LOC).** The layout in §7; hot reload from the editor and from disk; selection sync in all directions; params panel (slider drags rewrite the literal, undoable); parts panel with STL export; `launch.json` entry.
 *Exit:* open `chair_macropad.scad`, drag `wall`, and watch it update live; click a key hole and the editor jumps to `choc_switch_cut`; an outside edit to the file shows up without a reload.
@@ -370,7 +370,7 @@ New language · B-rep/STEP/arbitrary fillets · `text()`, `import()`, BOSL2 · 3
 
 ## 14. Open questions
 
-1. **Project root:** default to `../cad`, or the whole repo?
+1. **Project root:** default to `../cad`, or the whole repo? *(Resolved: one CAD folder, now `../hardware`.)*
 2. **Other models:** which come first after Claude: local (Ollama), OpenAI, Gemini?
 3. **Printer:** bed size and default material, for built-in checks (bed envelope, minimum wall)?
 4. **Saving:** autosave human edits (~1 s idle) or explicit save? Agent edits always write through.

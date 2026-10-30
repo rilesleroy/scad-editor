@@ -1,4 +1,4 @@
-// The star LED dive torch driver (cad/star_led_mount/star_led_driver.*): board, schematic and SPICE
+// The star LED dive torch driver (hardware/star_led_mount/star_led_driver.*): board, schematic and SPICE
 // agree with each other and with the torch model, and pass this project's own DRC / ERC / simulator.
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -9,7 +9,7 @@ import { simulate } from '../src/electronics/sim'
 import { parseNetlist } from '../src/electronics/spice'
 import { parseBoard } from '../src/lang/kicad'
 
-const dir = join(import.meta.dirname, '../../cad/star_led_mount')
+const dir = join(import.meta.dirname, '../../hardware/star_led_mount')
 const read = (ext: string) => readFileSync(join(dir, `star_led_driver.${ext}`), 'utf8')
 const board = parseBoard(read('kicad_pcb'))
 const sch = parseSchematic(read('kicad_sch'))

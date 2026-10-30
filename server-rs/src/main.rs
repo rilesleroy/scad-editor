@@ -7,7 +7,7 @@
 //!   GET|PUT /api/keys · GET /api/chats · GET|PUT|DELETE /api/chat?id=
 //!   POST /api/voice/session {settings} · GET /api/voice/voices · ANY /llm/<provider>/<path> · GET /api/metrics
 //!
-//! Run from scad-editor/ (`npm run serve`). Environment: CAD_ROOT (../cad), DIST (dist), HOST (127.0.0.1), PORT (8080),
+//! Run from scad-editor/ (`npm run serve`). Environment: CAD_ROOT (../hardware), DIST (dist), HOST (127.0.0.1), PORT (8080),
 //! ALLOWED_HOSTS (extra Host names, comma separated), RUST_LOG, LOG_FORMAT=json,
 //! SCAD_TRACE=trace.json (Chrome/Perfetto trace of every span), <PROVIDER>_BASE_URL, *_API_KEY.
 
@@ -115,7 +115,7 @@ async fn main() -> anyhow::Result<()> {
     let _trace_guard = init_logging();
     let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_owned());
 
-    let root = std::fs::canonicalize(env("CAD_ROOT", "../cad")).context("CAD_ROOT")?;
+    let root = std::fs::canonicalize(env("CAD_ROOT", "../hardware")).context("CAD_ROOT")?;
     let dist = PathBuf::from(env("DIST", "dist"));
     if !dist.join("index.html").exists() {
         warn!(dist = %dist.display(), "no built UI found; run `npm run build` in scad-editor");

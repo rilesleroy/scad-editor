@@ -8,8 +8,9 @@ import { scadFiles } from './server/plugin.ts'
 const here = fileURLToPath(new URL('.', import.meta.url))
 const keyFile = path.join(process.env.XDG_CONFIG_HOME ?? path.join(os.homedir(), '.config'), 'scad-editor', 'keys.json')
 
-export default defineConfig({
-  plugins: [preact(), scadFiles(process.env.CAD_ROOT ?? '../cad', keyFile)],
+// The file API is dev-server only; `vite build` (e.g. the Docker editor stage) has no project root to open.
+export default defineConfig(({ command }) => ({
+  plugins: [preact(), command === 'serve' && scadFiles(process.env.CAD_ROOT ?? '../hardware', keyFile)],
   server: {
     host: '127.0.0.1',
     port: 5173,
@@ -21,4 +22,4 @@ export default defineConfig({
   },
   optimizeDeps: { exclude: ['manifold-3d'] },
   worker: { format: 'es' },
-})
+}))

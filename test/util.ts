@@ -4,7 +4,7 @@ import Module from 'manifold-3d'
 import { Kernel } from '../src/kernel/geometry'
 import { evaluate } from '../src/kernel/run'
 
-export const CAD = join(import.meta.dirname, '../../cad')
+export const CAD = join(import.meta.dirname, '../../hardware')
 
 export async function kernel() {
   const w = await Module()

@@ -1,4 +1,4 @@
-// The dive torch's LED board (cad/star_led_mount/star_led_board.*): three Cree XHP50.2 in the 12-V
+// The dive torch's LED board (hardware/star_led_mount/star_led_board.*): three Cree XHP50.2 in the 12-V
 // configuration, in series, on a 22 mm single-sided MCPCB with six M3 rim notches. Board, schematic and the torch model agree,
 // the land pattern is Cree's, and the project's DRC / ERC / model checks pass.
 // DS = Cree XLamp XHP50.2 data sheet CLD-DS150 rev 7B, https://downloads.cree-led.com/files/ds/x/XLamp-XHP50.2.pdf
@@ -12,7 +12,7 @@ import { evaluate } from '../src/kernel/run'
 import { parseBoard, type Pad } from '../src/lang/kicad'
 import { corpus, kernel } from './util'
 
-const dir = join(import.meta.dirname, '../../cad/star_led_mount')
+const dir = join(import.meta.dirname, '../../hardware/star_led_mount')
 const read = (ext: string) => readFileSync(join(dir, `star_led_board.${ext}`), 'utf8')
 const board = parseBoard(read('kicad_pcb'))
 const sch = parseSchematic(read('kicad_sch'))

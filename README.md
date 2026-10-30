@@ -6,7 +6,7 @@ chat agent that edits the model. Design and roadmap: [PLAN.md](PLAN.md).
 
 ```bash
 npm install
-npm run dev     # http://127.0.0.1:5173. Edits ../cad (set CAD_ROOT to change it)
+npm run dev     # http://127.0.0.1:5173. Edits ../hardware (set CAD_ROOT to change it)
 npm test        # language semantics, corpus vs. exported STLs, chat message formats
 ```
 
@@ -133,7 +133,7 @@ across saved chats, and the Rust server's request metrics.
 npm run serve   # builds the UI, then runs the server on http://127.0.0.1:8080
 ```
 
-Settings come from the environment: `CAD_ROOT` (default `../cad`), `DIST` (`dist`), `HOST`, `PORT` (8080),
+Settings come from the environment: `CAD_ROOT` (default `../hardware`), `DIST` (`dist`), `HOST`, `PORT` (8080),
 `ALLOWED_HOSTS` (extra host names when serving beyond localhost), `RUST_LOG` (e.g. `scad_server=debug`),
 `LOG_FORMAT=json`. It logs every request with its timing, keeps latency percentiles per route and per LLM
 provider (time to first byte and total) at `GET /api/metrics`, and with `SCAD_TRACE=trace.json` writes a
