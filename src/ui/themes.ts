@@ -85,7 +85,7 @@ export const THEMES: Theme[] = [
     vars: {
       ...base, '--radius': '2px', '--shadow': '0 0 0 1px #000, 0 10px 28px #000d',
       '--font': '"Share Tech Mono", "IBM Plex Mono", "SF Mono", ui-monospace, Menlo, monospace', '--mono': '"Share Tech Mono", "IBM Plex Mono", "SF Mono", ui-monospace, Menlo, monospace',
-      '--bg': '#030604', '--panel': '#07100a', '--head': '#0c1a10', '--line': '#1d3d24', '--text': '#a6f5b5', '--dim': '#4f8a5c',
+      '--bg': '#030604', '--panel': '#07100a', '--head': '#0c1a10', '--line': '#1d3d24', '--text': '#a6f5b5', '--dim': '#68a676',
       '--accent': '#3dff7a', '--on-accent': '#021006', '--bad': '#ff4b3e', '--ok': '#3dff7a', '--warn': '#ffb000',
       '--button': '#0b170e', '--input': '#020503', '--hover': '#12261a', '--active': '#173a20', '--select': '#1c3d16', '--modifier': '#ffb000',
       '--banner': '#2a1d00', '--user-msg': '#0e2214', '--card': '#050b07', '--overlay': '#000000c0',
@@ -245,7 +245,8 @@ export const THEMES: Theme[] = [
 const load = (k: string, d: string) => { try { return localStorage.getItem(k) ?? d } catch { return d } }
 const save = (k: string, v: string) => { try { localStorage.setItem(k, v) } catch { /* private mode */ } }
 
-export const theme = signal<Theme>(THEMES.find(t => t.id === load('scad.theme', 'midnight')) ?? THEMES[0])
+// The demo the Lahiti site serves at /editor/ opens in its sonar livery; local dev stays Midnight. A stored pick wins.
+export const theme = signal<Theme>(THEMES.find(t => t.id === load('scad.theme', location.pathname.startsWith('/editor') ? 'aquatic' : 'midnight')) ?? THEMES[0])
 export const motion = signal<Motion>(load('scad.motion', 'auto') as Motion)
 
 const reducedOS = () => matchMedia('(prefers-reduced-motion: reduce)').matches
