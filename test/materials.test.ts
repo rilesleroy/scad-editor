@@ -9,8 +9,8 @@ import { corpus, kernel, run } from './util'
 const find = (t: TreeNode | null, op: string): TreeNode[] => (!t ? [] : [...(t.op === op ? [t] : []), ...t.children.flatMap(c => find(c, op))])
 
 describe('render finishes', () => {
-  test('five finishes, each with an analysis material', () => {
-    expect(FINISH_IDS).toEqual(['aluminium', 'brass', 'plastic', 'rubber', 'glass'])
+  test('every finish has an analysis material', () => {
+    expect(FINISH_IDS).toEqual(['aluminium', 'brass', 'plastic', 'pla_black', 'pla_white', 'rubber', 'glass'])
     for (const f of Object.values(FINISHES)) expect(MATERIALS[f.analysis], f.id).toBeDefined()
   })
 
@@ -31,7 +31,7 @@ describe('render finishes', () => {
 
   test('an unknown finish warns with the known ones and leaves the geometry unfinished', async () => {
     const r = await run('material("gold") cube(1); part("p", "red", "chrome") translate([5, 0, 0]) cube(1); material() sphere(1);')
-    const known = '(known: aluminium, brass, plastic, rubber, glass)'
+    const known = '(known: aluminium, brass, plastic, pla_black, pla_white, rubber, glass)'
     expect(r.diags.map(d => d.message)).toEqual([`unknown material "gold" ${known}`, `unknown material "chrome" ${known}`, `unknown material undef ${known}`])
     expect(find(r.tree, 'material')).toEqual([])
     expect(r.parts.map(p => [p.name, p.material])).toEqual([['p', undefined], ['main', undefined]])

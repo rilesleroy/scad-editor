@@ -124,7 +124,7 @@ across saved chats, and the Rust server's request metrics.
   preview it. The tree also creates, duplicates, renames/moves and deletes files and folders.
 - `part("name", color, material) …;` declares an exportable part. `check("label", condition);` runs after
   geometry is built and may use `bbox()`, `size()`, `volume()`, `bodies()`, `gap()`, `overlap()`.
-- `material("brass") …` (aluminium, brass, plastic, rubber, glass) gives geometry a render finish for the 3D
+- `material("brass") …` (aluminium, brass, plastic, pla_black, pla_white, rubber, glass) gives geometry a render finish for the 3D
   view's **PBR** look and the **Shading** workspace's **Materials** area; Analysis starts from it.
 - For stock OpenSCAD, put `lib/scad-editor.scad` on the library path and `use <scad-editor.scad>`.
 

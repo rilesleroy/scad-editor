@@ -61,6 +61,9 @@ export const FINISHES: Record<string, Finish> = Object.fromEntries([
   fin('aluminium', 'Aluminium', '#c9ccd1', 0.3, 1, 1, 0, 'aluminium_6061', 'bare machined or bead-blasted; heatsinks, brackets'),
   fin('brass', 'Brass', '#c8a24a', 0.25, 1, 1, 0, 'brass', 'inserts, contacts, turned fittings'),
   fin('plastic', 'Plastic', '#d4d1cb', 0.45, 0, 1, 0.15, 'petg', 'printed or moulded PETG/ABS; give it a colour'),
+  // printed PLA is satin: smoother than rubber, so black keeps highlights that show its shape (same albedo floor as rubber)
+  fin('pla_black', 'PLA black', '#303033', 0.4, 0, 1, 0.1, 'pla', 'printed PLA; softens ~55 °C'),
+  fin('pla_white', 'PLA white', '#f0eee9', 0.45, 0, 1, 0.1, 'pla', 'printed PLA; softens ~55 °C'),
   // #333336 ≈ 0.03 linear, black rubber's albedo; darker, neutral tone mapping's toe flattens it to a silhouette
   fin('rubber', 'Rubber', '#333336', 0.9, 0, 1, 0, 'tpu', 'gaskets, O-rings, feet, grips'),
   fin('glass', 'Clear', '#eef5ff', 0.05, 0, 0.3, 1, 'pc', 'polycarbonate/acrylic windows and lenses; blended, not refracted'),

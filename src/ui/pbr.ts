@@ -86,7 +86,7 @@ export function dropEnvironment(r: THREE.WebGLRenderer) {
 }
 
 let shots: Record<string, string | null> | null = null
-/** Each finish on a sphere over a checker disc (so clear reads as clear), as PNG data URLs. All five are
+/** Each finish on a sphere over a checker disc (so clear reads as clear), as PNG data URLs. All of them are
  *  drawn once with one throwaway renderer, then its GL context is freed; without WebGL they are null and
  *  the caller shows a flat swatch. */
 export function finishPreviews(): Record<string, string | null> {
