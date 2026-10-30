@@ -219,13 +219,17 @@ fn init_logging() -> Option<tracing_chrome::FlushGuard> {
 
 // --- request middleware: origin check, span, timing ----------------------------------
 
-/// Only this page may call the API: blocks DNS rebinding (Host) and other sites (Origin).
+/// Only this page may call the API: blocks DNS rebinding (Host) and other sites (Origin, and
+/// Sec-Fetch-Site for the no-cors GETs an <img> or <script> sends without an Origin).
 fn allowed(app: &App, headers: &HeaderMap) -> bool {
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
     let name = host.rsplit_once(':').filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit())).map_or(host, |(n, _)| n);
     let local = matches!(name, "localhost" | "127.0.0.1" | "[::1]") || app.allowed_hosts.iter().any(|h| h == name || h == host);
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-    local && origin.is_none_or(|o| o == format!("http://{host}") || o == format!("https://{host}"))
+    let site = headers.get("sec-fetch-site"); // absent from curl and older browsers; "none" is the address bar
+    local
+        && origin.is_none_or(|o| o == format!("http://{host}") || o == format!("https://{host}"))
+        && site.is_none_or(|s| s == "same-origin" || s == "none")
 }
 
 async fn observe(State(app): State<Shared>, req: Request, next: Next) -> Response {
@@ -713,6 +717,23 @@ impl Drop for UpstreamDone {
     }
 }
 
+/// The upstream path must stay under the provider's base (same rule as the Node server): no empty
+/// first segment and no `.` or `..` segment in any spelling that resolves to one. axum has already
+/// decoded `rest` once, and reqwest's URL parser still reads `%2e` as `.` and `\` as `/`.
+fn under_base(rest: &str) -> bool {
+    let p = rest.to_ascii_lowercase().replace("%2e", ".").replace("%2f", "/").replace("%5c", "\\");
+    !p.starts_with(['/', '\\']) && p.split(['/', '\\']).all(|s| s != "." && s != "..")
+}
+
+/// The URL actually sent, if it is still under `base`. The parser drops tabs and newlines and ends
+/// the path at a decoded `?` or `#`, turning `.\t.` or `..?` into `..` after `under_base` passed it,
+/// so this checks what the parser made of the string rather than the string.
+fn upstream_url(base: &str, rest: &str, query: Option<&str>) -> Option<reqwest::Url> {
+    let root = reqwest::Url::parse(&format!("{}/", base.trim_end_matches('/'))).ok()?;
+    let url = reqwest::Url::parse(&format!("{root}{rest}{}", query.map(|q| format!("?{q}")).unwrap_or_default())).ok()?;
+    (url.origin() == root.origin() && url.path().starts_with(root.path())).then_some(url)
+}
+
 async fn llm(
     State(app): State<Shared>,
     UrlPath((id, rest)): UrlPath<(String, String)>,
@@ -721,6 +742,9 @@ async fn llm(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if !under_base(&rest) {
+        return json_error(StatusCode::BAD_REQUEST, format!("invalid provider path {rest}"));
+    }
     let Some(p) = app.provider(&id).filter(|p| p.kind != "voice").cloned() else {
         return json_error(StatusCode::NOT_FOUND, format!("unknown provider {id}"));
     };
@@ -731,7 +755,9 @@ async fn llm(
     // <NAME>_BASE_URL overrides the upstream, as it does for the providers' own SDKs
     let base_env = format!("{}_BASE_URL", p.env.trim_end_matches("_API_KEY"));
     let base = std::env::var(&base_env).unwrap_or(p.base.clone());
-    let url = format!("{}/{rest}{}", base.trim_end_matches('/'), uri.query().map(|q| format!("?{q}")).unwrap_or_default());
+    let Some(url) = upstream_url(&base, &rest, uri.query()) else {
+        return json_error(StatusCode::BAD_REQUEST, format!("invalid provider path {rest}"));
+    };
 
     let mut out = HeaderMap::new();
     for h in FORWARD {
@@ -748,7 +774,7 @@ async fn llm(
     }
     let start = Instant::now();
     let span = info_span!("llm", provider = %id, path = %rest, req_bytes = body.len());
-    let send = app.http.request(method.clone(), &url).headers(out);
+    let send = app.http.request(method.clone(), url).headers(out);
     let send = if method == Method::GET || method == Method::HEAD { send } else { send.body(body) };
     let up = match send.send().instrument(span).await {
         Ok(r) => r,
@@ -1187,6 +1213,62 @@ mod tests {
         let app = test_app(root.clone());
         assert_eq!(app.rel(&root.join("a\\b.scad")).as_deref(), Some("a\\b.scad"));
         assert_eq!(app.rel(&root.join("sub/c.scad")).as_deref(), Some("sub/c.scad"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_this_page_passes_the_gate() {
+        let app = test_app(PathBuf::from("/p/cad"));
+        let h = |kv: &[(&'static str, &'static str)]| kv.iter().map(|(k, v)| (header::HeaderName::from_static(k), HeaderValue::from_static(v))).collect::<HeaderMap>();
+        let pass = [
+            h(&[("host", "localhost:8080")]), // curl and other tools send no Origin or Sec-Fetch-Site
+            h(&[("host", "127.0.0.1:8080"), ("origin", "http://127.0.0.1:8080"), ("sec-fetch-site", "same-origin")]), // the page
+            h(&[("host", "localhost:8080"), ("sec-fetch-site", "none")]), // typed into the address bar
+        ];
+        let refuse = [
+            h(&[("host", "evil.example:8080")]), // DNS rebinding
+            h(&[("host", "localhost:8080"), ("origin", "http://evil.example")]), // another site's fetch or form post
+            h(&[("host", "localhost:8080"), ("origin", "null")]),
+            h(&[("host", "localhost:8080"), ("sec-fetch-site", "cross-site")]), // another site's <img>: no Origin
+            h(&[("host", "localhost:8080"), ("sec-fetch-site", "same-site")]), // another localhost port
+        ];
+        for m in &pass { assert!(allowed(&app, m), "{m:?}") }
+        for m in &refuse { assert!(!allowed(&app, m), "{m:?}") }
+    }
+
+    #[test]
+    fn proxy_paths_stay_under_the_provider_base() {
+        for p in ["v1/messages", "models", "api/v1/chat/completions", "models/gemini-2.5-pro"] {
+            assert!(under_base(p), "{p}");
+        }
+        // as axum hands them over, decoded once: %2F.. arrives as /.., %252e as %2e
+        for p in ["../admin", "v1/../../admin", ".", "v1/./x", "/admin", "%2e%2e/admin", "%2E./admin", "x%2F..%2F..%2Fadmin", "..\\admin", "%5c.."] {
+            assert!(!under_base(p), "{p}");
+        }
+        // what the parser makes of the rest: tabs/newlines dropped, a decoded ? or # ends the path
+        let base = "https://api.openai.com/v1";
+        assert_eq!(upstream_url(base, "models", Some("x=1")).unwrap().as_str(), "https://api.openai.com/v1/models?x=1");
+        for p in [".\t./.\t./admin", ".\n./.\r./admin", "..?x", "..#x", "..%3f", "//evil.example/x"] {
+            if let Some(u) = upstream_url(base, p, None) {
+                assert!(u.path().starts_with("/v1/") && u.host_str() == Some("api.openai.com"), "{p} -> {u}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn keys_are_only_ever_shown_masked() {
+        let root = test_dir("keys");
+        let table: ProviderTable = serde_json::from_str(PROVIDERS_JSON).unwrap();
+        let app = Arc::new(App { providers: table.llm, ..Arc::into_inner(test_app(root.clone())).unwrap() });
+        std::fs::write(&app.key_file, r#"{"openai":"sk-secret-openai-1234"}"#).unwrap();
+        let Ok(Json(put)) = put_keys(State(app.clone()), Json(KeyUpdate { provider: "anthropic".into(), key: Some("sk-ant-secret-wxyz".into()) })).await else { panic!("put") };
+        let Json(got) = get_keys(State(app.clone())).await;
+        for v in [&put, &got] {
+            let text = v.to_string();
+            assert!(!text.contains("secret"), "{text}");
+            let hint = |id: &str| v.as_array().unwrap().iter().find(|p| p["id"] == id).unwrap()["hint"].clone();
+            assert_eq!((hint("openai"), hint("anthropic")), (json!("…1234"), json!("…wxyz")));
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

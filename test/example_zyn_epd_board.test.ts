@@ -51,7 +51,7 @@ test('schematic and board agree: parts, values, footprints, every pad net', () =
   for (const p of board.pads.filter(p => p.number && p.number !== 'MP')) expect(p.net, `${p.ref}.${p.number}`).toBe(nc(want.get(`${p.ref}.${p.number}`)))
   for (const p of board.pads.filter(p => p.number === 'MP')) expect(p.net).toBe('/GND')
   // the booster: SW -> D3 -> VGH, SW -> C10 -> PUMP, D1 clamps PUMP to GND, D2 pulls VGL down
-  const net = (k: string) => want.get(k)
+  const net = (k: `${string}.${string}`) => want.get(k)
   expect(net('Q1.3')).toBe('/SW')
   expect([net('L1.2'), net('D3.2'), net('C10.1')]).toEqual(['/SW', '/SW', '/SW'])
   expect([net('D3.1'), net('J1.4')]).toEqual(['/VGH', '/VGH'])

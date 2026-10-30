@@ -19,11 +19,22 @@ const LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/
 const SKIP_DIRS = new Set(['node_modules', '.git'])
 const FORWARD = ['content-type', 'accept', 'anthropic-version', 'anthropic-beta']
 
-/** Only the editor page may call us: blocks DNS rebinding (Host) and other sites (Origin). */
+/** Only the editor page may call us: blocks DNS rebinding (Host) and other sites (Origin, and
+ *  Sec-Fetch-Site for the no-cors GETs an <img> or <script> sends without an Origin). */
 function allowed(req: IncomingMessage) {
   const host = req.headers.host ?? ''
   const origin = req.headers.origin
-  return LOCAL_HOST.test(host) && (!origin || origin === `http://${host}`)
+  const site = req.headers['sec-fetch-site'] // absent from curl and older browsers; "none" is the address bar
+  return LOCAL_HOST.test(host) && (!origin || origin === `http://${host}`) && (site === undefined || site === 'same-origin' || site === 'none')
+}
+
+/** The upstream path must stay under the provider's base (same rule as server-rs): no empty first
+ *  segment and no '.' or '..' segment in any spelling a URL parser or the upstream may resolve. */
+function underBase(p: string) {
+  let s: string
+  try { s = decodeURIComponent(p) } catch { return false } // decoded once, as axum hands it to server-rs
+  s = s.toLowerCase().replace(/%2e/g, '.').replace(/%2f/g, '/').replace(/%5c/g, '\\')
+  return !/^[/\\]/.test(s) && !s.split(/[/\\]/).some(seg => seg === '.' || seg === '..')
 }
 
 async function body(req: IncomingMessage) {
@@ -172,6 +183,8 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
   async function proxy(req: IncomingMessage, res: ServerResponse) {
     const url = new URL(req.url ?? '/', 'http://local')
     const [, id, ...rest] = url.pathname.split('/')
+    const sub = rest.join('/')
+    if (!underBase(sub)) return json(res, 400, { error: { message: `invalid provider path ${sub}` } })
     const p = provider(id)
     if (!p || p.kind === 'voice') return json(res, 404, { error: { message: `unknown provider ${id}` } })
     const [key] = keyFor(id)
@@ -188,7 +201,7 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
     res.on('close', () => { if (!res.writableEnded) abort.abort() })
     let up: Response
     try {
-      up = await fetch(`${base}/${rest.join('/')}${url.search}`, {
+      up = await fetch(`${base}/${sub}${url.search}`, {
         method: req.method,
         headers,
         body: req.method === 'GET' || req.method === 'HEAD' ? undefined : await body(req),

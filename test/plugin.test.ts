@@ -9,7 +9,7 @@ import { VOICE_AGENT } from '../src/agent/voice-agent'
 
 // Drives the plugin's /api middleware with a stub Vite server, no listening socket.
 let tmp: string, root: string, keyFile: string
-let api: (req: unknown, res: unknown) => Promise<void>
+let api: (req: unknown, res: unknown) => Promise<void>, llm: typeof api
 let sent: unknown[], watch: Record<string, ((p: string) => void)[]>
 
 beforeEach(() => {
@@ -24,16 +24,62 @@ beforeEach(() => {
   const server = { watcher, ws: { send: (m: unknown) => sent.push(m) }, middlewares: { use: (p: string, h: typeof api) => { handlers[p] = h } } }
   ;(scadFiles(root, keyFile).configureServer as (s: unknown) => void)(server)
   api = handlers['/api']
+  llm = handlers['/llm']
 })
 afterEach(() => { fs.rmSync(tmp, { recursive: true, force: true }); vi.unstubAllGlobals() })
 
-async function call(method: string, url: string, data = '') {
-  const req = Object.assign(Readable.from([Buffer.from(data)]), { method, url, headers: { host: 'localhost:5173' } })
+// resolves once the handler ends the response (the /llm one doesn't return its promise)
+async function call(method: string, url: string, data = '', headers: Record<string, string> = {}, handler = api) {
+  const req = Object.assign(Readable.from([Buffer.from(data)]), { method, url, headers: { host: 'localhost:5173', ...headers } })
   const out = { status: 200, body: '' }
-  const res = { set statusCode(s: number) { out.status = s }, setHeader() {}, end(b?: unknown) { out.body = String(b ?? '') }, headersSent: false }
-  await api(req, res)
+  let ended = () => {}
+  const done = new Promise<void>(r => { ended = r })
+  const res = { set statusCode(s: number) { out.status = s }, setHeader() {}, on() {}, write() {}, end(b?: unknown) { out.body = String(b ?? ''); ended() }, headersSent: false }
+  await handler(req, res)
+  await done
   return out
 }
+
+describe('gate', () => {
+  test('only the editor page gets in: wrong Host, foreign Origin and cross-site fetches are refused', async () => {
+    const refused: Record<string, string>[] = [
+      { host: 'evil.example:5173' }, // DNS rebinding
+      { origin: 'http://evil.example' }, // another site's fetch or form post
+      { origin: 'null' },
+      { 'sec-fetch-site': 'cross-site' }, // another site's <img>: no Origin
+      { 'sec-fetch-site': 'same-site' }, // another localhost port
+    ]
+    for (const h of refused) {
+      expect(await call('PUT', '/file?path=x.scad', 'x', h)).toEqual({ status: 403, body: 'forbidden' })
+      expect(await call('GET', '/openai/models', '', h, llm)).toEqual({ status: 403, body: 'forbidden' })
+    }
+    expect(fs.existsSync(path.join(root, 'x.scad'))).toBe(false)
+    const page = { origin: 'http://localhost:5173', 'sec-fetch-site': 'same-origin' }
+    for (const h of [{}, page, { 'sec-fetch-site': 'none' }] as Record<string, string>[]) expect(await call('GET', '/files', '', h)).toMatchObject({ status: 200 })
+    expect(await call('PUT', '/file?path=x.scad', 'x', page)).toMatchObject({ status: 200 })
+  })
+  test('the LLM proxy keeps requests under the provider base', async () => {
+    fs.mkdirSync(path.dirname(keyFile), { recursive: true })
+    fs.writeFileSync(keyFile, JSON.stringify({ openai: 'sk-test' }))
+    const urls: string[] = []
+    vi.stubGlobal('fetch', async (url: string) => { urls.push(url); return new Response('{}') })
+    for (const p of ['/openai/..%2F..%2Fadmin', '/openai/x/%2e%2e%2F..%2Fadmin', '/openai/..%5Cadmin', '/openai//admin', '/openai/%252e%252e/admin']) {
+      expect(await call('GET', p, '', {}, llm)).toMatchObject({ status: 400 })
+    }
+    expect(await call('GET', '/openai/models?x=1', '', {}, llm)).toMatchObject({ status: 200 })
+    expect(urls).toEqual(['https://api.openai.com/v1/models?x=1'])
+  })
+  test('keys only ever come back masked', async () => {
+    fs.mkdirSync(path.dirname(keyFile), { recursive: true })
+    fs.writeFileSync(keyFile, JSON.stringify({ openai: 'sk-secret-openai-1234' }))
+    const put = await call('PUT', '/keys', JSON.stringify({ provider: 'anthropic', key: 'sk-ant-secret-wxyz' }))
+    for (const { body } of [put, await call('GET', '/keys')]) {
+      expect(body).not.toContain('secret')
+      const hint = (id: string) => JSON.parse(body).find((p: { id: string }) => p.id === id).hint
+      expect([hint('openai'), hint('anthropic')]).toEqual(['…1234', '…wxyz'])
+    }
+  })
+})
 
 describe('paths', () => {
   test('creates files and folders under new subfolders', async () => {
