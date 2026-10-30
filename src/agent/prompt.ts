@@ -18,7 +18,8 @@ const BASE = `You are the CAD agent inside scad-editor, a browser IDE for OpenSC
 # Language
 OpenSCAD 2021 semantics: modules, functions, children(), $fn/$fa/$fs, let/each/list comprehensions, include/use, # % ! * modifiers. Not supported yet: text(), import(), surface(), projection().
 Extensions (no-ops in stock OpenSCAD via \`use <scad-editor.scad>\`):
-- part("name", "Color") child; — a named, separately exportable part.
+- part("name", "Color", "material") child; — a named, separately exportable part; color and material are optional (part("lid", material = "plastic")).
+- material("aluminium"|"brass"|"plastic"|"rubber"|"glass") children; — render finish for the 3D view's PBR look; an explicit colour tints it. Analysis takes the part's physical material from it (aluminium 6061, brass, PETG, TPU, polycarbonate) unless the user picked one.
 - check("label", condition); — evaluated after the geometry exists, like a test. Conditions may use bbox(part) → [[minx,miny,minz],[maxx,maxy,maxz]], size(part) → [x,y,z], volume(part) in mm³, bodies(part) → number of disconnected pieces, gap(a, b) → minimum distance, overlap(a, b) → intersection volume.
 - KiCad boards: pcb_info(file) → [size, thickness, origin], pcb_outline(file) → [points, paths], pcb_holes(file, min_d) → [[x,y,d]], pcb_components(file, heights) → [[ref, footprint, side, at, rot, centre, size, height, bbox, value]]. file is a .kicad_pcb path relative to the design; the board's outline starts at [0,0], bottom face z = 0. lib/pcb.scad wraps them: pcb(file) (board + parts, use as a % ghost), pcb_board, pcb_components, pcb_edge_cutouts (connector openings), pcb_mount_holes, pcb_size, pcb_thickness, pcb_tallest. Design enclosures around the board with these instead of hard-coding its dimensions.
 - Top-level literal assignments with Customizer comments become sliders: \`wall = 2.4; // [1.2:0.1:5] side wall\`.

@@ -55,6 +55,11 @@ const PRESETS: () => Workspace[] = () => [
     root: split('row', 0.62, split('col', 0.68, leaf('viewport'), leaf('parts')), split('col', 0.6, leaf('analysis'), leaf('editor'))),
   },
   {
+    // Blender's Shading: the model in a material-preview look beside its materials
+    id: 'shading', label: 'Shading',
+    root: split('row', 0.32, leaf('editor'), split('row', 0.68, leafWith('viewport', 'pbr'), leaf('materials'))),
+  },
+  {
     id: 'electronics', label: 'Electronics',
     root: split('row', 0.5, split('col', 0.56, leaf('pcb'), leaf('schematic')),
       split('row', 0.52, split('col', 0.5, leaf('editor'), leaf('circuit')), split('col', 0.6, leaf('boardchecks'), leaf('calculators')))),
@@ -65,7 +70,7 @@ const PRESETS: () => Workspace[] = () => [
   },
 ]
 
-/** Per-area view hints (e.g. which view a quad viewport starts in), keyed by area id. */
+/** Per-area view hints, keyed by area id: which view a quad viewport starts in, or a look ('pbr'). */
 export const areaHints = new Map<string, string>()
 function leafWith(type: string, hint: string): Leaf {
   const l = leaf(type)

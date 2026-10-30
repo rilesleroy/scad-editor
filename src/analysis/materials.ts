@@ -45,6 +45,28 @@ export const MATERIALS: Record<string, Material> = Object.fromEntries([
   m('thermal_paste', 'Thermal paste', 2.50, 3.0, 0.90, 'generic metal-oxide paste, 1-8 W/m·K range'),
 ].map(x => [x.id, x]))
 
+/** A render finish for the 3D view's PBR look, assigned in code: material("brass") or part(name, color, "brass").
+ *  Plain data (no three.js) so the evaluator can check names; `analysis` is the closest MATERIALS entry. */
+export type Finish = {
+  id: string; label: string
+  color: string // sRGB hex; an explicit colour() or part colour replaces it
+  roughness: number; metalness: number; opacity: number; clearcoat: number
+  analysis: string; note: string
+}
+
+const fin = (id: string, label: string, color: string, roughness: number, metalness: number, opacity: number, clearcoat: number, analysis: string, note: string): Finish =>
+  ({ id, label, color, roughness, metalness, opacity, clearcoat, analysis, note })
+
+export const FINISHES: Record<string, Finish> = Object.fromEntries([
+  fin('aluminium', 'Aluminium', '#c9ccd1', 0.3, 1, 1, 0, 'aluminium_6061', 'bare machined or bead-blasted; heatsinks, brackets'),
+  fin('brass', 'Brass', '#c8a24a', 0.25, 1, 1, 0, 'brass', 'inserts, contacts, turned fittings'),
+  fin('plastic', 'Plastic', '#d4d1cb', 0.45, 0, 1, 0.15, 'petg', 'printed or moulded PETG/ABS; give it a colour'),
+  // #333336 ≈ 0.03 linear, black rubber's albedo; darker, neutral tone mapping's toe flattens it to a silhouette
+  fin('rubber', 'Rubber', '#333336', 0.9, 0, 1, 0, 'tpu', 'gaskets, O-rings, feet, grips'),
+  fin('glass', 'Clear', '#eef5ff', 0.05, 0, 0.3, 1, 'pc', 'polycarbonate/acrylic windows and lenses; blended, not refracted'),
+].map(x => [x.id, x]))
+export const FINISH_IDS = Object.keys(FINISHES)
+
 // Most specific first: "star_led_mount_holder" must stay plastic, so structural words beat "star";
 // "mcpcb" contains "pcb", so the aluminium core comes before plain boards.
 // guessMaterial tries the words last to first, so the noun wins: a lens_holder is a holder.

@@ -46,6 +46,7 @@ Agent and Analysis. Layouts are remembered, and the command palette can reset on
   - **Phosphor:** dark hulls traced in glowing vector lines; Aquatic uses it.
   - **Glass:** clear bodies whose rims catch the light; Liquid Glass uses it.
   - **Clay:** matte uniform grey, like Blender's solid mode.
+  - **PBR:** each part's `material()` finish lit by a room (metals reflect it, clear parts are see-through); the Shading workspace starts in it.
 
   A heatmap or a colour mode other than "part" always shows its colours. The agent's renders always use Standard. With
   animations on, a new theme spreads out from the theme picker. Animations can be set to auto (follows
@@ -121,8 +122,10 @@ activity; recorded only in this browser, only while you're active), evaluation p
 across saved chats, and the Rust server's request metrics.
 - **Export STL** writes every part next to the `.scad` file. Click an `.stl` in the file tree to
   preview it. The tree also creates, duplicates, renames/moves and deletes files and folders.
-- `part("name", color) …;` declares an exportable part. `check("label", condition);` runs after
+- `part("name", color, material) …;` declares an exportable part. `check("label", condition);` runs after
   geometry is built and may use `bbox()`, `size()`, `volume()`, `bodies()`, `gap()`, `overlap()`.
+- `material("brass") …` (aluminium, brass, plastic, rubber, glass) gives geometry a render finish for the 3D
+  view's **PBR** look and the **Shading** workspace's **Materials** area; Analysis starts from it.
 - For stock OpenSCAD, put `lib/scad-editor.scad` on the library path and `use <scad-editor.scad>`.
 
 ## Rust server

@@ -4,7 +4,9 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js'
+import { FINISHES } from '../analysis/materials'
 import type { EvalResult, TreeNode } from '../kernel/run'
+import { dropEnvironment, environment, glassRim, instanceFinishes, makeFinishMaterial, runs } from './pbr'
 import type { SceneColors } from './themes'
 
 export type View = 'iso' | 'front' | 'back' | 'top' | 'bottom' | 'right' | 'left'
@@ -18,7 +20,7 @@ export const OVERLAYS: Overlays = { grid: true, axes: true, edges: true, ghosts:
 export type ColorMode = 'part' | 'material' | 'random' | 'single'
 
 /** How the model itself is drawn. Each theme picks one (SceneColors.look); a 3D view can override it. */
-export type Look = 'standard' | 'cad' | 'phosphor' | 'glass' | 'clay'
+export type Look = 'standard' | 'cad' | 'phosphor' | 'glass' | 'clay' | 'pbr'
 type LookSpec = {
   label: string
   /** smooth shading across edges under 30° (cylinders read round), else flat facets */
@@ -38,6 +40,8 @@ type LookSpec = {
   outline?: boolean
   /** a bright Fresnel rim where the surface turns away, like glass */
   rim?: boolean
+  /** physical materials from each triangle's material() finish, lit by a room environment, tone mapped */
+  pbr?: boolean
 }
 export const LOOKS: Record<Look, LookSpec> = {
   standard: { label: 'Standard', smooth: false, tint: '#ffffff', partColors: true, opacity: 1, roughness: 0.75, metalness: 0.05, edges: 'theme', edgeOpacity: 0.55 },
@@ -45,6 +49,8 @@ export const LOOKS: Record<Look, LookSpec> = {
   phosphor: { label: 'Phosphor (vector scope)', smooth: false, tint: '#04100a', partColors: false, opacity: 1, roughness: 1, metalness: 0, edges: 'palette', edgeOpacity: 1, forceEdges: true },
   glass: { label: 'Glass', smooth: true, tint: '#ffffff', partColors: true, opacity: 0.38, roughness: 0.1, metalness: 0, edges: 'white', edgeOpacity: 0.35, rim: true },
   clay: { label: 'Clay', smooth: true, tint: '#d9d4cc', partColors: false, opacity: 1, roughness: 0.95, metalness: 0, edges: 'theme', edgeOpacity: 0.18 },
+  // roughness and metalness come from each finish
+  pbr: { label: 'PBR (materials)', smooth: true, tint: '#ffffff', partColors: true, opacity: 1, roughness: 0.5, metalness: 0, edges: 'theme', edgeOpacity: 0.2, pbr: true },
 }
 // ponytail: smoothing hashes every vertex on the main thread; past this many triangles parts stay faceted
 const SMOOTH_LIMIT = 150_000
@@ -90,18 +96,6 @@ function triGeometry(positions: Float32Array) {
 const EDGE_LIMIT = 200_000
 const edgesOf = (geo: THREE.BufferGeometry) =>
   geo.getAttribute('position').count / 3 > EDGE_LIMIT ? new THREE.BufferGeometry() : new THREE.EdgesGeometry(geo, 25)
-
-/** Glass: where the surface turns away from the eye it brightens and goes opaque (Fresnel). */
-function glassRim(m: THREE.MeshStandardMaterial) {
-  m.onBeforeCompile = sh => {
-    sh.fragmentShader = sh.fragmentShader.replace('#include <opaque_fragment>', `
-      float rim = pow(1.0 - abs(dot(normalize(normal), normalize(vViewPosition))), 2.5);
-      outgoingLight = mix(outgoingLight, vec3(1.0), rim * 0.65);
-      diffuseColor.a = mix(diffuseColor.a, 1.0, rim * 0.75);
-      #include <opaque_fragment>`)
-  }
-  m.customProgramCacheKey = () => 'glass-rim'
-}
 
 /** colors: what solid shading shows (colour mode applied); own: the model's own colours, for agent snapshots */
 type PartMesh = { mesh: THREE.Mesh; edges: THREE.LineSegments; cap: THREE.Mesh; tri: Int32Array; name: string; colors: Float32Array; own: Float32Array }
@@ -168,6 +162,7 @@ export class Viewport {
     this.controls.enableDamping = true
     this.controls.addEventListener('change', () => { this.dirty = true })
     this.sun.position.set(1, -1.2, 2)
+    this.scene.environmentRotation.x = Math.PI / 2 // RoomEnvironment is Y-up, this view Z-up: its ceiling overhead
     this.persp.add(this.sun)
     this.scene.add(this.hemi, this.persp, this.ortho, this.sun.target) // the sun aims at what the camera orbits
     this.grid = this.makeGrid('#555a63', '#33363c')
@@ -230,6 +225,7 @@ export class Viewport {
     this.observer.disconnect()
     this.controls.dispose()
     dispose(this.scene)
+    dropEnvironment(this.renderer)
     this.renderer.dispose()
     this.renderer.forceContextLoss()
     this.renderer.domElement.remove()
@@ -270,8 +266,7 @@ export class Viewport {
     this.grid = this.makeGrid(c.grid[0], c.grid[1])
     this.grid.scale.copy(scale)
     this.grid.visible = this.overlayFlags.grid
-    this.hemi.intensity = c.light[0]
-    this.sun.intensity = c.light[1]
+    this.applyLights()
     // the selection keeps its geometry; only its colour follows the theme
     this.highlightMesh?.traverse(o => { if (o instanceof THREE.Mesh || o instanceof THREE.LineSegments) (o.material as THREE.MeshBasicMaterial).color.set(c.select) })
     const last = this.last
@@ -287,7 +282,7 @@ export class Viewport {
     if (r === this.last) return
     this.last = r
     const palette = this.colors?.palette ?? ['#f2c14e', '#5fa8d3', '#e07a5f', '#81b29a', '#b388eb', '#f4a261']
-    const instColors = instanceColors(r?.tree ?? null)
+    const instColors = instanceColors(r?.tree ?? null), instFinishes = instanceFinishes(r?.tree ?? null)
     // the selection highlight (in overlays) stays: a rebuild for colours or theme keeps it
     for (const c of [...this.parts.children, ...this.ghosts.children]) dispose(c)
     this.parts.clear()
@@ -297,27 +292,41 @@ export class Viewport {
     if (!r) return
     r.parts.forEach((p, i) => {
       const geo = triGeometry(p.positions)
-      const base = parseColor(p.color) ?? new THREE.Color(palette[i % palette.length])
+      const base = parseColor(p.color) ?? (p.material ? parseColor(FINISHES[p.material].color) : null) ?? new THREE.Color(palette[i % palette.length])
       const mode = this.colorMode
       const flat = mode === 'single' ? new THREE.Color('#b9b4ad')
         : mode === 'random' ? new THREE.Color().setHSL((hash(p.name) % 360) / 360, 0.55, 0.6)
         : mode === 'material' ? new THREE.Color(this.materialColors.get(p.name) ?? '#9aa3ad')
         : null
+      const look = LOOKS[this.look]
+      // PBR: a material index per triangle into `used` (0: no finish)
+      const used: (string | null)[] = [null], fin = look.pbr ? new Uint8Array(p.tri.length) : null
       const col = new Float32Array(p.positions.length), own = new Float32Array(p.positions.length)
       for (let t = 0; t < p.tri.length; t++) {
         const o = instColors.get(p.tri[t]) ?? base, c = flat ?? o
         for (let k = 0; k < 3; k++) { col.set([c.r, c.g, c.b], 9 * t + 3 * k); own.set([o.r, o.g, o.b], 9 * t + 3 * k) }
+        if (fin) {
+          const f = instFinishes.get(p.tri[t]) ?? p.material ?? null
+          const at = used.indexOf(f)
+          fin[t] = at < 0 ? used.push(f) - 1 : at
+        }
       }
       geo.setAttribute('color', new THREE.BufferAttribute(col.slice(), 3))
       const clippingPlanes = [this.clip]
-      const look = LOOKS[this.look]
-      if (look.smooth && p.tri.length <= SMOOTH_LIMIT) toCreasedNormals(geo, Math.PI / 6)
-      const surface = new THREE.MeshStandardMaterial({ flatShading: !geo.getAttribute('normal'), roughness: look.roughness, metalness: look.metalness, clippingPlanes })
-      if (look.rim) glassRim(surface)
+      if (look.smooth && p.tri.length <= SMOOTH_LIMIT) toCreasedNormals(geo, Math.PI / 6) // in place: non-indexed
+      const flatShading = !geo.getAttribute('normal')
+      let surface: THREE.MeshStandardMaterial | THREE.MeshStandardMaterial[]
+      if (fin) {
+        for (const g of runs(fin)) geo.addGroup(g.start, g.count, g.materialIndex)
+        surface = used.map(f => Object.assign(makeFinishMaterial(f, clippingPlanes), { flatShading }))
+      } else {
+        surface = new THREE.MeshStandardMaterial({ flatShading, roughness: look.roughness, metalness: look.metalness, clippingPlanes })
+        if (look.rim) glassRim(surface)
+      }
       const mesh = new THREE.Mesh(geo, surface)
       const edgeColor = look.edges === 'palette' ? palette[i % palette.length] : look.edges === 'white' ? '#ffffff' : this.colors?.edges ?? '#15171a'
-      const edges = new THREE.LineSegments(edgesOf(geo), new THREE.LineBasicMaterial({ color: edgeColor, transparent: look.edgeOpacity < 1, opacity: look.edgeOpacity, clippingPlanes }))
-      const cap = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: this.colors?.cut ?? '#c8553d', side: THREE.BackSide, clippingPlanes }))
+      const edges = new THREE.LineSegments(edgesOf(geo), new THREE.LineBasicMaterial({ toneMapped: false, color: edgeColor, transparent: look.edgeOpacity < 1, opacity: look.edgeOpacity, clippingPlanes }))
+      const cap = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ toneMapped: false, color: this.colors?.cut ?? '#c8553d', side: THREE.BackSide, clippingPlanes }))
       mesh.add(edges, cap)
       if (look.outline) mesh.add(this.silhouette(geo, this.colors?.edges ?? '#15171a'))
       mesh.visible = this.shows(p.name)
@@ -326,8 +335,8 @@ export class Viewport {
     })
     for (const g of r.ghosts) {
       const mat = g.mod === '%'
-        ? new THREE.MeshBasicMaterial({ color: 0x9aa0a6, transparent: true, opacity: 0.18, depthWrite: false, clippingPlanes: [this.clip] })
-        : new THREE.MeshBasicMaterial({ color: 0xff5fa2, transparent: true, opacity: 0.3, depthWrite: false, clippingPlanes: [this.clip] })
+        ? new THREE.MeshBasicMaterial({ toneMapped: false, color: 0x9aa0a6, transparent: true, opacity: 0.18, depthWrite: false, clippingPlanes: [this.clip] })
+        : new THREE.MeshBasicMaterial({ toneMapped: false, color: 0xff5fa2, transparent: true, opacity: 0.3, depthWrite: false, clippingPlanes: [this.clip] })
       this.ghosts.add(new THREE.Mesh(triGeometry(g.positions), mat))
     }
     this.applyHeat()
@@ -341,6 +350,7 @@ export class Viewport {
   setHeat(heat: Map<string, Float32Array> | null) {
     this.heat = heat
     this.applyHeat()
+    this.applyDisplay() // vertex colours (and PBR metals) follow whether a map is shown
   }
 
   private applyHeat() {
@@ -363,20 +373,26 @@ export class Viewport {
     const fo = this.overlayFlags.faceOrientation
     const look = LOOKS[this.look]
     // a heatmap or an explicit colour mode is information: it shows even in a look that ignores part colours
-    const colored = look.partColors || !!this.heat || this.colorMode !== 'part'
-    const see = look.opacity < 1 // glass: see-through, so no depth writes and both sides of the wall
+    const info = !!this.heat || this.colorMode !== 'part'
+    const colored = look.partColors || info
     for (const { mesh, edges, cap } of this.meshes) {
-      const m = mesh.material as THREE.MeshStandardMaterial
-      // face orientation (Blender): outward faces blue, faces seen from behind red
-      m.vertexColors = !fo && colored
-      m.color.set(fo ? '#3b6fd6' : colored && look.partColors ? look.tint : colored ? '#ffffff' : look.tint)
+      // PBR parts have a material per finish
+      for (const m of [mesh.material].flat() as THREE.MeshStandardMaterial[]) {
+        // glass (the look, or a clear finish): see-through, so no depth writes
+        const opacity: number = m.userData.opacity ?? look.opacity
+        // face orientation (Blender): outward faces blue, faces seen from behind red
+        m.vertexColors = !fo && colored
+        // a map reads as colour, not as a metal's tinted reflection of the room
+        if (m.userData.metalness !== undefined) m.metalness = info ? 0 : m.userData.metalness
+        m.color.set(fo ? '#3b6fd6' : colored && look.partColors ? look.tint : colored ? '#ffffff' : look.tint)
+        m.wireframe = d === 'wire'
+        m.transparent = d === 'xray' || (opacity < 1 && !fo)
+        m.opacity = d === 'xray' ? 0.3 : fo ? 1 : opacity
+        m.depthWrite = !m.transparent
+        m.side = d === 'xray' ? THREE.DoubleSide : THREE.FrontSide // x-ray shows inner walls too
+        m.needsUpdate = true
+      }
       ;(cap.material as THREE.MeshBasicMaterial).color.set(fo ? '#d43c3c' : this.colors?.cut ?? '#c8553d')
-      m.wireframe = d === 'wire'
-      m.transparent = d === 'xray' || (see && !fo)
-      m.opacity = d === 'xray' ? 0.3 : fo ? 1 : look.opacity
-      m.depthWrite = !m.transparent
-      m.side = d === 'xray' ? THREE.DoubleSide : THREE.FrontSide // x-ray shows inner walls too
-      m.needsUpdate = true
       edges.visible = d !== 'wire' && (this.overlayFlags.edges || !!look.forceEdges)
       cap.visible = d === 'solid' && (!!this.section || fo) // only needed where the model is cut open
       for (const o of mesh.children) if (o.userData.silhouette) o.visible = d === 'solid' && !fo
@@ -389,14 +405,28 @@ export class Viewport {
   setLook(look: Look) {
     if (look === this.look || !LOOKS[look]) return
     this.look = look
+    this.applyLights()
     const last = this.last
     this.last = null
     this.setResult(last)
   }
 
+  /** The PBR look is lit by a room environment (IBL) with tone mapping, so the theme's lights go down
+   *  to a fill and a soft headlight; every other look has no environment and the theme's lights as they are.
+   *  Overlays (the Basic materials: edges, cut, selection, ghosts, measure) set toneMapped: false so theme colours stay exact. */
+  private applyLights() {
+    const pbr = !!LOOKS[this.look].pbr
+    const [fill, key] = this.colors?.light ?? [1.4, 1.6]
+    this.scene.environment = pbr ? environment(this.renderer) : null
+    this.renderer.toneMapping = pbr ? THREE.NeutralToneMapping : THREE.NoToneMapping
+    this.hemi.intensity = pbr ? fill * 0.15 : fill
+    this.sun.intensity = pbr ? key * 0.5 : key
+    this.dirty = true
+  }
+
   /** Inverted hull: back faces pushed out along their normals by a constant number of pixels. */
   private silhouette(geo: THREE.BufferGeometry, color: string) {
-    const m = new THREE.MeshBasicMaterial({ color, side: THREE.BackSide, clippingPlanes: [this.clip] })
+    const m = new THREE.MeshBasicMaterial({ toneMapped: false, color, side: THREE.BackSide, clippingPlanes: [this.clip] })
     m.onBeforeCompile = sh => {
       Object.assign(sh.uniforms, this.outline)
       sh.vertexShader = sh.vertexShader
@@ -451,7 +481,7 @@ export class Viewport {
     if (positions) {
       const geo = triGeometry(positions)
       const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0x9fb4c8, flatShading: true, roughness: 0.7, side: THREE.DoubleSide, clippingPlanes: [this.clip] }))
-      mesh.add(new THREE.LineSegments(edgesOf(geo), new THREE.LineBasicMaterial({ color: this.colors?.edges ?? '#15171a', transparent: true, opacity: 0.55, clippingPlanes: [this.clip] })))
+      mesh.add(new THREE.LineSegments(edgesOf(geo), new THREE.LineBasicMaterial({ toneMapped: false, color: this.colors?.edges ?? '#15171a', transparent: true, opacity: 0.55, clippingPlanes: [this.clip] })))
       this.preview = mesh
       this.scene.add(mesh)
     }
@@ -468,8 +498,8 @@ export class Viewport {
     if (!positions?.length) return
     const geo = triGeometry(positions)
     const color = this.colors?.select ?? '#ff9f1c'
-    const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.35, depthTest: false, depthWrite: false, clippingPlanes: [this.clip] }))
-    mesh.add(new THREE.LineSegments(edgesOf(geo), new THREE.LineBasicMaterial({ color, depthTest: false, clippingPlanes: [this.clip] })))
+    const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ toneMapped: false, color, transparent: true, opacity: 0.35, depthTest: false, depthWrite: false, clippingPlanes: [this.clip] }))
+    mesh.add(new THREE.LineSegments(edgesOf(geo), new THREE.LineBasicMaterial({ toneMapped: false, color, depthTest: false, clippingPlanes: [this.clip] })))
     mesh.renderOrder = 10
     this.highlightMesh = mesh
     this.overlays.add(mesh)
@@ -774,7 +804,7 @@ export class Viewport {
     this.onMeasure(m)
     if (!m) return
     const r = (this.bounds().getSize(new THREE.Vector3()).length() || 20) / 160
-    const mat = new THREE.MeshBasicMaterial({ color: this.colors?.palette[1] ?? '#5fa8d3', depthTest: false })
+    const mat = new THREE.MeshBasicMaterial({ toneMapped: false, color: this.colors?.palette[1] ?? '#5fa8d3', depthTest: false })
     const pts = [m.a, ...(m.b ? [m.b] : [])].map(p => new THREE.Vector3(...p))
     for (const p of pts) {
       const dot = new THREE.Mesh(new THREE.SphereGeometry(r, 12, 8), mat.clone())
@@ -783,7 +813,7 @@ export class Viewport {
       this.measureGroup.add(dot)
     }
     if (pts.length === 2) {
-      const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: mat.color, depthTest: false }))
+      const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ toneMapped: false, color: mat.color, depthTest: false }))
       line.renderOrder = 20
       this.measureGroup.add(line)
     }
@@ -821,16 +851,18 @@ export class Viewport {
 
 const hash = (s: string) => { let h = 0; for (const c of s) h = (Math.imul(h, 31) + c.charCodeAt(0)) >>> 0; return h }
 
-/** Colour of each instance: its nearest color()/part() ancestor. */
-function instanceColors(tree: TreeNode | null): Map<number, THREE.Color> {
+/** Colour of each instance: its nearest color()/part() colour, else its nearest material()'s finish colour.
+ *  The two are inherited apart so an explicit colour tints a finish whichever is nested inside the other. */
+export function instanceColors(tree: TreeNode | null): Map<number, THREE.Color> {
   const out = new Map<number, THREE.Color>()
-  const visit = (n: TreeNode, inherited: THREE.Color | null) => {
-    const own = n.color !== undefined ? parseColor(n.color) : null
-    const c = own ?? inherited
+  const visit = (n: TreeNode, col: THREE.Color | null, fin: THREE.Color | null) => {
+    col = (n.color !== undefined ? parseColor(n.color) : null) ?? col
+    fin = (n.material ? parseColor(FINISHES[n.material].color) : null) ?? fin
+    const c = col ?? fin
     if (c) out.set(n.id, c)
-    n.children.forEach(k => visit(k, c))
+    n.children.forEach(k => visit(k, col, fin))
   }
-  if (tree) visit(tree, null)
+  if (tree) visit(tree, null, null)
   return out
 }
 

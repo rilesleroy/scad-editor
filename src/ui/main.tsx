@@ -24,6 +24,8 @@ import { PcbArea, PcbHeader } from './pcb'
 import { SchematicArea, SchematicHeader } from './schematic'
 import { BoardChecksArea } from './boardchecks'
 import { CalculatorsArea } from './calculators'
+import { MaterialsArea } from './materials'
+import { FINISHES } from '../analysis/materials'
 import { CIRCUIT_TEMPLATE, CircuitArea, CircuitHeader, circuitDiags, circuitRun } from './circuit'
 import { sampleWith, track } from './usage'
 import { PerformanceArea, ServerArea, SpendArea, UsageArea } from './insights'
@@ -580,8 +582,10 @@ function viewState(id: string) {
     // panel and overlay choices carry over to new 3D views; cuts, tools and local view don't
     let saved: Partial<ViewState> = {}
     try { saved = JSON.parse(localStorage.getItem('scad.view') ?? '{}') } catch { /* defaults */ }
-    s = signal<ViewState>({ ...VIEW_DEFAULTS, ...saved, overlays: { ...OVERLAYS, ...saved.overlays }, section: null, measuring: false, isolated: null })
-    effect(() => {
+    // a preset's look (Shading starts in PBR) is that area's own: it doesn't carry over to new 3D views
+    const hint = areaHints.get(id), pinned = hint && Object.hasOwn(LOOKS, hint) ? { look: hint as Look } : null
+    s = signal<ViewState>({ ...VIEW_DEFAULTS, ...saved, overlays: { ...OVERLAYS, ...saved.overlays }, section: null, measuring: false, isolated: null, ...pinned })
+    if (!pinned) effect(() => {
       const { toolbar, sidebar, overlays, color, fov, display, look } = s!.value
       keep('scad.view', JSON.stringify({ toolbar, sidebar, overlays, color, fov, display, look }))
     })
@@ -746,7 +750,8 @@ function ViewPane({ id }: { id: string }) {
     if (v) v.attach(host.current!)
     else {
       // without WebGL (blocklisted GPU, remote desktop) the rest of the app must still work
-      try { v = new Viewport(host.current!, selectInstance, (areaHints.get(id) as View | undefined) ?? 'iso') }
+      const hint = areaHints.get(id) // a view (quad), or a look (viewState reads those)
+      try { v = new Viewport(host.current!, selectInstance, hint && !Object.hasOwn(LOOKS, hint) ? hint as View : 'iso') }
       catch (e) { setFailed((e as Error).message); return }
       v.setColors(theme.value.scene, theme.value.dark)
       v.setNavigation(navigation.value)
@@ -1067,7 +1072,7 @@ function Outliner() {
             <div key={p.name}>
               <div class="row outliner-row" role="treeitem" aria-expanded={isOpen}>
                 <span class="caret" onClick={() => { const n = new Set(open); isOpen ? n.delete(p.name) : n.add(p.name); setOpen(n) }}>{isOpen ? '▾' : '▸'}</span>
-                <span class="swatch" style={{ background: typeof p.color === 'string' ? p.color : '#9aa3ad' }} />
+                <span class="swatch" style={{ background: typeof p.color === 'string' ? p.color : p.material ? FINISHES[p.material].color : '#9aa3ad' }} />
                 <span class="mono grow">{p.name}</span>
                 <span class="dim small">{(p.volume / 1000).toFixed(2)} cm³</span>
                 <button class="icon" title="local view: show only this part (/)" aria-label={`isolate ${p.name}`} onClick={() => isolate(p.name)}>◎</button>
@@ -1352,6 +1357,7 @@ defineArea('schematic', { label: 'Schematic', icon: '⌁', render: l => <Schemat
 defineArea('boardchecks', { label: 'Board Checks', icon: '☑', render: () => <BoardChecksArea /> })
 defineArea('circuit', { label: 'Circuit', icon: '⌇', render: () => <CircuitArea />, header: () => <CircuitHeader /> })
 defineArea('calculators', { label: 'Calculators', icon: 'Ω', render: () => <CalculatorsArea /> })
+defineArea('materials', { label: 'Materials', icon: '◍', render: () => <MaterialsArea /> })
 
 // usage tracking: where time goes, sampled once a second (see usage.ts)
 const areaTypeOf = (id: string | null) => {

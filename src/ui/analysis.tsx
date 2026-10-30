@@ -3,7 +3,7 @@
 // analysis worker; colour maps are painted onto every 3D view through `heatmap`.
 import { effect, signal } from '@preact/signals'
 import { useMemo, useState } from 'preact/hooks'
-import { MATERIALS, guessMaterial } from '../analysis/materials'
+import { FINISHES, MATERIALS, guessMaterial } from '../analysis/materials'
 import { massProperties, overhangs, sectionArea, surfaceArea, type Vec3 } from '../analysis/mesh'
 import { printEstimate } from '../analysis/print'
 import { boxTemps } from '../analysis/thermal'
@@ -22,7 +22,7 @@ export const heatmap = signal<Heatmap | null>(null)
 const load = <T,>(k: string, d: T): T => { try { const v = localStorage.getItem(k); return v ? { ...d, ...JSON.parse(v) } : d } catch { return d } }
 const keep = (k: string, v: unknown) => { try { localStorage.setItem(k, JSON.stringify(v)) } catch { /* private mode */ } }
 
-/** Material per part name, remembered per file. */
+/** Material per part name, remembered per file. Unpicked: the code's finish (material("brass")), else a guess from the name. */
 export const materials = signal<Record<string, string>>({})
 let materialsFile: string | null = null
 function materialOf(name: string) {
@@ -30,7 +30,8 @@ function materialOf(name: string) {
     materialsFile = active.value
     materials.value = load(`scad.materials:${materialsFile}`, {})
   }
-  return materials.value[name] ?? guessMaterial(name)
+  const coded = shown.value?.result.parts.find(p => p.name === name)?.material
+  return materials.value[name] ?? (coded && FINISHES[coded]?.analysis) ?? guessMaterial(name)
 }
 function setMaterial(name: string, id: string) {
   materials.value = { ...materials.value, [name]: id }

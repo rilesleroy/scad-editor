@@ -1,5 +1,6 @@
 // OpenSCAD interpreter: AST → instance tree (the CSG tree after modules, loops and
 // conditionals expand). Geometry happens later, in the kernel.
+import { FINISH_IDS } from '../analysis/materials'
 import type { Arg, Diag, Expr, Param, Span, Stmt } from './ast'
 import { parse } from './parser'
 import { board, type Board } from './kicad'
@@ -681,6 +682,12 @@ function transform(f: (b: Bound) => M.M4 | null): Builtin {
   }
 }
 
+/** A render finish id; anything else warns (once per call site) and gives none. */
+function finish(ev: Evaluator, v: Value, s: CallStmt): string | undefined {
+  if (typeof v === 'string' && FINISH_IDS.includes(v)) return v
+  ev.warn(`unknown material ${fmt(v)} (known: ${FINISH_IDS.join(', ')})`, s.head)
+}
+
 const group = (op: string): Builtin => (ev, s, sc) => {
   const b = ev.bind(s, sc, [])
   return [ev.mk(op, s, b, {}, ev.kids(s, sc, b))]
@@ -767,9 +774,18 @@ export const MODULES: Record<string, Builtin> = {
     return [ev.mk('color', s, b, { color: b.v.c ?? b.v.color, alpha: num(b.v.alpha, 1) }, ev.kids(s, sc, b))]
   },
   part(ev, s, sc) {
-    const b = ev.bind(s, sc, ['name', 'color'])
+    const b = ev.bind(s, sc, ['name', 'color', 'material'])
     const name = typeof b.v.name === 'string' ? b.v.name : `part${s.head.start}`
-    return [ev.mk('part', s, b, { name, color: b.v.color }, ev.kids(s, sc, b))]
+    const material = b.v.material === undefined ? undefined : finish(ev, b.v.material, s)
+    return [ev.mk('part', s, b, { name, color: b.v.color, material }, ev.kids(s, sc, b))]
+  },
+  // a render finish for the PBR look (and Analysis' default material); a bad name keeps the children unfinished
+  material(ev, s, sc) {
+    const b = ev.bind(s, sc, ['name'])
+    const kids = ev.kids(s, sc, b)
+    const material = finish(ev, b.v.name ?? b.v.material, s)
+    // still one node: spliced children would each become an operand of an enclosing difference()
+    return [material ? ev.mk('material', s, b, { material }, kids) : ev.mk('group', s, b, {}, kids)]
   },
   union: group('union'),
   difference: group('difference'),

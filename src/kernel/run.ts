@@ -9,10 +9,12 @@ import { type Kernel, type Reg, triangles } from './geometry'
 
 export type TreeNode = {
   id: number; op: string; label: string; site: Span | null; mod: string
-  color?: unknown; bbox: [number[], number[]] | null; children: TreeNode[]
+  /** render finish id, on material() and part(.., material) nodes */
+  color?: unknown; material?: string; bbox: [number[], number[]] | null; children: TreeNode[]
 }
 export type PartOut = {
-  name: string; color: unknown; positions: Float32Array; tri: Int32Array
+  /** material: the part's own finish, else its nearest material() ancestor's */
+  name: string; color: unknown; material?: string; positions: Float32Array; tri: Int32Array
   bbox: [number[], number[]] | null; volume: number; bodies: number
 }
 export type CheckOut = { label: string; pass: boolean; detail: string; site: Span }
@@ -36,14 +38,15 @@ const box = (m: Manifold): [number[], number[]] | null => {
 
 function serialize(n: Node): TreeNode {
   const color = n.op === 'color' || n.op === 'part' ? n.args.color : undefined
-  return { id: n.id, op: n.op, label: n.label, site: n.site, mod: n.mod, color, bbox: n.bbox ?? null, children: n.children.map(serialize) }
+  const material = n.op === 'material' || n.op === 'part' ? n.args.material : undefined
+  return { id: n.id, op: n.op, label: n.label, site: n.site, mod: n.mod, color, material, bbox: n.bbox ?? null, children: n.children.map(serialize) }
 }
 
 function walk(n: Node, f: (n: Node) => void) { f(n); n.children.forEach(c => walk(c, f)) }
 // background (%) children are not part of the model, so their part()s don't count
 const hasPart = (n: Node): boolean => n.op === 'part' || n.children.some(c => !c.mod.includes('%') && hasPart(c))
 // nodes whose geometry is just the union of their children, so a part() below can be split out
-const PASS = new Set(['group', 'module', 'union', 'color', 'transform'])
+const PASS = new Set(['group', 'module', 'union', 'color', 'material', 'transform'])
 
 export function evaluate(kernel: Kernel, files: Record<string, string>, entry: string): EvalResult & { nodes: Map<number, Node> } {
   const t0 = performance.now()
@@ -64,21 +67,21 @@ export function evaluate(kernel: Kernel, files: Record<string, string>, entry: s
   // outputs: a `!` root wins; otherwise part()s (found through union-like nodes), plus everything else as `main`
   let forced: Node | null = null
   walk(root, n => { if (!forced && n.mod.includes('!')) forced = n })
-  const outs: { name: string; color: unknown; solid: Manifold | null }[] = []
+  const outs: { name: string; color: unknown; material?: string; solid: Manifold | null }[] = []
   if (forced) outs.push({ name: 'main', color: undefined, solid: kernel.worldSolid(forced) })
   else {
-    const parts: Node[] = [], others: Node[] = []
-    const split = (n: Node) => {
+    const parts: { n: Node; material?: string }[] = [], others: Node[] = []
+    const split = (n: Node, material?: string) => {
       for (const c of n.children) {
         if (c.mod.includes('%')) continue
-        if (c.op === 'part') parts.push(c)
+        if (c.op === 'part') parts.push({ n: c, material: c.args.material ?? material })
         else if (!hasPart(c)) others.push(c)
-        else if (PASS.has(c.op)) split(c)
+        else if (PASS.has(c.op)) split(c, c.op === 'material' ? c.args.material : material)
         else { ev.warn(`part() inside ${c.op}() is merged into main`, c.site); others.push(c) }
       }
     }
     split(root)
-    for (const p of parts) outs.push({ name: p.args.name, color: p.args.color, solid: kernel.worldSolid(p) })
+    for (const { n, material } of parts) outs.push({ name: n.args.name, color: n.args.color, material, solid: kernel.worldSolid(n) })
     if (!parts.length) outs.push({ name: 'main', color: undefined, solid: kernel.worldSolid(root) })
     else {
       const rest = others.map(c => kernel.worldSolid(c)).filter((m): m is Manifold => !!m)
@@ -90,11 +93,11 @@ export function evaluate(kernel: Kernel, files: Record<string, string>, entry: s
   }
 
   // same-named outputs (part() in a for(), or repeated) are one part: export writes a file per name
-  const named = new Map<string, { color: unknown; solids: Manifold[] }>()
+  const named = new Map<string, { color: unknown; material?: string; solids: Manifold[] }>()
   for (const o of outs) if (o.solid) {
     const g = named.get(o.name)
     if (g) g.solids.push(o.solid)
-    else named.set(o.name, { color: o.color, solids: [o.solid] })
+    else named.set(o.name, { color: o.color, material: o.material, solids: [o.solid] })
   }
   const solids = new Map<string, Manifold>()
   const partsOut: PartOut[] = []
@@ -106,7 +109,7 @@ export function evaluate(kernel: Kernel, files: Record<string, string>, entry: s
     const { positions, tri } = triangles(solid, reg)
     tris += tri.length
     const pieces = solid.decompose()
-    partsOut.push({ name, color: g.color, positions, tri, bbox: box(solid), volume: solid.volume(), bodies: pieces.length })
+    partsOut.push({ name, color: g.color, material: g.material, positions, tri, bbox: box(solid), volume: solid.volume(), bodies: pieces.length })
     pieces.forEach(p => p.delete())
   }
 
@@ -117,7 +120,7 @@ export function evaluate(kernel: Kernel, files: Record<string, string>, entry: s
     if (!s) return
     // `%translate(..) star_led()` marks the translate: name the ghost after what it draws
     let shown = n
-    while (shown.children.length === 1 && /^(translate|rotate|scale|mirror|multmatrix|color|group|union)\b/.test(shown.label)) shown = shown.children[0]
+    while (shown.children.length === 1 && /^(translate|rotate|scale|mirror|multmatrix|color|material|group|union)\b/.test(shown.label)) shown = shown.children[0]
     ghosts.push({ mod: n.mod.includes('%') ? '%' : '#', positions: triangles(s, []).positions, label: shown.label })
     s.delete()
   })
