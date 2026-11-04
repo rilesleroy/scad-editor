@@ -61,7 +61,9 @@ describe('render finishes', () => {
     const r = evaluate(await kernel(), corpus(), 'star_led_mount/star_led_mount.scad')
     expect(r.diags).toEqual([])
     expect(Object.fromEntries(r.parts.map(p => [p.name, p.material]))).toEqual({
-      heatsink: 'aluminium', dome: 'glass', body: 'plastic', tailcap: 'plastic', plug: 'plastic', switch_ring: 'plastic' })
+      heatsink: 'plastic', dome: 'glass', housing: 'plastic', switch_panel: 'plastic',
+      d_body: 'plastic', d_tailcap: 'plastic', d_plug: 'plastic',
+      '21700_body': 'plastic', '21700_tailcap': 'plastic', '21700_plug': 'plastic' })
   })
 
   test('the Shading workspace starts its 3D view in the PBR look, beside Materials', () => {

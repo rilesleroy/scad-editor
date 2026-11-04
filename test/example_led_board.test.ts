@@ -39,9 +39,9 @@ test('board: parses, single-sided metal core (KiCad 2-layer stack, B.Cu empty), 
   // not a KiCad 8 setup token (its parser throws on it): the edge rule lives in the .kicad_pro
   expect(read('kicad_pcb')).not.toMatch(/copper_edge_clearance/)
   expect(rules.edgeClearance).toBe(0.5)
-  expect(board.thickness).toBe(1.8) // star_led_mount.scad star_t
+  expect(board.thickness).toBe(1.8) // emitter.scad star_t
   expect(board.size[0]).toBeCloseTo(22, 2) // star_d: the real board is 22 mm (the notches at 90/270 trim the Y extent)
-  // the rim has six M3 notches (centred on r 11.4, the torch's star-screw circle, every 60 deg from 30) and
+  // the rim has six M3 notches (centred on r 11.4, every 60 deg from 30) and
   // there's a small hole in the middle: two outline loops, the inner one 2.0 mm across (ESTIMATE in gen.py)
   const { points, paths } = board.outline
   expect(paths).toHaveLength(2)
@@ -205,9 +205,5 @@ test('the torch model reference evaluates with every check passing', async () =>
   expect(r.diags.filter(d => d.severity === 'error')).toEqual([])
   expect(r.ok).toBe(true)
   expect(r.checks.length).toBeGreaterThanOrEqual(15)
-  // star_led_mount.scad's dome register has no floor (dome_reg_r == pocket_r), so its dome foot sits in the
-  // board rim: that check fails until the model is fixed; when it passes, drop this split
-  const blocked = r.checks.filter(c => /BLOCKED BY MODEL/.test(c.label))
-  expect(blocked.map(c => c.pass)).toEqual([false])
-  for (const c of r.checks) if (!blocked.includes(c)) expect(c.pass, `${c.label}: ${c.detail}`).toBe(true)
+  for (const c of r.checks) expect(c.pass, `${c.label}: ${c.detail}`).toBe(true)
 })

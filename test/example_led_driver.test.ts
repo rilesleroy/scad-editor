@@ -15,7 +15,7 @@ const board = parseBoard(read('kicad_pcb'))
 const sch = parseSchematic(read('kicad_sch'))
 const parts = sch.symbols.filter(s => !s.power && !s.ref.startsWith('#'))
 
-// from star_led_mount.scad: driver_d = 20
+// from battery_module.scad: driver_d = 20
 const DRIVER_D = 20
 
 test('board: parses, DRC clean, fully routed', () => {
@@ -88,7 +88,7 @@ const at = (v: number) => vcell.findIndex(x => Math.abs(x - v) < 1e-6)
 test('SPICE: simulates, LED regulated at 3 x 350 mA above 3.45 V, drops out below', () => {
   expect(net.errors).toEqual([])
   expect(out.errors).toEqual([])
-  expect(vcell.length).toBe(141)
+  expect(vcell.length).toBe(201)
   for (let i = 0; i < vcell.length; i++) if (vcell[i] >= 3.45) expect(Math.abs(iled[i] - 1.05) / 1.05, `at ${vcell[i]} V`).toBeLessThan(0.1)
   expect(iled[at(3.0)]).toBeLessThan(0.6)
   for (let i = 1; i < vcell.length; i++) expect(iled[i]).toBeGreaterThanOrEqual(iled[i - 1] - 1e-6)
