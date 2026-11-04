@@ -120,8 +120,9 @@ boards and schematics (`board_info`, `schematic_info`) and write and simulate ne
 The **Analytics** workspace shows where your time goes (workspaces, areas, 3D-view modes, actions, daily
 activity; recorded only in this browser, only while you're active), evaluation performance, LLM spend
 across saved chats, and the Rust server's request metrics.
-- **Export STL** writes every part next to the `.scad` file. Click an `.stl` in the file tree to
-  preview it. The tree also creates, duplicates, renames/moves and deletes files and folders.
+- **Export STL** downloads every part as a binary STL: one part as `<model>.stl`, several as `<model>.zip`
+  of `<model>_<part>.stl`. The parts table exports a single part. The agent's `export_stl` tool still
+  writes into the project. Click an `.stl` in the file tree to preview it. The tree also creates, duplicates, renames/moves and deletes files and folders.
 - `part("name", color, material) …;` declares an exportable part. `check("label", condition);` runs after
   geometry is built and may use `bbox()`, `size()`, `volume()`, `bodies()`, `gap()`, `overlap()`.
 - `material("brass") …` (aluminium, brass, plastic, pla_black, pla_white, rubber, glass) gives geometry a render finish for the 3D

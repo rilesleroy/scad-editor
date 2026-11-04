@@ -8,7 +8,7 @@ import { boardRules, bom, connectivity, DEFAULT_RULES, drc, traceCapacity, type 
 import { erc, netlist, parseSchematic } from '../electronics/schematic'
 import { simulate, type SimResult } from '../electronics/sim'
 import { parseNetlist, type Problem } from '../electronics/spice'
-import { active, applyFile, boards, dirty, disk, evalNow, exportStl, fileText, files, isModel, open, result, schematics, shown, view } from '../ui/store'
+import { active, applyFile, boards, dirty, disk, evalNow, fileText, files, isModel, open, result, schematics, shown, view, writeStl } from '../ui/store'
 
 import { EDIT, type ToolSpec } from './llm'
 
@@ -522,7 +522,7 @@ export async function runTool(name: string, input: Record<string, any>): Promise
     if (name === 'status') return { text: report(await ensure(input.path)) }
     if (name === 'export_stl') {
       await ensure(input.path)
-      const written = await exportStl(typeof input.part === 'string' && input.part ? input.part : undefined)
+      const written = await writeStl(typeof input.part === 'string' && input.part ? input.part : undefined)
       return { text: `wrote ${written.join(', ')}` }
     }
     if (name === 'inspect') {

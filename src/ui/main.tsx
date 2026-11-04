@@ -175,8 +175,8 @@ function TopBar() {
       <label class="check-label" title="save automatically a moment after you stop typing, and when switching files">
         <input type="checkbox" checked={autosave.value} onChange={e => setAutosave((e.target as HTMLInputElement).checked)} /> autosave
       </label>
-      <button disabled={!result.value?.ok} title="write an STL for every part next to the .scad file"
-        onClick={act(async () => { track('export:stl'); const w = await exportStl(); flash(`wrote ${w.join(', ')}`) })}>Export STL</button>
+      <button disabled={!result.value?.ok} title="download every part as an STL (a .zip when there are several)"
+        onClick={act(async () => { track('export:stl'); flash(`downloaded ${await exportStl()}`) })}>Export STL</button>
       <span class="grow" />
       <ThemePicker />
       <button class={findAreas('chat').length ? 'on' : ''} onClick={() => toggleArea('chat')} title="open or close a chat area">Chat</button>
@@ -279,7 +279,7 @@ function commands(): Command[] {
     { label: 'Voice: start a call', run: () => { if (!findAreas('voice').length) toggleArea('voice', 0.72); startCall() } },
     { label: 'Toggle analysis area', run: () => toggleArea('analysis', 0.7) },
     { label: 'File: save', hint: '⌘S', run: () => { save().catch(e => flash(e.message)) } },
-    { label: 'File: export STL', run: act(async () => { const w = await exportStl(); flash(`wrote ${w.join(', ')}`) }) },
+    { label: 'File: export STL', run: act(async () => flash(`downloaded ${await exportStl()}`)) },
     { label: 'File: new file…', run: () => newFile('') },
     { label: 'File: new folder…', run: () => newFolder('') },
     { label: `File: ${autosave.value ? 'turn off' : 'turn on'} autosave`, run: () => setAutosave(!autosave.value) },
@@ -1280,7 +1280,7 @@ function PartsPanel() {
   const latest = result.value?.ok ? result.value : r // during an error, keep the last good checks
   const hidden = hiddenParts.value
   if (!r) return <div class="empty">No geometry yet.</div>
-  const exportPart = (name: string) => act(async () => flash(`wrote ${(await exportStl(name)).join(', ')}`))()
+  const exportPart = (name: string) => act(async () => flash(`downloaded ${await exportStl(name)}`))()
   return (
     <div class="parts">
       <table>

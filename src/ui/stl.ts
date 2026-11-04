@@ -17,6 +17,55 @@ export function binaryStl(positions: Float32Array): ArrayBuffer {
   return buf
 }
 
+const CRC = Array.from({ length: 256 }, (_, n) => {
+  for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1
+  return n >>> 0
+})
+export function crc32(b: Uint8Array) {
+  let c = ~0
+  for (const x of b) c = CRC[(c ^ x) & 255] ^ (c >>> 8)
+  return ~c >>> 0
+}
+
+/** A .zip of the files, each deflated with the platform's CompressionStream. UTF-8 names, no
+ *  ZIP64 (fine below 4 GB). `now` stamps the entries. */
+export async function zip(files: { name: string; data: Uint8Array<ArrayBuffer> }[], now = new Date()): Promise<Blob> {
+  const time = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1)
+  const date = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate()
+  const body: BlobPart[] = [], dir: BlobPart[] = []
+  let at = 0, dirSize = 0
+  for (const f of files) {
+    const name = new TextEncoder().encode(f.name)
+    const packed = new Uint8Array(await new Response(new Blob([f.data]).stream().pipeThrough(new CompressionStream('deflate-raw'))).arrayBuffer())
+    const crc = crc32(f.data)
+    // fields the local header and the central directory entry share: version 2.0, UTF-8 name, deflate
+    const shared = (v: DataView, o: number) => {
+      ;[20, 0x0800, 8, time, date].forEach((x, i) => v.setUint16(o + 2 * i, x, true))
+      ;[crc, packed.length, f.data.length].forEach((x, i) => v.setUint32(o + 10 + 4 * i, x, true))
+      v.setUint16(o + 22, name.length, true)
+    }
+    const local = new DataView(new ArrayBuffer(30))
+    local.setUint32(0, 0x04034b50, true)
+    shared(local, 4)
+    const entry = new DataView(new ArrayBuffer(46))
+    entry.setUint32(0, 0x02014b50, true)
+    entry.setUint16(4, 20, true)
+    shared(entry, 6)
+    entry.setUint32(42, at, true)
+    body.push(local, name, packed)
+    dir.push(entry, name)
+    at += 30 + name.length + packed.length
+    dirSize += 46 + name.length
+  }
+  const end = new DataView(new ArrayBuffer(22))
+  end.setUint32(0, 0x06054b50, true)
+  end.setUint16(8, files.length, true)
+  end.setUint16(10, files.length, true)
+  end.setUint32(12, dirSize, true)
+  end.setUint32(16, at, true)
+  return new Blob([...body, ...dir, end], { type: 'application/zip' })
+}
+
 /** Triangle positions from a binary or ASCII STL. */
 export function parseStl(buf: ArrayBuffer): Float32Array {
   const v = new DataView(buf)

@@ -3,7 +3,7 @@ import { signal } from '@preact/signals'
 import type { Span } from '../lang/ast'
 import type { EvalResult, TreeNode } from '../kernel/run'
 import type { EvalRequest, MeshRequest, WorkerReply } from '../kernel/worker'
-import { binaryStl, parseStl } from './stl'
+import { binaryStl, parseStl, zip } from './stl'
 
 export const files = signal<string[]>([])
 export const dirs = signal<string[]>([])
@@ -254,9 +254,9 @@ export async function remove(p: string) {
   }
 }
 
-/** Write STL files for the open file's parts next to it: <name>.stl for a single unnamed
+/** STL files for the open file's parts, at paths next to it: <name>.stl for a single unnamed
  *  part, else <name>_<part>.stl. Uses only a successful, current evaluation. */
-export async function exportStl(only?: string): Promise<string[]> {
+async function stlFiles(only?: string): Promise<{ base: string; files: { path: string; data: ArrayBuffer }[] }> {
   const file = active.value
   if (file && !isModel(file)) throw new Error(`${file} is a netlist, not a model: nothing to export`)
   const r = await evalNow() // the geometry of the text as it is now, not an earlier evaluation
@@ -265,15 +265,40 @@ export async function exportStl(only?: string): Promise<string[]> {
   const parts = r.parts.filter(p => !only || p.name === only)
   if (!parts.length) throw new Error(only ? `no part named "${only}" (parts: ${r.parts.map(p => p.name).join(', ')})` : 'nothing to export')
   const base = file.replace(/\.scad$/i, '')
-  const written: string[] = []
-  for (const p of parts) {
-    const out = r.parts.length === 1 && p.name === 'main' ? `${base}.stl` : `${base}_${p.name.replace(/[^\w.-]+/g, '_')}.stl`
-    await writeFile(out, new Blob([binaryStl(p.positions)]))
-    written.push(out)
+  return {
+    base,
+    files: parts.map(p => ({
+      path: r.parts.length === 1 && p.name === 'main' ? `${base}.stl` : `${base}_${p.name.replace(/[^\w.-]+/g, '_')}.stl`,
+      data: binaryStl(p.positions),
+    })),
   }
+}
+
+/** Write the open file's STLs next to it in the project (the agent's export_stl). */
+export async function writeStl(only?: string): Promise<string[]> {
+  const { files } = await stlFiles(only)
+  for (const f of files) await writeFile(f.path, new Blob([f.data]))
   await refreshTree()
-  if (preview.value && written.includes(preview.value.path)) await previewStl(preview.value.path) // show the new mesh
-  return written
+  if (preview.value && files.some(f => f.path === preview.value!.path)) await previewStl(preview.value.path) // show the new mesh
+  return files.map(f => f.path)
+}
+
+/** Download the open file's STLs: one part as its .stl, several as <name>.zip. Nothing is
+ *  written to the project. Returns what was downloaded, for the status line. */
+export async function exportStl(only?: string): Promise<string> {
+  const { base, files } = await stlFiles(only)
+  const leaf = (p: string) => p.slice(p.lastIndexOf('/') + 1)
+  const one = files.length === 1
+  const name = one ? leaf(files[0].path) : `${leaf(base)}.zip`
+  const blob = one
+    ? new Blob([files[0].data], { type: 'model/stl' })
+    : await zip(files.map(f => ({ name: leaf(f.path), data: new Uint8Array(f.data) })))
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(blob)
+  a.download = name
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(a.href), 60_000)
+  return one ? name : `${name} (${files.length} STLs)`
 }
 
 /** Make `p` the open file. Resolves false if it stayed on the current one (the user kept unsaved
