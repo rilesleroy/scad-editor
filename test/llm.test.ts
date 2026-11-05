@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
-import { EDIT, callClaude, callOpenAI, listModels, tally, toAnthropic, toOpenAI, type Msg, type ToolSpec } from '../src/agent/llm'
+import { EDIT, KEEP_RESULTS, callClaude, callOpenAI, clearBefore, listModels, tally, toAnthropic, toOpenAI, type Msg, type ToolSpec } from '../src/agent/llm'
 
 const history: Msg[] = [
   { role: 'user', text: 'make it wider\n\n[IDE · open file: a.scad]', shown: 'make it wider' },
@@ -31,6 +31,30 @@ describe('OpenAI format', () => {
     expect(out.map(m => m.role)).toEqual(['system', 'user', 'assistant', 'tool', 'tool', 'user', 'user'])
     expect(out[2].tool_calls[0]).toMatchObject({ id: 't1', function: { name: 'edit_file', arguments: '{"command":"view","path":"a.scad"}' } })
     expect(out[5].content[1]).toMatchObject({ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } })
+  })
+})
+
+describe('clearing old tool results', () => {
+  // n render calls, each with a big result and an image
+  const long = (n: number, size = 30_000): Msg[] => Array.from({ length: n }, (_, i): Msg[] => [
+    { role: 'assistant', text: '', calls: [{ id: `c${i}`, name: 'render', input: {} }], stop: 'tool_use', model: 'm' },
+    { role: 'tool', results: [{ id: `c${i}`, name: 'render', text: `r${i} ${'x'.repeat(size)}`, image: 'AAAA' }] },
+  ]).flat()
+
+  test('nothing is cleared below the threshold', () => {
+    expect(clearBefore(long(30, 100))).toBe(0)
+    expect((toOpenAI(long(30, 100), 'S') as any[]).filter(m => m.role === 'tool').every(m => m.content.startsWith('r'))).toBe(true)
+  })
+
+  test('past it, all but the last results are stubbed, the cut moving in steps', () => {
+    expect(clearBefore(long(25))).toBe(10)
+    expect(clearBefore(long(29))).toBe(10) // same cut, so the same cached prefix
+    expect(clearBefore(long(30))).toBe(20)
+    const tools = (toOpenAI(long(25), 'S') as any[]).filter(m => m.role === 'tool')
+    expect(tools.slice(0, 10).every(m => m.content.startsWith('[cleared'))).toBe(true)
+    expect(tools[10].content).toMatch(/^r10 /)
+    // images only for the results still shown
+    expect((toOpenAI(long(25), 'S') as any[]).filter(m => Array.isArray(m.content))).toHaveLength(15)
   })
 })
 
@@ -90,6 +114,12 @@ describe('requests', () => {
     expect(bodies[1]).not.toHaveProperty('tools')
     await expect(callClaude('claude-x', 'S', [user], [editTool], never, () => {})).rejects.toThrow()
     expect(bodies[2].tools).toEqual([{ type: 'text_editor_20250728', name: 'str_replace_based_edit_tool' }])
+  })
+
+  test('Claude clears old tool results server-side, keeping the client history whole', async () => {
+    await expect(callClaude('claude-opus-5-5', 'S', [user], [editTool], never, () => {})).rejects.toThrow()
+    expect(bodies[0].context_management.edits[0]).toMatchObject({ type: 'clear_tool_uses_20250919', keep: { type: 'tool_uses', value: KEEP_RESULTS } })
+    expect(bodies[0].fallbacks).toBe('default')
   })
 
   test("xAI's reasoning tokens (only in total_tokens) count as output", async () => {

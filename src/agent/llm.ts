@@ -76,6 +76,30 @@ export function toAnthropic(history: Msg[]): AParam[] {
   return out
 }
 
+// --- clearing old tool results ---------------------------------------------------------
+// Past CLEAR_AT tokens, tool results older than the last KEEP_RESULTS are swapped for a stub. Claude
+// does it server-side (context editing: the client history stays append-only, as preserved thinking
+// needs); other providers get it here in toOpenAI, moving the cut CLEAR_STEP results at a time so the
+// cached prefix only breaks once per step. 60k keeps xAI far from its 200k double-price line.
+export const CLEAR_AT = 60_000
+export const KEEP_RESULTS = 10
+const CLEAR_STEP = 10
+const CLEARED = '[cleared to save context: an old tool result; run the tool again if you need it]'
+
+/** Tool results before this index (counting every result in the history) are cleared. A pure
+ *  function of the history that only grows with it, so earlier requests' prefixes stay stable. */
+export function clearBefore(history: Msg[]): number {
+  let chars = 0
+  let results = 0
+  for (const m of history) {
+    if (m.role === 'user') chars += m.text.length
+    else if (m.role === 'assistant') chars += m.text.length + m.calls.reduce((s, c) => s + JSON.stringify(c.input).length, 0)
+    else for (const r of m.results) { results++; chars += r.text.length + (r.image ? 6000 : 0) } // ≈1.5k tokens per render
+  }
+  if (chars / 4 < CLEAR_AT) return 0 // ponytail: 4 chars per token, no tokenizer; it only picks when to start clearing
+  return Math.max(0, Math.floor((results - KEEP_RESULTS) / CLEAR_STEP) * CLEAR_STEP)
+}
+
 // effort and server-side refusal fallback are only accepted by some models
 const EFFORT = /^claude-(opus-5|opus-4-[5-8]|sonnet-5|sonnet-4-6|fable-5|mythos-5)/
 const FALLBACK = new Set(['claude-fable-5-1', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5'])
@@ -95,7 +119,14 @@ export async function callClaude(model: string, system: string, history: Msg[], 
     messages: toAnthropic(history),
     cache_control: { type: 'ephemeral' }, // caches the system prompt, tools and history prefix
     ...(EFFORT.test(model) ? { output_config: { effort: 'high' } } : {}),
-    ...(FALLBACK.has(model) ? { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' } : {}),
+    betas: ['context-management-2025-06-27', ...(FALLBACK.has(model) ? ['server-side-fallback-2026-07-01'] : [])],
+    ...(FALLBACK.has(model) ? { fallbacks: 'default' } : {}),
+    context_management: { edits: [{
+      type: 'clear_tool_uses_20250919',
+      trigger: { type: 'input_tokens', value: CLEAR_AT },
+      keep: { type: 'tool_uses', value: KEEP_RESULTS },
+      clear_at_least: { type: 'input_tokens', value: 10_000 }, // not worth breaking the cache for less
+    }] },
   } as unknown as Anthropic.Beta.MessageCreateParamsStreaming
   const stream = client.beta.messages.stream(params, { signal })
   stream.on('text', d => onText(d))
@@ -125,6 +156,8 @@ type OMsg = OpenAI.Chat.ChatCompletionMessageParam
 export function toOpenAI(history: Msg[], system: string, providerId = '', images = true): OMsg[] {
   const fixId = providerId === 'mistral' ? mistralId : (id: string) => id
   const out: OMsg[] = [{ role: 'system', content: system }]
+  const cut = clearBefore(history)
+  let n = 0 // tool results so far
   for (const m of history) {
     if (m.role === 'user') out.push({ role: 'user', content: m.text })
     else if (m.role === 'assistant') {
@@ -140,12 +173,14 @@ export function toOpenAI(history: Msg[], system: string, providerId = '', images
         } : {}),
       } as OMsg)
     } else {
+      const kept = m.results.filter(() => n++ >= cut)
       for (const r of m.results) {
+        if (!kept.includes(r)) { out.push({ role: 'tool', tool_call_id: fixId(r.id), content: CLEARED }); continue }
         const note = r.image && !images ? '\n(render image omitted: this model does not accept images)' : ''
         out.push({ role: 'tool', tool_call_id: fixId(r.id), content: (r.isError ? `ERROR: ${r.text}` : r.text) + note })
       }
       // chat-completions tool messages are text-only, so images follow as a user turn
-      const imgs = images ? m.results.filter(r => r.image) : []
+      const imgs = images ? kept.filter(r => r.image) : []
       if (imgs.length) {
         out.push({ role: 'user', content: [
           { type: 'text', text: 'Image(s) returned by the render tool calls above:' },

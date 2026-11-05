@@ -8,6 +8,7 @@ const st = vi.hoisted(() => ({
   result: { value: null as unknown },
   boards: new Map<string, string>(),
   schematics: new Map<string, string>(),
+  evalNow: null as null | (() => Promise<unknown>),
 }))
 vi.mock('../src/ui/store', () => ({
   isModel: (p: string | null | undefined) => !!p && /\.scad$/i.test(p),
@@ -16,6 +17,7 @@ vi.mock('../src/ui/store', () => ({
   files: { get value() { return [...st.files.keys(), ...st.boards.keys(), ...st.schematics.keys()].sort() } },
   applyFile: async (p: string, next: string) => { st.files.set(p, next) },
   beginJournal: () => {}, endJournal: () => new Map(), revert: async () => {}, holdFileEvents: () => () => {},
+  evalNow: () => st.evalNow?.() ?? Promise.resolve(st.result.value),
 }))
 vi.mock('../src/agent/prompt', () => ({ systemPrompt: () => 'SYS', ideContext: () => '' }))
 vi.mock('../src/agent/llm', async orig => ({ ...(await orig<object>()), callModel: vi.fn() }))
@@ -23,8 +25,8 @@ vi.mock('@elevenlabs/client', () => ({ Conversation: { startSession: vi.fn() } }
 
 import { Conversation } from '@elevenlabs/client'
 import { callModel, EDIT } from '../src/agent/llm'
-import { chatId, deleteChat, loadChat, messages, running, send } from '../src/agent/chat'
-import { report, runTool } from '../src/agent/tools'
+import { chatId, deleteChat, loadChat, messages, running, send, stop } from '../src/agent/chat'
+import { report, resetReports, runTool } from '../src/agent/tools'
 import { plan, refreshVoiceContext, startVoice, stopVoice, transcript, voiceError, voiceStatus } from '../src/agent/voice'
 
 const startSession = vi.mocked(Conversation.startSession)
@@ -148,6 +150,43 @@ describe('tool output limits', () => {
   test('long echo lines are cut in the report', () => {
     const text = report({ ...evalResult(1), echo: ['x'.repeat(10_000)] } as never)
     expect(Math.max(...text.split('\n').map(l => l.length))).toBeLessThan(600)
+  })
+
+  test('edit reports leave out what the agent already saw, until a new chat', () => {
+    const part = { name: 'case', kind: 'printed', count: 1, bbox: [[0, 0, 0], [10, 10, 10]], bodies: 1, volume: 1000 }
+    const r = (wall: number, flat: boolean) => ({
+      ...evalResult(1), parts: [part], echo: ['ECHO: hi'],
+      checks: [{ label: 'walls', pass: true, detail: `wall = ${wall}` }, { label: 'flat', pass: flat }, { label: 'one body', pass: true }],
+    }) as never
+    resetReports()
+    expect(report(r(2, false), true)).toContain('check ✓ one body') // first report is full
+    const next = report(r(3, false), true)
+    expect(next).toContain('check ✓ walls (wall = 3)') // changed value
+    expect(next).toContain('check ✗ flat') // failing checks always stay
+    expect(next).not.toContain('one body')
+    expect(next).not.toContain('part "case"')
+    expect(next).not.toContain('ECHO: hi')
+    expect(next).toContain('unchanged since the last report: 1 passing checks, 1 parts, 1 echo lines')
+    expect(report(r(3, true), false)).toContain('part "case"') // status stays full
+    resetReports()
+    expect(report(r(3, true), true)).toContain('check ✓ one body')
+  })
+
+  test('a report the user stopped before the agent got it is not counted as seen', async () => {
+    const r = { ...evalResult(1), checks: [{ label: 'one body', pass: true }] } as never
+    resetReports()
+    route = () => json([])
+    const ev = deferred<unknown>()
+    st.evalNow = () => ev.promise
+    vi.mocked(callModel).mockResolvedValueOnce({ role: 'assistant', text: '', calls: [{ id: 'c', name: EDIT, input: { command: 'create', path: 'a.scad', file_text: 'cube(2);' } }], stop: 'tool_use', model: 'm' })
+    const sent = send('edit it')
+    await new Promise(res => setTimeout(res, 0))
+    stop()
+    await sent
+    ev.resolve(r) // the edit finishes after the stop; its report never reached the agent
+    await new Promise(res => setTimeout(res, 0))
+    st.evalNow = null
+    expect(report(r, true)).toContain('check ✓ one body')
   })
 })
 
