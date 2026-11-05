@@ -4,9 +4,11 @@ import type { Span } from '../lang/ast'
 import type { EvalResult, TreeNode } from '../kernel/run'
 import type { EvalRequest, MeshRequest, WorkerReply } from '../kernel/worker'
 import { catalogMasses, parseCatalog, type Catalog } from '../analysis/bom'
+import { bomCsv, partsBom, shoppingList } from '../analysis/bom'
 import { extractParams, formatParam, type ParamValue } from '../lang/params'
 import { parse } from '../lang/parser'
 import { binaryStl, parseStl } from './stl'
+import { strToU8, zipSync } from 'fflate'
 
 export const files = signal<string[]>([])
 export const dirs = signal<string[]>([])
@@ -289,6 +291,47 @@ export async function exportStl(only?: string): Promise<string[]> {
   await refreshTree()
   if (preview.value && written.includes(preview.value.path)) await previewStl(preview.value.path) // show the new mesh
   return written
+}
+
+/** Build and download a .zip of the project: every source file (models, PCBs, schematics, netlists,
+ *  catalog) plus the open model's exported artifacts — print-pose STLs, BOM CSV, and shopping list. */
+export async function exportProjectZip(only?: string): Promise<string> {
+  const file = active.value
+  if (!file) throw new Error('no file is open')
+  const tree = await fetch('/api/files').then(r => r.json())
+  const entries: Record<string, Uint8Array> = {}
+  // every text/source file, preserving relative paths
+  for (const p of tree.files as string[]) {
+    try {
+      const buf = await (await fetch(url(p))).arrayBuffer()
+      entries[p] = new Uint8Array(buf)
+    } catch { /* skip unreadable */ }
+  }
+  // model artifacts (only when the open file is a model with geometry)
+  if (isModel(file)) {
+    const r = await evalNow()
+    if (r?.ok) {
+      const base = file.replace(/\.scad$/i, '')
+      const printed = r.parts.filter(p => p.kind === 'printed')
+      const parts = printed.filter(p => !only || p.name === only)
+      for (const p of parts) {
+        const name = printed.length === 1 && p.name === 'main' ? `${base}.stl` : `${base}_${p.name.replace(/[^\w.-]+/g, '_')}.stl`
+        entries[`exports/stl/${name.split('/').pop()}`] = new Uint8Array(binaryStl((p.print ?? p).positions))
+      }
+      const bom = partsBom(r.parts, catalog.value ?? undefined)
+      const csvBase = base.split('/').pop()!
+      entries[`exports/bom/${csvBase}_bom.csv`] = strToU8(bomCsv(bom))
+      entries[`exports/bom/${csvBase}_shopping.txt`] = strToU8(shoppingList(bom))
+    }
+  }
+  const zip = zipSync(entries)
+  const out = `${(file.split('/').pop() ?? 'project').replace(/\.scad$/i, '')}_project.zip`
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(new Blob([zip], { type: 'application/zip' }))
+  a.download = out
+  a.click()
+  URL.revokeObjectURL(a.href)
+  return out
 }
 
 /** Make `p` the open file. Resolves false if it stayed on the current one (the user kept unsaved

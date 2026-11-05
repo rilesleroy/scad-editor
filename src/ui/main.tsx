@@ -13,7 +13,7 @@ import { Chat, KeysDialog, keysOpen } from './chat'
 import { VoiceArea, VoiceHeader, startCall } from './voice'
 import { rank } from './fuzzy'
 import {
-  active, autosave, busy, clearPreview, conflict, createFile, createFolder, dirs, dirty, disk, duplicate, editor, exportStl, files, flash,
+  active, autosave, busy, clearPreview, conflict, createFile, createFolder, dirs, dirty, disk, duplicate, editor, exportProjectZip, exportStl, files, flash,
   catalog, highlight, instancesAt, loadProject, partInstances, meshFor, move, open, preview, previewStl, remove, result, save, scheduleEval,
   scheduleSave, setAutosave, setIncludedParam, shown, takeDisk, text, toast, view, TEXT_FILE, isModel, fileText,
 } from './store'
@@ -177,8 +177,8 @@ function TopBar() {
       <label class="check-label" title="save automatically a moment after you stop typing, and when switching files">
         <input type="checkbox" checked={autosave.value} onChange={e => setAutosave((e.target as HTMLInputElement).checked)} /> autosave
       </label>
-      <button disabled={!result.value?.ok} title="write an STL for every part next to the .scad file"
-        onClick={act(async () => { track('export:stl'); const w = await exportStl(); flash(`wrote ${w.join(', ')}`) })}>Export STL</button>
+      <button disabled={!result.value?.ok} title="download the project as a zip (all source files + STLs, BOM, shopping list)"
+        onClick={act(async () => { track('export:zip'); const z = await exportProjectZip(); flash(`downloaded ${z}`) })}>Export Project Zip</button>
       <span class="grow" />
       <ThemePicker />
       <button class={findAreas('chat').length ? 'on' : ''} onClick={() => toggleArea('chat')} title="open or close a chat area">Chat</button>
