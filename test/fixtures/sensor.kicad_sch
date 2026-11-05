@@ -8,7 +8,7 @@
     (title "Sensor demo")
     (date "2026-10-18")
     (rev "A")
-    (company "Seveneyes Robotics")
+    (company "Lahiti Robotics")
   )
   (lib_symbols
     (symbol "Connector_Generic:Conn_01x02" (pin_names (offset 1.016) hide) (exclude_from_sim no) (in_bom yes) (on_board yes)
