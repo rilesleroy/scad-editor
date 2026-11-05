@@ -3,6 +3,7 @@
 import { FINISH_IDS, MATERIALS } from '../analysis/materials'
 import type { Arg, Diag, Expr, Param, Span, Stmt } from './ast'
 import { parse } from './parser'
+import { norm } from './defs'
 import { board, outlineArea, type Board } from './kicad'
 import * as M from './matrix'
 import {
@@ -67,15 +68,6 @@ export class Scope {
 const isInst = (s: Stmt) => ((s.type === 'call' || s.type === 'if') && !s.modifier.includes('*')) || s.type === 'block'
 // a module's child statements, with nested `{ }` flattened into the same list (as OpenSCAD's grammar does)
 const kidStmts = (c: Stmt | null): Stmt[] => (!c ? [] : c.type === 'block' ? c.body.flatMap(kidStmts) : [c])
-
-export function normPath(p: string) {
-  const out: string[] = []
-  for (const part of p.split('/')) {
-    if (part === '..') out.pop()
-    else if (part && part !== '.') out.push(part)
-  }
-  return out.join('/')
-}
 
 function fragments(r: number, fn: number, fs: number, fa: number) {
   if (r < 0.00000095367431640625) return 3
@@ -153,7 +145,7 @@ export class Evaluator {
   resolve(p: string, from: string): string | null {
     const dir = from.includes('/') ? from.slice(0, from.lastIndexOf('/')) : ''
     for (const cand of [dir ? `${dir}/${p}` : p, p]) {
-      const n = normPath(cand)
+      const n = norm(cand)
       if (n in this.files) return n
     }
     return null

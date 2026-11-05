@@ -12,6 +12,7 @@ import { hovered } from './areas'
 import { files, flash } from './store'
 import { theme } from './themes'
 import { track } from './usage'
+import { pointInPoly, segDist } from './util'
 import './pcb.css'
 
 // --- settings ---------------------------------------------------------------------------------
@@ -156,19 +157,6 @@ function inPart(p: V, c: Component) {
   const [x, y] = rot([p[0] - c.at[0], p[1] - c.at[1]], -c.rot)
   return Math.abs(x - c.centre[0]) <= c.size[0] / 2 && Math.abs(y - c.centre[1]) <= c.size[1] / 2
 }
-function inPoly([x, y]: V, pts: V[]) {
-  let inside = false
-  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
-    const [xi, yi] = pts[i], [xj, yj] = pts[j]
-    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside
-  }
-  return inside
-}
-function segDist(p: V, a: V, b: V) {
-  const dx = b[0] - a[0], dy = b[1] - a[1], l = dx * dx + dy * dy
-  const t = l ? Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l)) : 0
-  return Math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy)
-}
 
 // --- hit testing ---------------------------------------------------------------------------------
 
@@ -185,7 +173,7 @@ function hitTest(b: Board, g: Geo, p: V, near: string[], tol: number, side: Comp
   if (shows('vias')) for (const via of b.vias) if (Math.hypot(p[0] - via.at[0], p[1] - via.at[1]) <= via.size / 2) return { kind: 'via', via }
   for (const L of near) {
     if (!shows(L)) continue
-    if (shows('pads')) for (const q of g.pads) if (q.pad.layers.includes(L) && inPoly(p, q.poly)) return { kind: 'pad', pad: q.pad }
+    if (shows('pads')) for (const q of g.pads) if (q.pad.layers.includes(L) && pointInPoly(p, q.poly)) return { kind: 'pad', pad: q.pad }
     for (const q of g.tracks) {
       if (q.t.layer === L && q.pts.some((a, i) => i > 0 && segDist(p, q.pts[i - 1], a) <= Math.max(q.t.width / 2, tol))) return { kind: 'track', t: q.t, len: q.len }
     }
@@ -193,7 +181,7 @@ function hitTest(b: Board, g: Geo, p: V, near: string[], tol: number, side: Comp
       if (zone.keepout || !zone.layers.includes(L)) continue
       const fill = zone.filled.filter(f => f.layer === L)
       // an unfilled zone: inside its outline but not in one of its cutouts
-      if (fill.length ? fill.some(f => inPoly(p, f.points)) : inPoly(p, zone.outline) && !(zone.holes ?? []).some(h => inPoly(p, h))) return { kind: 'zone', zone, layer: L }
+      if (fill.length ? fill.some(f => pointInPoly(p, f.points)) : pointInPoly(p, zone.outline) && !(zone.holes ?? []).some(h => pointInPoly(p, h))) return { kind: 'zone', zone, layer: L }
     }
   }
   // the smallest part under the pointer, on the side being looked at first

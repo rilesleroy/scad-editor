@@ -2,6 +2,7 @@
 // used. Local only (localStorage), one bucket per day, 90 days kept. Time counts only while the
 // page is visible and someone touched it within the last minute.
 import { signal } from '@preact/signals'
+import { download } from './util'
 
 export type Bucket = { time: Record<string, number>; actions: Record<string, number> }
 export type Usage = Record<string, Bucket> // by day, YYYY-MM-DD
@@ -92,9 +93,5 @@ export function clearUsage() {
 
 export function exportUsage() {
   flush()
-  const a = document.createElement('a')
-  a.href = URL.createObjectURL(new Blob([JSON.stringify(usage.value, null, 2)], { type: 'application/json' }))
-  a.download = `scad-editor-usage-${day()}.json`
-  a.click()
-  URL.revokeObjectURL(a.href)
+  download(`scad-editor-usage-${day()}.json`, new Blob([JSON.stringify(usage.value, null, 2)], { type: 'application/json' }))
 }

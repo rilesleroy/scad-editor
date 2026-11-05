@@ -4,16 +4,9 @@ import { bomCsv, partsBom, shoppingList, usedIn } from '../analysis/bom'
 import { MATERIALS } from '../analysis/materials'
 import { active, CATALOG, catalog, exportStl, flash, highlight, loadCatalog, partInstances, shown } from './store'
 import { track } from './usage'
+import { download } from './util'
 
 const f = (x: number | null, d = 2) => (x === null ? '' : x.toFixed(d))
-
-function download(name: string, text: string, type: string) {
-  const a = document.createElement('a')
-  a.href = URL.createObjectURL(new Blob([text], { type }))
-  a.download = name
-  a.click()
-  URL.revokeObjectURL(a.href)
-}
 
 export function BomArea() {
   const r = shown.value?.result
@@ -32,9 +25,9 @@ export function BomArea() {
   return (
     <div class="tab-body analysis-body bom">
       <div class="analysis-row">
-        <button onClick={run('csv', () => download(`${base}_bom.csv`, bomCsv(b), 'text/csv'))}>CSV</button>
+        <button onClick={run('csv', () => download(`${base}_bom.csv`, new Blob([bomCsv(b)], { type: 'text/csv' })))}>CSV</button>
         <button title="shortages (or the whole quantity when on hand is unknown), by supplier"
-          onClick={run('shopping', () => { const s = shoppingList(b); if (!s) return flash('nothing to buy'); download(`${base}_shopping.txt`, s, 'text/plain') })}>Shopping list</button>
+          onClick={run('shopping', () => { const s = shoppingList(b); if (!s) return flash('nothing to buy'); download(`${base}_shopping.txt`, new Blob([s], { type: 'text/plain' })) })}>Shopping list</button>
         <button title="print-pose STLs of every printed part" onClick={run('stl', async () => flash(`wrote ${(await exportStl()).join(', ')}`))}>Export STLs</button>
         <span class="grow" />
         <button class="icon" title={`re-read ${CATALOG}`} aria-label="reload catalog" onClick={run('reload', loadCatalog)}>↻</button>

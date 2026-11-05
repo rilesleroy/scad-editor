@@ -33,22 +33,12 @@ const split = (dir: Split['dir'], ratio: number, a: Node, b: Node): Split => ({ 
 const PRESETS: () => Workspace[] = () => [
   {
     id: 'modeling', label: 'Modeling',
-    root: split('row', 0.16, split('col', 0.55, leaf('files'), leaf('params')),
-      split('row', 0.5, leaf('editor'), split('col', 0.64, leaf('viewport'), leaf('inspector')))),
+    root: split('row', 0.66, split('col', 0.55, leaf('editor'), split('col', 0.68, leaf('viewport'), leaf('parts'))), leaf('agent')),
   },
   {
-    id: 'scripting', label: 'Scripting',
-    root: split('row', 0.6, split('col', 0.75, leaf('editor'), leaf('console')), split('col', 0.55, leaf('viewport'), leaf('ast'))),
-  },
-  {
-    id: 'quad', label: 'Quad View',
-    root: split('row', 0.32, split('col', 0.62, leaf('editor'), leaf('parts')),
-      split('col', 0.5, split('row', 0.5, leafWith('viewport', 'top'), leafWith('viewport', 'front')),
-        split('row', 0.5, leafWith('viewport', 'right'), leafWith('viewport', 'iso')))),
-  },
-  {
-    id: 'agent', label: 'Agent',
-    root: split('row', 0.66, split('row', 0.45, leaf('editor'), split('col', 0.7, leaf('viewport'), leaf('parts'))), split('col', 0.62, leaf('chat'), leaf('voice'))),
+    id: 'electronics', label: 'Electronics',
+    root: split('row', 0.5, split('col', 0.56, leaf('pcb'), leaf('schematic')),
+      split('row', 0.52, split('col', 0.5, leaf('editor'), leaf('circuit')), split('col', 0.6, leaf('boardchecks'), leaf('calculators')))),
   },
   {
     id: 'analysis', label: 'Analysis',
@@ -58,15 +48,6 @@ const PRESETS: () => Workspace[] = () => [
     // Blender's Shading: the model in a material-preview look beside its materials
     id: 'shading', label: 'Shading',
     root: split('row', 0.32, leaf('editor'), split('row', 0.68, leafWith('viewport', 'pbr'), leaf('materials'))),
-  },
-  {
-    id: 'electronics', label: 'Electronics',
-    root: split('row', 0.5, split('col', 0.56, leaf('pcb'), leaf('schematic')),
-      split('row', 0.52, split('col', 0.5, leaf('editor'), leaf('circuit')), split('col', 0.6, leaf('boardchecks'), leaf('calculators')))),
-  },
-  {
-    id: 'analytics', label: 'Analytics',
-    root: split('row', 0.55, split('col', 0.62, leaf('usage'), leaf('performance')), split('col', 0.5, leaf('spend'), leaf('server'))),
   },
 ]
 
@@ -78,7 +59,7 @@ function leafWith(type: string, hint: string): Leaf {
   return l
 }
 
-const STORE = 'scad.workspaces.v1'
+const STORE = 'scad.workspaces.v2'
 function loadSpaces(): { spaces: Workspace[]; active: string } {
   try {
     const v = JSON.parse(localStorage.getItem(STORE) ?? '')

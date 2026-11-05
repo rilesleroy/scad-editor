@@ -9,6 +9,7 @@ import { extractParams, formatParam, type ParamValue } from '../lang/params'
 import { parse } from '../lang/parser'
 import { binaryStl, parseStl } from './stl'
 import { strToU8, zipSync } from 'fflate'
+import { download, loadLS, saveLS } from './util'
 
 export const files = signal<string[]>([])
 export const dirs = signal<string[]>([])
@@ -23,7 +24,7 @@ export const busy = signal(false)
 export const toast = signal<string | null>(null)
 /** An .stl shown in the viewport instead of the model (read-only). */
 export const preview = signal<{ path: string; positions: Float32Array; size: number[] } | null>(null)
-export const autosave = signal(stored('scad.autosave', 'on') !== 'off')
+export const autosave = signal(loadLS<string>('scad.autosave', 'on') !== 'off')
 
 /** Disk contents of every text file the editor opens (.scad models, .cir/.sp SPICE netlists);
  *  the active file's buffer may differ. */
@@ -56,15 +57,10 @@ const detached = {
 
 /** Set by the Editor component while one is mounted. */
 export const editor = { ...detached }
-export const detachEditor = () => { Object.assign(editor, detached) }
 
 /** Set by the viewport: base64 PNG of the model from the given views. */
 export const view = {
   snapshot: (_views: string[]): string | null => null,
-}
-
-function stored(key: string, fallback: string) {
-  try { return localStorage.getItem(key) ?? fallback } catch { return fallback }
 }
 
 // --- kernel worker -----------------------------------------------------------
@@ -326,11 +322,7 @@ export async function exportProjectZip(only?: string): Promise<string> {
   }
   const zip = zipSync(entries)
   const out = `${(file.split('/').pop() ?? 'project').replace(/\.scad$/i, '')}_project.zip`
-  const a = document.createElement('a')
-  a.href = URL.createObjectURL(new Blob([zip], { type: 'application/zip' }))
-  a.download = out
-  a.click()
-  URL.revokeObjectURL(a.href)
+  download(out, new Blob([zip], { type: 'application/zip' }))
   return out
 }
 
@@ -387,7 +379,7 @@ export function scheduleSave(ms = 800) {
 
 export function setAutosave(on: boolean) {
   autosave.value = on
-  try { localStorage.setItem('scad.autosave', on ? 'on' : 'off') } catch { /* private mode */ }
+  saveLS('scad.autosave', on ? 'on' : 'off')
   scheduleSave(0)
 }
 

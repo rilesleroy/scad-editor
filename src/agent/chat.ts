@@ -3,7 +3,7 @@
 import { signal } from '@preact/signals'
 import { KEEP_RESULTS, callModel, listModels, type AssistantMsg, type Msg, type Result } from './llm'
 import { ideContext, systemPrompt } from './prompt'
-import { PROVIDERS, provider, type KeyStatus } from './providers'
+import { provider, type KeyStatus } from './providers'
 import { TOOLS, resetReports, runTool, type ToolOutput } from './tools'
 import { beginJournal, endJournal, holdFileEvents, revert } from '../ui/store'
 
@@ -16,6 +16,7 @@ const store = (key: string, v: unknown) => { try { localStorage.setItem(key, JSO
 
 export const messages = signal<Msg[]>([])
 export const streaming = signal('') // text of the reply being generated
+export const working = signal('') // name of the tool currently running (shown while streaming is empty)
 export const running = signal(false)
 export const chatError = signal<string | null>(null)
 export const keys = signal<KeyStatus[]>([])
@@ -195,10 +196,13 @@ export async function send(text: string) {
         else if (turn.stop === 'max_tokens' || turn.stop === 'length') results.push({ id: c.id, name: c.name, text: 'not run: the reply was cut off at the output limit, so the arguments may be incomplete', isError: true })
         else if ('__invalid_json' in c.input) results.push({ id: c.id, name: c.name, text: 'not run: the arguments were not valid JSON', isError: true })
         else {
-          const out = runTool(c.name, c.input as Record<string, any>)
-          results.push({ id: c.id, name: c.name, ...(await Promise.race([out, stopped])) })
-          // stopped mid-tool: the agent never gets the report the tool goes on to write, so the next one is full
-          if (aborted.aborted) void out.then(fullReports, fullReports)
+          working.value = c.name
+          try {
+            const out = runTool(c.name, c.input as Record<string, any>)
+            results.push({ id: c.id, name: c.name, ...(await Promise.race([out, stopped])) })
+            // stopped mid-tool: the agent never gets the report the tool goes on to write, so the next one is full
+            if (aborted.aborted) void out.then(fullReports, fullReports)
+          } finally { working.value = '' }
         }
       }
       append({ role: 'tool', results })
@@ -209,6 +213,7 @@ export async function send(text: string) {
     if (!aborted.aborted) chatError.value = errorText(e)
   } finally {
     streaming.value = ''
+    working.value = ''
     running.value = false
     release()
     abort = null
@@ -222,5 +227,3 @@ function errorText(e: unknown): string {
   const detail = err.error?.error?.message ?? err.error?.message ?? err.message ?? String(e)
   return err.status ? `${err.status}: ${detail}` : detail
 }
-
-export { PROVIDERS }

@@ -11,26 +11,14 @@ import type { Board, Track, Vec2 } from '../lang/kicad'
 import { findAreas } from './areas'
 import { flash } from './store'
 import { track } from './usage'
+import { activateOnKey, copyToClipboard, download, loadLS, naturalCompare, pointInPoly, saveLS } from './util'
 import './boardchecks.css'
 
-const load = <T,>(k: string, d: T): T => { try { const v = localStorage.getItem(k); return v ? { ...d, ...JSON.parse(v) } : d } catch { return d } }
-const keep = (k: string, v: unknown) => { try { localStorage.setItem(k, JSON.stringify(v)) } catch { /* private mode */ } }
-
-const natural = new Intl.Collator('en', { numeric: true }).compare
 /** 0.127 → "0.127", 0.1 → "0.1" */
 const mm = (v: number, d = 3) => (Number.isFinite(v) ? String(+v.toFixed(d)) : '–')
 const mil = (v: number) => String(+(v / 0.0254).toFixed(1))
 const dist = (a: Vec2, b: Vec2) => Math.hypot(a[0] - b[0], a[1] - b[1])
-const onKey = (f: () => void) => (e: KeyboardEvent) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); f() } }
 const pickRef = (ref: string | undefined) => { selectedRef.value = ref ?? null; track('boardchecks:select') }
-
-function download(name: string, body: string, type: string) {
-  const a = document.createElement('a')
-  a.href = URL.createObjectURL(new Blob([body], { type }))
-  a.download = name
-  a.click()
-  URL.revokeObjectURL(a.href)
-}
 
 /** Point the PCB area at a finding (opening one if none is open) and select what it concerns. */
 function goto(path: string, at: Vec2, nets?: string[], refs?: string[]) {
@@ -48,8 +36,8 @@ type Tab = (typeof TABS)[number][0]
 const TAB_KEY = 'scad.boardchecks.tab'
 
 export function BoardChecksArea() {
-  const [tab, setTab] = useState<Tab>(() => { const t = load(TAB_KEY, { t: 'checks' }).t; return TABS.some(([k]) => k === t) ? (t as Tab) : 'checks' })
-  const choose = (t: Tab) => { setTab(t); keep(TAB_KEY, { t }); track(`boardchecks:${t}`) }
+  const [tab, setTab] = useState<Tab>(() => { const t = loadLS(TAB_KEY, { t: 'checks' }).t; return TABS.some(([k]) => k === t) ? (t as Tab) : 'checks' })
+  const choose = (t: Tab) => { setTab(t); saveLS(TAB_KEY, { t }); track(`boardchecks:${t}`) }
   const bd = board.value, sc = schematic.value, b = bd?.board
 
   let body
@@ -161,7 +149,7 @@ function Checks({ path, b }: { path: string; b: Board }) {
   const groups = new Map<string, Violation[]>()
   for (const v of found) (groups.get(v.rule) ?? groups.set(v.rule, []).get(v.rule)!).push(v)
   const rank = (r: string) => (ORDER.includes(r) ? ORDER.indexOf(r) : ORDER.length)
-  const sorted = [...groups].sort((a, b) => rank(a[0]) - rank(b[0]) || natural(a[0], b[0]))
+  const sorted = [...groups].sort((a, b) => rank(a[0]) - rank(b[0]) || naturalCompare(a[0], b[0]))
   const worst = (l: Violation[]) => (l.some(v => v.severity === 'error') ? 'error' : 'warning')
   const unrouted = c.conn.unrouted.map(u => ({ ...u, len: dist(u.from, u.to), a: anchorName(b, u.net, u.from), z: anchorName(b, u.net, u.to) }))
   const split = new Set(unrouted.map(u => u.net)).size
@@ -205,7 +193,7 @@ function Checks({ path, b }: { path: string; b: Board }) {
               <tbody>{unrouted.map((u, i) => {
                 const go = () => goto(path, [(u.from[0] + u.to[0]) / 2, (u.from[1] + u.to[1]) / 2], [u.net], [u.a.ref, u.z.ref].filter((r): r is string => !!r))
                 return (
-                  <tr key={i} tabIndex={0} class={u.net === sel ? 'sel' : ''} title="show on the board" onClick={go} onKeyDown={onKey(go)}>
+                  <tr key={i} tabIndex={0} class={u.net === sel ? 'sel' : ''} title="show on the board" onClick={go} onKeyDown={activateOnKey(go)}>
                     <td class="mono">{u.net}</td><td class="mono">{u.a.label} → {u.z.label}</td><td>{mm(u.len, 2)} mm</td>
                   </tr>
                 )
@@ -225,7 +213,7 @@ function Checks({ path, b }: { path: string; b: Board }) {
 const FIRST = ['MPN', 'Manufacturer']
 const columns = (lines: BomLine[]) => {
   const rank = (k: string) => (FIRST.includes(k) ? FIRST.indexOf(k) : FIRST.length)
-  return [...new Set(lines.flatMap(l => Object.keys(l.fields)))].sort((a, b) => rank(a) - rank(b) || natural(a, b))
+  return [...new Set(lines.flatMap(l => Object.keys(l.fields)))].sort((a, b) => rank(a) - rank(b) || naturalCompare(a, b))
 }
 const rowOf = (l: BomLine, keys: string[]) => [String(l.qty), l.refs.join(', '), l.value, l.footprint, ...keys.map(k => l.fields[k] ?? '')]
 
@@ -256,11 +244,11 @@ export function compareParts(sch: Schematic, b: Board) {
     if (!sameFootprint(s.footprint, c.footprint)) footprints.push({ ref, sch: s.footprint, board: c.footprint })
   }
   return {
-    boardOnly: [...placed].filter(r => !skipRef(r) && !syms.has(r)).sort(natural),
+    boardOnly: [...placed].filter(r => !skipRef(r) && !syms.has(r)).sort(naturalCompare),
     // "exclude from board" symbols are meant to be missing
-    schOnly: [...syms.values()].filter(s => s.onBoard && !placed.has(s.ref)).map(s => s.ref).sort(natural),
-    values: values.sort((a, b) => natural(a.ref, b.ref)),
-    footprints: footprints.sort((a, b) => natural(a.ref, b.ref)),
+    schOnly: [...syms.values()].filter(s => s.onBoard && !placed.has(s.ref)).map(s => s.ref).sort(naturalCompare),
+    values: values.sort((a, b) => naturalCompare(a.ref, b.ref)),
+    footprints: footprints.sort((a, b) => naturalCompare(a.ref, b.ref)),
   }
 }
 
@@ -278,7 +266,7 @@ function Mismatches({ title, rows }: { title: string; rows: { ref: string; sch: 
         <table class="grid-table bc-table">
           <thead><tr><th>ref</th><th>schematic</th><th>board</th></tr></thead>
           <tbody>{rows.map(m => (
-            <tr key={m.ref} tabIndex={0} class={m.ref === sel ? 'sel' : ''} onClick={() => pickRef(m.ref)} onKeyDown={onKey(() => pickRef(m.ref))}>
+            <tr key={m.ref} tabIndex={0} class={m.ref === sel ? 'sel' : ''} onClick={() => pickRef(m.ref)} onKeyDown={activateOnKey(() => pickRef(m.ref))}>
               <td class="mono">{m.ref}</td><td class="mono cut" title={m.sch}>{m.sch || <span class="dim">(none)</span>}</td><td class="mono cut" title={m.board}>{m.board || <span class="dim">(none)</span>}</td>
             </tr>
           ))}</tbody>
@@ -305,12 +293,11 @@ function Bom() {
   const src = sch ? sc!.path : bd?.path ?? 'board'
   const base = src.split('/').pop()!.replace(/\.kicad_(sch|pcb)$/i, '')
 
-  const csv = () => { download(`${base}_bom.csv`, bomCsv(lines), 'text/csv'); track('boardchecks:bom csv') }
-  const md = () => { download(`${base}_bom.md`, bomMarkdown(lines), 'text/markdown'); track('boardchecks:bom md') }
+  const csv = () => { download(`${base}_bom.csv`, new Blob([bomCsv(lines)], { type: 'text/csv' })); track('boardchecks:bom csv') }
+  const md = () => { download(`${base}_bom.md`, new Blob([bomMarkdown(lines)], { type: 'text/markdown' })); track('boardchecks:bom md') }
   const copy = () => {
     track('boardchecks:bom copy')
-    // the clipboard API is missing outside secure contexts: that throws before any promise exists
-    Promise.resolve().then(() => navigator.clipboard.writeText(bomMarkdown(lines))).then(() => flash('BOM copied as a Markdown table'), () => flash('Copying was blocked by the browser'))
+    copyToClipboard(bomMarkdown(lines), () => flash('BOM copied as a Markdown table'))
   }
   const clean = diff && !diff.boardOnly.length && !diff.schOnly.length && !diff.values.length && !diff.footprints.length
 
@@ -332,7 +319,7 @@ function Bom() {
           <table class="grid-table bc-table">
             <thead><tr><th>qty</th><th>refs</th><th>value</th><th>footprint</th>{keys.map(k => <th key={k}>{k}</th>)}</tr></thead>
             <tbody>{lines.map((l, i) => (
-              <tr key={i} tabIndex={0} class={sel && l.refs.includes(sel) ? 'sel' : ''} onClick={() => pickRef(l.refs[0])} onKeyDown={onKey(() => pickRef(l.refs[0]))}>
+              <tr key={i} tabIndex={0} class={sel && l.refs.includes(sel) ? 'sel' : ''} onClick={() => pickRef(l.refs[0])} onKeyDown={activateOnKey(() => pickRef(l.refs[0]))}>
                 <td>{l.qty}</td><td class="mono wrap">{l.refs.join(', ')}</td><td class="cut" title={l.value}>{l.value}</td>
                 <td class="mono cut" title={l.footprint}>{l.footprint ? fpName(l.footprint) : <span class="dim">(none)</span>}</td>
                 {keys.map(k => <td key={k} class="cut" title={l.fields[k]}>{l.fields[k] ?? ''}</td>)}
@@ -367,10 +354,10 @@ const OZ = [0.5, 1, 2]
 
 function Current({ b }: { b: Board }) {
   const [opt, setOpt] = useState(() => {
-    const o = load(CUR_KEY, { rise: 10, oz: 1 })
+    const o = loadLS(CUR_KEY, { rise: 10, oz: 1 })
     return { rise: Number.isFinite(o.rise) && o.rise >= 1 && o.rise <= 100 ? o.rise : 10, oz: OZ.includes(o.oz) ? o.oz : 1 }
   })
-  const set = (p: Partial<typeof opt>) => { const n = { ...opt, ...p }; setOpt(n); keep(CUR_KEY, n); track('boardchecks:current') }
+  const set = (p: Partial<typeof opt>) => { const n = { ...opt, ...p }; setOpt(n); saveLS(CUR_KEY, n); track('boardchecks:current') }
   const rows = useMemo(() => {
     const all = traceCapacity(b, { rise: opt.rise, copperOz: opt.oz })
     return [...all.filter(r => isPower(r.net)), ...all.filter(r => !isPower(r.net))]
@@ -397,7 +384,7 @@ function Current({ b }: { b: Board }) {
           <table class="grid-table bc-table">
             <thead><tr><th>net</th><th>narrowest</th><th>layer</th><th>max current</th></tr></thead>
             <tbody>{rows.map(r => (
-              <tr key={r.net} tabIndex={0} class={`${isPower(r.net) ? 'power' : ''}${r.net === sel ? ' sel' : ''}`} onClick={() => pick(r.net)} onKeyDown={onKey(() => pick(r.net))}>
+              <tr key={r.net} tabIndex={0} class={`${isPower(r.net) ? 'power' : ''}${r.net === sel ? ' sel' : ''}`} onClick={() => pick(r.net)} onKeyDown={activateOnKey(() => pick(r.net))}>
                 <td class="mono">{r.net}</td><td>{mm(r.width)} mm <span class="dim">({mil(r.width)} mil)</span></td><td class="mono">{r.layer}</td><td><b>{eng(r.amps, 'A')}</b></td>
               </tr>
             ))}</tbody>
@@ -436,7 +423,7 @@ function inside(p: Vec2, poly: Vec2[]) {
 /** Board area: outline loops by nesting depth, so cutouts subtract and islands inside them add back. */
 export function boardArea(b: Board) {
   const loops = b.outline.paths.map(p => p.map(i => b.outline.points[i])).filter(l => l.length >= 3)
-  return loops.reduce((s, l, i) => s + (loops.filter((o, j) => j !== i && inside(l[0], o)).length % 2 ? -1 : 1) * shoelace(l), 0)
+  return loops.reduce((s, l, i) => s + (loops.filter((o, j) => j !== i && pointInPoly(l[0], o)).length % 2 ? -1 : 1) * shoelace(l), 0)
 }
 
 const count = <T,>(xs: T[], f: (x: T) => boolean) => xs.reduce((n, x) => n + (f(x) ? 1 : 0), 0)

@@ -9,6 +9,7 @@ import type { SimReply, SimRequest } from '../electronics/sim.worker'
 import { parseNetlist, type Netlist, type Problem } from '../electronics/spice'
 import { active, createFile, editor, files, flash, open, text } from './store'
 import { track } from './usage'
+import { download } from './util'
 import './circuit.css'
 
 /** The starter netlist "New circuit" writes. */
@@ -228,11 +229,7 @@ function Results({ path }: { path: string }) {
   const csv = () => {
     if (!r) return
     track('circuit:csv')
-    const a = document.createElement('a')
-    a.href = URL.createObjectURL(new Blob([toCsv(r)], { type: 'text/csv' }))
-    a.download = `${path.split('/').pop()!.replace(/\.(cir|sp)$/i, '')}_${labels[i].toLowerCase().replace(' ', '')}.csv`
-    a.click()
-    URL.revokeObjectURL(a.href)
+    download(`${path.split('/').pop()!.replace(/\.(cir|sp)$/i, '')}_${labels[i].toLowerCase().replace(' ', '')}.csv`, new Blob([toCsv(r)], { type: 'text/csv' }))
   }
   return (
     <div class="circuit">

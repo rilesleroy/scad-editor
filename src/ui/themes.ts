@@ -3,6 +3,7 @@
 // <html>; data-scheme (light | dark) is there for CSS that has to pick a palette per scheme.
 import { signal } from '@preact/signals'
 import type { Look } from './viewport'
+import { loadLS, saveLS } from './util'
 
 export type Motion = 'auto' | 'full' | 'reduced' | 'off'
 
@@ -242,12 +243,9 @@ export const THEMES: Theme[] = [
   },
 ]
 
-const load = (k: string, d: string) => { try { return localStorage.getItem(k) ?? d } catch { return d } }
-const save = (k: string, v: string) => { try { localStorage.setItem(k, v) } catch { /* private mode */ } }
-
 // The demo the Lahiti site serves at /editor/ opens in its sonar livery; local dev stays Midnight. A stored pick wins.
-export const theme = signal<Theme>(THEMES.find(t => t.id === load('scad.theme', location.pathname.startsWith('/editor') ? 'aquatic' : 'midnight')) ?? THEMES[0])
-export const motion = signal<Motion>(load('scad.motion', 'auto') as Motion)
+export const theme = signal<Theme>(THEMES.find(t => t.id === loadLS('scad.theme', location.pathname.startsWith('/editor') ? 'aquatic' : 'midnight')) ?? THEMES[0])
+export const motion = signal<Motion>(loadLS('scad.motion', 'auto') as Motion)
 
 const reducedOS = () => matchMedia('(prefers-reduced-motion: reduce)').matches
 /** The motion level actually in effect. */
@@ -283,7 +281,7 @@ function applyMotion() {
 export function setTheme(id: string, from?: { x: number; y: number }) {
   const t = THEMES.find(x => x.id === id)
   if (!t || t.id === theme.value.id) return
-  save('scad.theme', id)
+  saveLS('scad.theme', id)
   const doc = document as Document & { startViewTransition?: (cb: () => void) => { ready: Promise<void> } }
   const swap = () => { apply(t); theme.value = t }
   if (motionLevel() === 'off') return swap() // .theme-fade's !important would beat [data-motion=off]
@@ -305,7 +303,7 @@ export function setTheme(id: string, from?: { x: number; y: number }) {
 
 export function setMotion(m: Motion) {
   motion.value = m
-  save('scad.motion', m)
+  saveLS('scad.motion', m)
   applyMotion()
 }
 

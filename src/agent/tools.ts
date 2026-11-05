@@ -142,6 +142,21 @@ export const TOOLS: ToolSpec[] = [
       required: ['path'],
     },
   },
+  {
+    name: 'grep',
+    description:
+      'Search project source for text or a regex; returns matches as `path:line: text`, capped at 200. ' +
+      'Use it to find where a module, function or part is defined instead of viewing whole files.',
+    schema: {
+      type: 'object',
+      properties: {
+        pattern: { type: 'string', description: 'text to find, or a regex when regex is true' },
+        path: { type: 'string', description: 'search this one file/folder only (default: the whole project)' },
+        regex: { type: 'boolean', description: 'treat pattern as a regular expression' },
+      },
+      required: ['pattern'],
+    },
+  },
 ]
 
 // --- helpers -------------------------------------------------------------------
@@ -587,6 +602,34 @@ export async function runTool(name: string, input: Record<string, any>): Promise
       const image = shown.value ? view.snapshot(views) : null
       if (!image) return { text: `nothing to render\n\n${report(r ?? result.value)}`, isError: true }
       return { text: `views: ${views.join(', ')}\n\n${report(r ?? result.value, true)}`, image }
+    }
+    if (name === 'grep') {
+      const rx = input.regex === true
+      let re: RegExp | null = null
+      if (rx) {
+        try { re = new RegExp(String(input.pattern)) } catch { return { text: 'invalid regex', isError: true } }
+      }
+      const needle = String(input.pattern)
+      const only = typeof input.path === 'string' && input.path ? norm(input.path) : ''
+      const hit = (text: string) => rx ? re!.test(text) : text.includes(needle)
+      const max = 200
+      const hits: string[] = []
+      for (const f of files.value) {
+        if (hits.length >= max) break
+        if (only && f !== only && !f.startsWith(only + '/')) continue
+        const src = fileText(f)
+        if (src === undefined) continue
+        let line = 1, idx = 0
+        while (idx <= src.length && hits.length < max) {
+          const nl = src.indexOf('\n', idx)
+          const end = nl === -1 ? src.length : nl
+          if (hit(src.slice(idx, end))) hits.push(`${f}:${line}: ${src.slice(idx, end).trimEnd()}`)
+          if (nl === -1) break
+          idx = nl + 1; line++
+        }
+      }
+      if (!hits.length) return { text: `no matches for ${rx ? 'regex ' : ''}${JSON.stringify(needle)}` }
+      return { text: hits.join('\n') + (hits.length >= max ? `\n… more (capped at ${max})` : '') }
     }
     return { text: `unknown tool ${name}`, isError: true }
   } catch (e) {

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import { guessMaterial, MATERIALS } from '../src/analysis/materials'
-import { massProperties, meshVolume, overhangs, sectionArea, surfaceArea, type Vec3 } from '../src/analysis/mesh'
+import { massProperties, overhangs, sectionArea, surfaceArea, type Vec3 } from '../src/analysis/mesh'
 import { printEstimate } from '../src/analysis/print'
 import { boxTemps, solveThermal, surfaceTemps, wallThickness } from '../src/analysis/thermal'
 import { voxelize, type Grid } from '../src/analysis/voxel'
@@ -63,7 +63,7 @@ describe('mesh measures', () => {
   const b = box([3, -4, 7], [13, 16, 37]) // 10 × 20 × 30
 
   test('box volume, area, mass, centre, inertia', () => {
-    expect(rel(meshVolume(b), 6000)).toBeLessThan(1e-6)
+    expect(rel(massProperties(b, 1).volume, 6000)).toBeLessThan(1e-6)
     expect(rel(surfaceArea(b), 2200)).toBeLessThan(1e-6)
     const mp = massProperties(b, 1.24)
     const m = 6000 * 1.24e-3
@@ -136,7 +136,7 @@ describe('voxelize', () => {
     console.log(`voxelize ${g.nx}×${g.ny}×${g.nz}, ${cyl.length / 9} tris: ${ms.toFixed(0)} ms`)
     expect(g.nx * g.ny).toBeGreaterThanOrEqual(200 * 200)
     expect(ms).toBeLessThan(1000)
-    expect(rel(solidCells(g) * g.cell ** 3, meshVolume(cyl))).toBeLessThan(0.02)
+    expect(rel(solidCells(g) * g.cell ** 3, massProperties(cyl, 1).volume)).toBeLessThan(0.02)
   })
 })
 

@@ -6,6 +6,7 @@ import type { EvalResult } from '../kernel/run'
 import { finishPreviews, instanceFinishes } from './pbr'
 import { flash, highlight, shown } from './store'
 import { track } from './usage'
+import { copyToClipboard } from './util'
 import './materials.css'
 
 /** finish → part name → instance ids drawn in it */
@@ -29,10 +30,6 @@ function usage(r: EvalResult | undefined) {
   return out
 }
 
-const copy = (s: string) =>
-  // the clipboard API is missing outside secure contexts: that throws before any promise exists
-  Promise.resolve().then(() => navigator.clipboard.writeText(s)).then(() => flash(`Copied ${s}`), () => flash('Copying was blocked by the browser'))
-
 export function MaterialsArea() {
   // drawn after the first paint: compiling the physical shaders takes a moment
   const [shots, setShots] = useState<Record<string, string | null>>({})
@@ -50,7 +47,7 @@ export function MaterialsArea() {
             <div class="mat-body">
               <div class="mat-head"><b>{f.label}</b> <span class="mono dim">{id}</span></div>
               <div class="dim small">{f.note}</div>
-              <div class="mat-snip"><code>{snip}</code><button title={`copy ${snip} to the clipboard`} aria-label={`copy ${snip}`} onClick={() => { copy(snip); track('materials:copy') }}>copy</button></div>
+              <div class="mat-snip"><code>{snip}</code><button title={`copy ${snip} to the clipboard`} aria-label={`copy ${snip}`} onClick={() => { copyToClipboard(snip, () => flash(`Copied ${snip}`)); track('materials:copy') }}>copy</button></div>
               <div class="mat-used small">
                 {parts.length
                   ? parts.map(([name, ids]) => <button key={name} class="mat-part" title={`select ${ids.size} instance${ids.size === 1 ? '' : 's'} in ${name}`} onClick={() => { highlight.value = [...ids] }}>{name}</button>)

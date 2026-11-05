@@ -7,6 +7,7 @@ import {
 } from '../electronics/calc'
 import { flash } from './store'
 import { track } from './usage'
+import { copyToClipboard, loadLS, saveLS } from './util'
 import './calculators.css'
 
 type Field = {
@@ -218,8 +219,6 @@ export const CALCS: Calc[] = [
   },
 ]
 
-const load = <T,>(k: string, d: T): T => { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v) } catch { return d } }
-const keep = (k: string, v: unknown) => { try { localStorage.setItem(k, JSON.stringify(v)) } catch { /* private mode */ } }
 const matches = (q: string, c: Calc) => q.toLowerCase().split(/\s+/).filter(Boolean).every(w => `${c.label} ${c.tags}`.toLowerCase().includes(w))
 
 /** Typed text → numbers and choices; `bad` holds fields that aren't numbers or are required and empty. */
@@ -239,11 +238,11 @@ function parse(calc: Calc, vals: Record<string, string>) {
 }
 
 export function CalculatorsArea() {
-  const [id, setId] = useState(() => load('scad.calc', CALCS[0].id))
+  const [id, setId] = useState(() => loadLS('scad.calc', CALCS[0].id))
   const [q, setQ] = useState('')
   const calc = CALCS.find(c => c.id === id) ?? CALCS[0]
   const hits = CALCS.filter(c => matches(q, c))
-  const pick = (next: string) => { setId(next); keep('scad.calc', next) }
+  const pick = (next: string) => { setId(next); saveLS('scad.calc', next) }
   const search = (s: string) => {
     setQ(s)
     const h = CALCS.filter(c => matches(s, c))
@@ -278,10 +277,10 @@ function Calculator({ calc }: { calc: Calc }) {
   const key = `scad.calc.${calc.id}`
   // only strings: anything else in storage is someone else's or an older shape
   const [vals, setVals] = useState<Record<string, string>>(() => {
-    const v: unknown = load(key, {})
+    const v: unknown = loadLS(key, {})
     return v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).filter(([, x]) => typeof x === 'string')) : {}
   })
-  const set = (k: string, v: string) => { const next = { ...vals, [k]: v }; setVals(next); keep(key, next) }
+  const set = (k: string, v: string) => { const next = { ...vals, [k]: v }; setVals(next); saveLS(key, next) }
   const { n, c, bad } = parse(calc, vals)
   let rows: Row[] = [], error = ''
   if (bad.size) error = `Check ${calc.fields.filter(f => bad.has(f.key)).map(f => f.label).join(', ')}: a number, optionally with a prefix and unit (4k7, 2.2 nF, 0.25 mm, 10 mil).`
@@ -290,10 +289,9 @@ function Calculator({ calc }: { calc: Calc }) {
   const copy = () => {
     track('calculators:copy')
     const out = copyText(calc, vals, c, rows)
-    // the clipboard API is missing outside secure contexts: that throws before any promise exists
-    Promise.resolve().then(() => navigator.clipboard.writeText(out)).then(() => flash('Result copied'), () => flash('Copying was blocked by the browser'))
+    copyToClipboard(out, () => flash('Result copied'))
   }
-  const reset = () => { setVals({}); keep(key, {}); track('calculators:reset') }
+  const reset = () => { setVals({}); saveLS(key, {}); track('calculators:reset') }
 
   return (
     <div class="calc-body">

@@ -11,11 +11,6 @@ export type MassProperties = {
   principal: Vec3           // principal moments, ascending, g·mm²
 }
 
-/** Enclosed volume, mm³ (signed: negative if the winding is inside out). */
-export function meshVolume(positions: Float32Array): number {
-  return integrals(positions).v
-}
-
 /** Total triangle area, mm². */
 export function surfaceArea(positions: Float32Array): number {
   let a = 0
@@ -90,28 +85,24 @@ export function massProperties(positions: Float32Array, densityGPerCm3: number):
   }
 }
 
-/** Eigenvalues of a symmetric 3×3 matrix by cyclic Jacobi rotations. */
+/** Eigenvalues of a symmetric 3×3 matrix (closed-form trigonometric roots). */
 export function eigenSym3(m: number[][]): number[] {
-  const a = m.map(r => [...r])
-  for (let sweep = 0; sweep < 50; sweep++) {
-    const off = a[0][1] ** 2 + a[0][2] ** 2 + a[1][2] ** 2
-    if (off <= 1e-30 * (a[0][0] ** 2 + a[1][1] ** 2 + a[2][2] ** 2) || off === 0) break
-    for (const [p, q] of [[0, 1], [0, 2], [1, 2]]) {
-      if (a[p][q] === 0) continue
-      const th = (a[q][q] - a[p][p]) / (2 * a[p][q])
-      const t = Math.sign(th || 1) / (Math.abs(th) + Math.hypot(th, 1))
-      const c = 1 / Math.hypot(t, 1), s = t * c
-      for (let k = 0; k < 3; k++) { // A ← A·J
-        const akp = a[k][p], akq = a[k][q]
-        a[k][p] = c * akp - s * akq; a[k][q] = s * akp + c * akq
-      }
-      for (let k = 0; k < 3; k++) { // A ← Jᵀ·A
-        const apk = a[p][k], aqk = a[q][k]
-        a[p][k] = c * apk - s * aqk; a[q][k] = s * apk + c * aqk
-      }
-    }
-  }
-  return [a[0][0], a[1][1], a[2][2]]
+  const a = m[0][0], b = m[0][1], c = m[0][2]
+  const d = m[1][1], e = m[1][2], f = m[2][2]
+  const p1 = b * b + c * c + e * e
+  if (p1 === 0) return [a, d, f] // already diagonal
+  const q = (a + d + f) / 3
+  const p = Math.sqrt(((a - q) ** 2 + (d - q) ** 2 + (f - q) ** 2 + 2 * p1) / 6)
+  const inv = 1 / p
+  const B00 = (a - q) * inv, B01 = b * inv, B02 = c * inv
+  const B11 = (d - q) * inv, B12 = e * inv
+  const B22 = (f - q) * inv
+  const r = (B00 * (B11 * B22 - B12 * B12) - B01 * (B01 * B22 - B12 * B02) + B02 * (B01 * B12 - B11 * B02)) / 2
+  const phi = r <= -1 ? Math.PI / 3 : r >= 1 ? 0 : Math.acos(r) / 3
+  const e1 = q + 2 * p * Math.cos(phi)
+  const e3 = q + 2 * p * Math.cos(phi + (2 * Math.PI) / 3)
+  const e2 = 3 * q - e1 - e3
+  return [e1, e2, e3]
 }
 
 /**

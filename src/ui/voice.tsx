@@ -1,17 +1,12 @@
-// Voice area: brainstorm out loud with the ElevenLabs agent, then turn the call into a plan for
-// the CAD agent. Its settings (voice, model, prompt, what context to share) shape the agent.
+// Voice controls for the Agent panel: start/stop an ElevenLabs call and shape the agent.
+// When a call ends it condenses into a plan that lands in the chat composer (shared thread).
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { running } from '../agent/chat'
 import { VOICE } from '../agent/providers'
 import {
-  CONDENSE, condensing, listVoices, makePlan, plan, refreshVoiceContext, runPlan, setVoiceOptions, startVoice, stopVoice,
-  transcript, voiceError, voiceOptions, voiceStatus, type VoiceChoice,
+  CONDENSE, listVoices, plan, setVoiceOptions, startVoice, transcript, voiceOptions, voiceStatus, type VoiceChoice,
 } from '../agent/voice'
 import { VOICE_AGENT, VOICE_LLMS } from '../agent/voice-agent'
-import { findAreas, toggleArea } from './areas'
-import { KeyPanel } from './chat'
 import { keys } from '../agent/chat'
-import { result } from './store'
 import { track } from './usage'
 
 const DEFAULTS = VOICE_AGENT.conversation_config.agent
@@ -25,82 +20,7 @@ export function startCall() {
   void startVoice()
 }
 
-/** Header controls: the call button and its state. */
-export function VoiceHeader() {
-  const status = voiceStatus.value
-  return status === 'off'
-    ? <button class="primary" onClick={startCall} title="talk it through with the voice agent">● Start call</button>
-    : (
-      <>
-        <span class={`voice-dot ${status}`} aria-hidden="true" />
-        <span class="small">{status === 'connecting' ? 'connecting…' : status === 'speaking' ? 'partner speaking' : 'listening'}</span>
-        <button onClick={() => stopVoice(true)} disabled={status === 'connecting'}>End & make plan</button>
-        <button onClick={() => stopVoice(false)}>Cancel</button>
-      </>
-    )
-}
-
-export function VoiceArea() {
-  const status = voiceStatus.value
-  const lines = transcript.value
-  const draft = plan.value
-  const box = useRef<HTMLDivElement>(null)
-  useEffect(() => { box.current?.scrollTo(0, box.current.scrollHeight) }, [lines.length])
-  // keep the agent's picture of the model current while talking (edits re-evaluate often)
-  const r = result.value
-  useEffect(() => {
-    if (status === 'off') return
-    const t = setTimeout(refreshVoiceContext, 2000)
-    return () => clearTimeout(t)
-  }, [r, status])
-  const hasKey = keys.value.find(k => k.id === VOICE.id)?.hasKey
-  const keyProblem = /api key|401|403|unauthori/i.test(voiceError.value ?? '')
-  const idle = status === 'off' && !lines.length && draft === null && !condensing.value
-  return (
-    <div class="voice-area">
-      {(!hasKey || keyProblem) && <KeyPanel p={VOICE} rejected={keyProblem && !!hasKey} />}
-      {voiceError.value && <div class="chat-note bad">{voiceError.value}</div>}
-      {lines.length > 0 && draft === null && (
-        <div class="voice-lines" ref={box} aria-live="polite">
-          {lines.map((l, i) => <div key={i} class={`voice-line ${l.role}`}><b>{l.role === 'user' ? 'you' : 'partner'}</b> {l.text}</div>)}
-        </div>
-      )}
-      {condensing.value && <div class="chat-note dim">condensing the conversation into a plan…</div>}
-      {status === 'off' && !condensing.value && draft === null && lines.some(l => l.role === 'user') && (
-        <div class="voice-head"><span class="grow dim">conversation ended</span>
-          <button onClick={() => void makePlan()}>Make plan</button>
-          <button onClick={() => { transcript.value = []; voiceError.value = null }}>Discard</button>
-        </div>
-      )}
-      {draft !== null && <PlanEditor initial={draft} />}
-      {idle && <p class="dim small">Talk through a change out loud. When you end the call, your chat model turns the conversation into a plan you can edit and hand to the CAD agent.</p>}
-      <VoiceSettings open={idle} />
-    </div>
-  )
-}
-
-function PlanEditor({ initial }: { initial: string }) {
-  const [text, setText] = useState(initial)
-  const run = () => {
-    if (!findAreas('chat').length) toggleArea('chat') // show the agent working on it
-    runPlan(text)
-    transcript.value = []
-  }
-  return (
-    <div class="plan">
-      <div class="voice-head"><b>Action plan</b><span class="grow dim">edit it, then run it</span></div>
-      <textarea value={text} aria-label="action plan" onInput={e => setText((e.target as HTMLTextAreaElement).value)} />
-      <div class="voice-head">
-        <button class="primary" disabled={running.value || !text.trim()} onClick={run}>Run plan</button>
-        <button onClick={() => { plan.value = null }} title="back to the transcript">Back</button>
-        <span class="grow" />
-        <button onClick={() => { plan.value = null; transcript.value = [] }}>Discard</button>
-      </div>
-    </div>
-  )
-}
-
-function VoiceSettings({ open }: { open: boolean }) {
+export function VoiceSettings({ open }: { open: boolean }) {
   const o = voiceOptions.value
   const [voices, setVoices] = useState<VoiceChoice[] | null>(null)
   const [voicesError, setVoicesError] = useState<string | null>(null)
@@ -157,7 +77,7 @@ function VoiceSettings({ open }: { open: boolean }) {
           <textarea aria-label="plan prompt" rows={6} value={o.condensePrompt ?? CONDENSE}
             onChange={e => { const v = (e.target as HTMLTextAreaElement).value; setVoiceOptions({ condensePrompt: v === CONDENSE ? undefined : v }) }} />
         </label>
-        <p class="dim small">Voice, model, language, greeting and instructions update your ElevenLabs agent when the next call starts. The plan is written by your chat model (Chat area).</p>
+        <p class="dim small">Voice, model, language, greeting and instructions update your ElevenLabs agent when the next call starts. When the call ends, its plan appears in the composer — edit and Send it to run it in this conversation.</p>
       </div>
     </details>
   )

@@ -116,14 +116,11 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
     if (!/^[\w-]{1,64}$/.test(id)) throw new Error(`invalid chat id: ${id}`)
     return path.join(chatDir, `${id}.json`)
   }
-  // the title is near the start of each file, so listing doesn't parse whole chats (renders make them big)
-  const chatTitle = (file: string) => {
-    const fd = fs.openSync(file, 'r')
+  const chatTitle = (file: string): string => {
     try {
-      const head = Buffer.alloc(4096)
-      const m = /"title":("(?:[^"\\]|\\.)*")/.exec(head.toString('utf8', 0, fs.readSync(fd, head, 0, head.length, 0)))
-      return m ? String(JSON.parse(m[1])) : 'untitled'
-    } finally { fs.closeSync(fd) }
+      const t = JSON.parse(fs.readFileSync(file, 'utf8')).title
+      return typeof t === 'string' ? t : 'untitled'
+    } catch { return 'untitled' }
   }
 
   // The voice agent's id, and a hash of the config it was last given, beside the keys.

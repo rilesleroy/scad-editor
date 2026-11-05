@@ -2,7 +2,7 @@
 // thinking both require the prefix to stay byte-identical). Live state rides on each user turn.
 import type { Stmt } from '../lang/ast'
 import { parse } from '../lang/parser'
-import { normPath } from '../lang/eval'
+import { norm } from '../lang/defs'
 import { active, dirty, disk, fileText, files, highlight, shown } from '../ui/store'
 
 const BASE = `You are the CAD agent inside scad-editor, a browser IDE for OpenSCAD with electronics tools. You change .scad models (and SPICE netlists); the IDE re-evaluates them instantly and the user sees the result in a live 3D view next to this chat.
@@ -58,7 +58,7 @@ function libraryApi(entry: string): string {
     for (const s of stmts) {
       if (s.type !== 'include' && s.type !== 'use') continue
       const dir = file.includes('/') ? file.slice(0, file.lastIndexOf('/') + 1) : ''
-      const target = [normPath(dir + s.path), normPath(s.path)].find(p => disk.has(p))
+      const target = [norm(dir + s.path), norm(s.path)].find(p => disk.has(p))
       if (!target) continue
       const defs = signatures(parse(disk.get(target)!, target).stmts, disk.get(target)!)
       if (defs.length) out.push(`## ${target} (${s.type}d by ${file})\n${defs.join('\n')}`)

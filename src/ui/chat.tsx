@@ -1,46 +1,73 @@
-import { signal } from '@preact/signals'
+import { effect, signal } from '@preact/signals'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import {
-  PROVIDERS, chatError, chatId, chats, deleteChat, keys, lastEdit, loadChat, messages, model, modelList, modelListError,
+  chatError, chatId, chats, deleteChat, keys, lastEdit, loadChat, messages, model, modelList, modelListError,
   newChat, providerId, refreshChats, refreshKeys, refreshModels, running, saveKey, send, setModel, setProvider, stop,
-  streaming, undoLast,
+  streaming, undoLast, working,
 } from '../agent/chat'
 import { inputTokens, tally, type Call, type Msg, type Result } from '../agent/llm'
-import { VOICE, provider, type Provider } from '../agent/providers'
+import { KEYED, PROVIDERS, provider, type Provider } from '../agent/providers'
 import { voiceError } from '../agent/voice'
+import { condensing, plan, stopVoice, voiceStatus } from '../agent/voice'
+import { startCall, VoiceSettings } from './voice'
 import { flash } from './store'
 import { track } from './usage'
+import { shortK } from './util'
 
-export function Chat() {
-  const [showKeys, setShowKeys] = useState(false)
+export function Agent() {
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [draft, setDraft] = useState('')
   useEffect(() => { refreshKeys().then(refreshModels).catch(() => {}); refreshChats().catch(() => {}) }, [])
+  // a finished voice call hands its condensed plan to the composer so it joins the same thread
+  effect(() => {
+    if (plan.value !== null && voiceStatus.value === 'off') {
+      const p = plan.value
+      plan.value = null
+      if (p) { setDraft(p); flash('voice plan ready — edit, then Send') }
+    }
+  })
   const p = provider(providerId.value)!
   const k = keys.value.find(x => x.id === p.id)
   const needsKey = p.needsKey && !k?.hasKey
   // a key that exists but is rejected (e.g. a stale one from the environment) also needs fixing
   const keyRejected = /401|403|api.?key|unauthori[sz]ed|authentication/i.test(`${modelListError.value ?? ''} ${chatError.value ?? ''}`)
+  // surface settings automatically when a key is missing or rejected
+  useEffect(() => { if (needsKey || keyRejected) setSettingsOpen(true) }, [needsKey, keyRejected])
+  const talking = voiceStatus.value !== 'off'
   return (
     <div class="chat-pane">
-      <div class="chat-head">
-        <select value={p.id} onChange={e => setProvider((e.target as HTMLSelectElement).value)} title="provider">
-          {PROVIDERS.map(x => {
-            const has = keys.value.find(y => y.id === x.id)?.hasKey
-            return <option key={x.id} value={x.id}>{x.label}{x.needsKey && !has ? ' (no key)' : ''}</option>
-          })}
-        </select>
-        {/* uncontrolled: a re-render mid-typing (model list arriving, run ending) must not reset it */}
-        <input class="model" list="models" key={p.id} defaultValue={model()} placeholder="pick or type a model id" title="model"
-          onChange={e => setModel((e.target as HTMLInputElement).value.trim())} />
-        <datalist id="models">{modelList.value.map(m => <option key={m} value={m} />)}</datalist>
-        <button class={showKeys || needsKey || keyRejected ? 'on' : ''} onClick={() => setShowKeys(!showKeys)} title="paste or remove an API key">Keys</button>
+      <header class="chat-head">
         <button onClick={newChat} disabled={running.value} title="start a new conversation">New</button>
-      </div>
+        <span class="grow" />
+        <button class={settingsOpen ? 'on' : ''} onClick={() => setSettingsOpen(!settingsOpen)} title="agent settings — model, keys, voice" aria-label="agent settings">⚙</button>
+      </header>
       <History />
-      {(showKeys || needsKey || keyRejected) && <KeyPanel p={p} rejected={keyRejected} />}
-      {modelListError.value && <div class="chat-note bad">couldn't list models: {modelListError.value}</div>}
+      {settingsOpen && (
+        <div class="agent-settings">
+          <label class="row">provider
+            <select value={p.id} onChange={e => setProvider((e.target as HTMLSelectElement).value)}>
+              {PROVIDERS.map(x => {
+                const has = keys.value.find(y => y.id === x.id)?.hasKey
+                return <option key={x.id} value={x.id}>{x.label}{x.needsKey && !has ? ' (no key)' : ''}</option>
+              })}
+            </select>
+          </label>
+          <label class="row">model
+            <input list="models" key={p.id} defaultValue={model()} placeholder="pick or type a model id" onChange={e => setModel((e.target as HTMLInputElement).value.trim())} />
+            <datalist id="models">{modelList.value.map(m => <option key={m} value={m} />)}</datalist>
+          </label>
+          {(needsKey || keyRejected)
+            ? <KeyPanel p={p} rejected={keyRejected} compact />
+            : <div class="row"><button class="link" onClick={() => { keysOpen.value = true }}>API keys…</button></div>}
+          {modelListError.value && <div class="chat-note bad">couldn't list models: {modelListError.value}</div>}
+          <VoiceSettings open={false} />
+        </div>
+      )}
       <Messages />
       <Footer />
-      <Composer disabled={needsKey} />
+      {talking && <VoiceBar />}
+      {condensing.value && <div class="chat-note dim">condensing the conversation into a plan…</div>}
+      <Composer disabled={needsKey} draft={draft} setDraft={setDraft} micActive={talking} />
     </div>
   )
 }
@@ -64,8 +91,6 @@ function History() {
   )
 }
 
-const k = (n: number) => (n < 1000 ? String(n) : n < 1e6 ? `${(n / 1000).toFixed(1)}k` : `${(n / 1e6).toFixed(2)}M`)
-
 function Footer() {
   const edit = lastEdit.value
   const t = tally(messages.value)
@@ -84,7 +109,7 @@ function Footer() {
       )}
       {t.output > 0 && (
         <div class="meter" title={t.priced ? 'estimated from list prices; cache writes billed at 1.25× input' : 'no price on file for at least one model in this chat'}>
-          {k(t.input)} in{t.cached ? ` (${k(t.cached)} cached)` : ''} · {k(t.output)} out{t.priced ? ` · ≈ $${t.dollars.toFixed(2)}` : ''}
+          {shortK(t.input)} in{t.cached ? ` (${shortK(t.cached)} cached)` : ''} · {shortK(t.output)} out{t.priced ? ` · ≈ $${t.dollars.toFixed(2)}` : ''}
         </div>
       )}
     </>
@@ -104,7 +129,7 @@ export function KeysDialog() {
       <div class="quick keys-dialog" role="dialog" aria-label="API keys" tabIndex={-1} ref={box} onClick={e => e.stopPropagation()}>
         <div class="voice-head"><h3>API keys</h3><span class="grow" /><button onClick={close}>Close</button></div>
         <p class="dim small">Paste a key and press Enter or Save. Keys stay with the local server in <code>~/.config/scad-editor/keys.json</code> (owner-only); the page never sees them again.</p>
-        {[...PROVIDERS, VOICE].map(x => <KeyPanel key={x.id} p={x} rejected={false} compact />)}
+        {KEYED.map(x => <KeyPanel key={x.id} p={x} rejected={false} compact />)}
       </div>
     </div>
   )
@@ -170,7 +195,7 @@ function Messages() {
         </div>
       )}
       {list.map((m, i) => <MessageView key={i} m={m} results={results} />)}
-      {running.value && (streaming.value ? <div class="msg assistant">{streaming.value}</div> : <div class="msg assistant dim">working…</div>)}
+      {running.value && (streaming.value ? <div class="msg assistant">{streaming.value}</div> : <Thinking what={working.value} />)}
       {chatError.value && <div class="chat-note bad">{chatError.value}</div>}
     </div>
   )
@@ -215,8 +240,31 @@ function ToolCard({ call, result }: { call: Call; result?: Result }) {
   )
 }
 
-function Composer({ disabled }: { disabled: boolean }) {
-  const [draft, setDraft] = useState('')
+function Thinking({ what }: { what: string }) {
+  return (
+    <div class="thinking msg assistant">
+      <span class="dots" aria-hidden="true"><i /><i /><i /></span>
+      <span class="dim">{what ? `working — ${what}…` : 'thinking…'}</span>
+    </div>
+  )
+}
+
+function VoiceBar() {
+  const status = voiceStatus.value
+  return (
+    <div class="voice-bar">
+      <span class={`voice-dot ${status}`} aria-hidden="true" />
+      <span class="small">{status === 'connecting' ? 'connecting…' : status === 'speaking' ? 'partner speaking' : 'listening'}</span>
+      <span class="grow" />
+      <button onClick={() => stopVoice(true)} disabled={status === 'connecting'}>End & make plan</button>
+      <button onClick={() => stopVoice(false)}>Cancel</button>
+    </div>
+  )
+}
+
+function Composer({ disabled, draft, setDraft, micActive }: {
+  disabled: boolean; draft: string; setDraft: (v: string) => void; micActive: boolean
+}) {
   const submit = () => { if (draft.trim() && !running.value) { track('chat:message'); void send(draft); setDraft('') } }
   return (
     <div class="composer">
@@ -227,6 +275,8 @@ function Composer({ disabled }: { disabled: boolean }) {
         onInput={e => setDraft((e.target as HTMLTextAreaElement).value)}
         onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit() } }}
       />
+      <button class="mic" title={micActive ? 'voice call in progress' : 'start a voice call'} disabled={micActive}
+        onClick={() => { if (!micActive) startCall() }} aria-label="voice call">🎤</button>
       {running.value
         ? <button onClick={stop}>Stop</button>
         : <button onClick={submit} disabled={disabled || !draft.trim()}>Send</button>}

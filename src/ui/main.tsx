@@ -9,8 +9,8 @@ import { extractParams, formatParam, includedParams, type Param } from '../lang/
 import { parse } from '../lang/parser'
 import type { PartOut, TreeNode } from '../kernel/run'
 import { MAC, createEditor } from './editor'
-import { Chat, KeysDialog, keysOpen } from './chat'
-import { VoiceArea, VoiceHeader, startCall } from './voice'
+import { Agent, KeysDialog, keysOpen } from './chat'
+import { startCall } from './voice'
 import { rank } from './fuzzy'
 import {
   active, autosave, busy, clearPreview, conflict, createFile, createFolder, dirs, dirty, disk, duplicate, editor, exportProjectZip, exportStl, files, flash,
@@ -29,7 +29,7 @@ import { BomArea } from './bom'
 import { FINISHES } from '../analysis/materials'
 import { CIRCUIT_TEMPLATE, CircuitArea, CircuitHeader, circuitDiags, circuitRun } from './circuit'
 import { sampleWith, track } from './usage'
-import { PerformanceArea, ServerArea, SpendArea, UsageArea } from './insights'
+import { AnalyticsArea } from './insights'
 import {
   Areas, areaHints, defineArea, findAreas, hovered, leafExists, maximized, resetWorkspace, setWorkspace, splitArea, toggleArea, toggleMaximize,
   workspaces, activeId, active as activeSpace, type Leaf,
@@ -37,6 +37,7 @@ import {
 import { THEMES, motion, setMotion, setTheme, theme, type Motion } from './themes'
 import { AnalysisPanel, HeatLegend, heatmap, materialColors, materials as materialsVersion, sectionAreas } from './analysis'
 import { analysisMaterial, catalogMasses, idOf, massCentre, massOf } from '../analysis/bom'
+import { activateOnKey, download, loadLS, saveLS } from './util'
 import './style.css'
 import './themes.css'
 
@@ -48,22 +49,20 @@ const palette = signal<null | 'files' | 'commands'>(null)
 const helpOpen = signal(false)
 /** Cursor line and column in the editor, for the status bar. */
 const cursor = signal<[number, number]>([1, 1])
-const stored = (k: string, d: string) => { try { return localStorage.getItem(k) ?? d } catch { return d } }
-const keep = (k: string, v: string) => { try { localStorage.setItem(k, v) } catch { /* private mode */ } }
-export const navigation = signal<Navigation>(stored('scad.nav', 'default') as Navigation)
+export const navigation = signal<Navigation>(loadLS('scad.nav', 'default') as Navigation)
 const recent = signal<string[]>((() => {
-  try { const v = JSON.parse(stored('scad.recent', '[]')); return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [] } catch { return [] }
+  const v = loadLS('scad.recent', [] as string[])
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []
 })())
 effect(() => {
   const f = active.value
   if (!f) return
   const next = [f, ...recent.peek().filter(x => x !== f)].slice(0, 12)
   recent.value = next
-  keep('scad.recent', JSON.stringify(next))
+  saveLS('scad.recent', JSON.stringify(next))
 })
 
 const lineOf = (file: string, pos: number) => ((file === active.value ? text.value : disk.get(file)) ?? '').slice(0, pos).split('\n').length
-const parsed = (src: string, file: string) => parse(src, file)
 
 function pathTo(t: TreeNode | null | undefined, id: number): TreeNode[] {
   if (!t) return []
@@ -116,7 +115,7 @@ function showFile(f: string) {
 /** Keyboard access for clickable rows: focusable, Enter or Space acts like a click. */
 const pressable = (f: () => void) => ({
   role: 'treeitem' as const, tabIndex: 0,
-  onKeyDown: (e: KeyboardEvent) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); f() } },
+  onKeyDown: activateOnKey(f),
 })
 
 const typing = (e: Event) => {
@@ -181,7 +180,7 @@ function TopBar() {
         onClick={act(async () => { track('export:zip'); const z = await exportProjectZip(); flash(`downloaded ${z}`) })}>Export Project Zip</button>
       <span class="grow" />
       <ThemePicker />
-      <button class={findAreas('chat').length ? 'on' : ''} onClick={() => toggleArea('chat')} title="open or close a chat area">Chat</button>
+      <button class={findAreas('agent').length ? 'on' : ''} onClick={() => toggleArea('agent')} title="open or close the agent panel (chat + voice)">Agent</button>
       <button onClick={() => { keysOpen.value = true }} title="paste or remove API keys (Claude, OpenAI, ElevenLabs …)" aria-label="API keys">🔑</button>
       <button onClick={() => openPalette('commands')} title="command palette (⌘K)" aria-label="command palette">⌘K</button>
       <button onClick={() => { helpOpen.value = true }} title="keyboard shortcuts (?)" aria-label="keyboard shortcuts">?</button>
@@ -270,15 +269,14 @@ function commands(): Command[] {
     { label: 'Area: split vertically', hint: 'area under the pointer', run: () => target && splitArea(target, 'row') },
     { label: 'Area: split horizontally', hint: 'area under the pointer', run: () => target && splitArea(target, 'col') },
     { label: 'Area: maximize / restore', hint: 'Ctrl Space', run: () => toggleMaximize(target ?? maximized.value) },
-    { label: 'Toggle chat area', run: () => toggleArea('chat') },
-    { label: 'Toggle voice area', run: () => toggleArea('voice', 0.72) },
+    { label: 'Toggle agent panel (chat + voice)', run: () => toggleArea('agent') },
     { label: 'Toggle PCB area', run: () => toggleArea('pcb', 0.55) },
     { label: 'Toggle schematic area', run: () => toggleArea('schematic', 0.55) },
     { label: 'Toggle board checks & BOM', run: () => toggleArea('boardchecks', 0.68) },
     { label: 'Toggle circuit simulator', run: () => toggleArea('circuit', 0.6) },
     { label: 'Toggle calculators', run: () => toggleArea('calculators', 0.72) },
     { label: 'New circuit (.cir)', run: () => newFile(active.value ? parentOf(active.value) : '', 'circuit.cir') },
-    { label: 'Voice: start a call', run: () => { if (!findAreas('voice').length) toggleArea('voice', 0.72); startCall() } },
+    { label: 'Agent: start a voice call', run: () => { if (!findAreas('agent').length) toggleArea('agent'); startCall() } },
     { label: 'Toggle analysis area', run: () => toggleArea('analysis', 0.7) },
     { label: 'File: save', hint: '⌘S', run: () => { save().catch(e => flash(e.message)) } },
     { label: 'File: export STL', run: act(async () => { const w = await exportStl(); flash(`wrote ${w.join(', ')}`) }) },
@@ -296,7 +294,7 @@ function commands(): Command[] {
 
 function setNavigation(n: Navigation) {
   navigation.value = n
-  keep('scad.nav', n)
+  saveLS('scad.nav', n)
   for (const v of viewports.values()) v.setNavigation(n)
   flash(n === 'blender' ? 'Blender navigation: middle-drag orbits, Shift+middle pans, wheel zooms' : 'Default navigation: left-drag orbits, right-drag pans')
 }
@@ -311,10 +309,8 @@ function screenshot(vp: Viewport | undefined) {
   const url = vp.renderer.domElement.toDataURL('image/png')
   vp.scene.background = bg
   vp.requestRender()
-  const a = document.createElement('a')
-  a.href = url
-  a.download = `${(active.value ?? 'model').split('/').pop()!.replace(/\.scad$/, '')}.png`
-  a.click()
+  const png = Uint8Array.from(atob(url.split(',')[1]), c => c.charCodeAt(0))
+  download(`${(active.value ?? 'model').split('/').pop()!.replace(/\.scad$/, '')}.png`, new Blob([png], { type: 'image/png' }))
 }
 
 function Palette({ mode, close }: { mode: 'files' | 'commands'; close: () => void }) {
@@ -584,14 +580,13 @@ function viewState(id: string) {
   let s = viewStates.get(id)
   if (!s) {
     // panel and overlay choices carry over to new 3D views; cuts, tools and local view don't
-    let saved: Partial<ViewState> = {}
-    try { saved = JSON.parse(localStorage.getItem('scad.view') ?? '{}') } catch { /* defaults */ }
+    const saved = loadLS('scad.view', {} as Partial<ViewState>)
     // a preset's look (Shading starts in PBR) is that area's own: it doesn't carry over to new 3D views
     const hint = areaHints.get(id), pinned = hint && Object.hasOwn(LOOKS, hint) ? { look: hint as Look } : null
     s = signal<ViewState>({ ...VIEW_DEFAULTS, ...saved, overlays: { ...OVERLAYS, ...saved.overlays }, section: null, measuring: false, isolated: null, ...pinned })
     if (!pinned) effect(() => {
       const { toolbar, sidebar, overlays, color, fov, display, look } = s!.value
-      keep('scad.view', JSON.stringify({ toolbar, sidebar, overlays, color, fov, display, look }))
+      saveLS('scad.view', JSON.stringify({ toolbar, sidebar, overlays, color, fov, display, look }))
     })
     viewStates.set(id, s)
   }
@@ -1167,31 +1162,6 @@ function Outliner() {
   )
 }
 
-// --- inspector (tabbed panel) -------------------------------------------------
-
-function Tabs() {
-  const [tab, setTab] = useState<'instances' | 'ast' | 'parts' | 'console'>('instances')
-  const r = result.value
-  const issues = r ? r.diags.length : 0
-  const failing = r ? r.checks.filter(c => !c.pass).length : 0
-  return (
-    <div class="inspector">
-      <nav class="tabs" role="tablist">
-        <button role="tab" aria-selected={tab === 'instances'} class={tab === 'instances' ? 'on' : ''} onClick={() => setTab('instances')}>Instances</button>
-        <button role="tab" aria-selected={tab === 'ast'} class={tab === 'ast' ? 'on' : ''} onClick={() => setTab('ast')}>AST</button>
-        <button role="tab" aria-selected={tab === 'parts'} class={tab === 'parts' ? 'on' : ''} onClick={() => setTab('parts')}>Parts & checks{failing ? ` (${failing}✗)` : ''}</button>
-        <button role="tab" aria-selected={tab === 'console'} class={tab === 'console' ? 'on' : ''} onClick={() => setTab('console')}>Console{issues ? ` (${issues})` : ''}</button>
-      </nav>
-      <div class="tab-body">
-        {tab === 'instances' && <Instances />}
-        {tab === 'ast' && <AstPanel />}
-        {tab === 'parts' && <PartsPanel />}
-        {tab === 'console' && <ConsolePanel />}
-      </div>
-    </div>
-  )
-}
-
 const fmtBox = (b: [number[], number[]] | null) => (b ? b[1].map((x, i) => +(x - b[0][i]).toFixed(2)).join(' × ') : '')
 
 function Instances() {
@@ -1272,7 +1242,7 @@ function AstPanel() {
   const [showExpr, setShowExpr] = useState(false)
   const src = text.value
   const file = active.value ?? ''
-  const r = useMemo(() => parsed(src, file), [src, file])
+  const r = useMemo(() => parse(src, file), [src, file])
   const items = useMemo(() => r.stmts.filter(s => s.type !== 'empty').map(s => stmtItem(s, src, showExpr)), [r, showExpr])
   return (
     <div class="tree">
@@ -1301,7 +1271,7 @@ function Params() {
   const src = text.value
   const file = active.value ?? ''
   void result.value // an included file's edit (here or on disk) re-runs the model: re-read it then
-  const stmts = useMemo(() => parsed(src, file).stmts, [src, file])
+  const stmts = useMemo(() => parse(src, file).stmts, [src, file])
   const params = useMemo(() => extractParams(stmts, src), [stmts, src])
   // included files' parameters (zyn_node.scad's can size lives in dims.scad), each under its file name
   const included = includedParams(stmts, file, fileText)
@@ -1432,20 +1402,15 @@ defineArea('editor', { label: 'Code', icon: '✎', single: true, render: () => <
 defineArea('viewport', { label: '3D View', icon: '◆', render: l => <ViewPane id={l.id} />, header: l => <ViewHeader id={l.id} /> })
 defineArea('files', { label: 'Files', icon: '🗀', render: () => <FileList /> })
 defineArea('params', { label: 'Parameters', icon: '⚙', render: () => <div class="params-area"><Params /></div> })
-defineArea('inspector', { label: 'Inspector', icon: '☰', render: () => <Tabs /> })
 defineArea('instances', { label: 'Instances', icon: '⌥', render: () => <div class="tab-body"><Instances /></div> })
 defineArea('ast', { label: 'AST', icon: '⟨⟩', render: () => <div class="tab-body"><AstPanel /></div> })
 defineArea('parts', { label: 'Parts & Checks', icon: '✓', render: () => <div class="tab-body"><PartsPanel /></div> })
 defineArea('console', { label: 'Console', icon: '›_', render: () => <div class="tab-body"><ConsolePanel /></div> })
-defineArea('chat', { label: 'Chat', icon: '✦', single: true, render: () => <Chat /> })
-defineArea('voice', { label: 'Voice', icon: '◉', single: true, render: () => <VoiceArea />, header: () => <VoiceHeader /> })
+defineArea('agent', { label: 'Agent', icon: '✦', single: true, render: () => <Agent /> })
 defineArea('analysis', { label: 'Analysis', icon: '∿', render: () => <AnalysisPanel /> })
 defineArea('outliner', { label: 'Outliner', icon: '☷', render: () => <Outliner /> })
 defineArea('bom', { label: 'BOM', icon: '≡', render: () => <BomArea /> })
-defineArea('usage', { label: 'Usage', icon: '◷', render: () => <div class="tab-body"><UsageArea /></div> })
-defineArea('performance', { label: 'Performance', icon: '⏱', render: () => <div class="tab-body"><PerformanceArea /></div> })
-defineArea('spend', { label: 'LLM Spend', icon: '$', render: () => <div class="tab-body"><SpendArea /></div> })
-defineArea('server', { label: 'Server', icon: '⇄', render: () => <div class="tab-body"><ServerArea /></div> })
+defineArea('analytics', { label: 'Analytics', icon: '◷', render: () => <AnalyticsArea /> })
 defineArea('pcb', { label: 'PCB', icon: '▦', render: l => <PcbArea id={l.id} />, header: l => <PcbHeader id={l.id} /> })
 defineArea('schematic', { label: 'Schematic', icon: '⌁', render: l => <SchematicArea id={l.id} />, header: l => <SchematicHeader id={l.id} /> })
 defineArea('boardchecks', { label: 'Board Checks', icon: '☑', render: () => <BoardChecksArea /> })
