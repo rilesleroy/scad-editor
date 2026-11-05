@@ -2,7 +2,7 @@
 import type { Span, Stmt } from './ast'
 import { parse } from './parser'
 
-const norm = (p: string) => {
+export const norm = (p: string) => {
   const out: string[] = []
   for (const seg of p.split('/')) seg === '..' ? out.pop() : seg && seg !== '.' && out.push(seg)
   return out.join('/')

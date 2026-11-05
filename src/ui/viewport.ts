@@ -6,16 +6,19 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js'
 import { FINISHES } from '../analysis/materials'
 import type { EvalResult, TreeNode } from '../kernel/run'
+import { bedLayout, explode } from './poses'
 import { dropEnvironment, environment, glassRim, instanceFinishes, makeFinishMaterial, runs } from './pbr'
 import type { SceneColors } from './themes'
 
 export type View = 'iso' | 'front' | 'back' | 'top' | 'bottom' | 'right' | 'left'
 export type Display = 'solid' | 'wire' | 'xray'
 export type Section = { axis: 'x' | 'y' | 'z'; at: number; flip: boolean }
+/** assembled: as placed by at=; print: every part in print pose, laid out on the bed; exploded: pushed apart */
+export type Pose = 'assembled' | 'print' | 'exploded'
 export type Navigation = 'default' | 'blender'
 /** Blender's viewport overlays. */
-export type Overlays = { grid: boolean; axes: boolean; edges: boolean; ghosts: boolean; bounds: boolean; faceOrientation: boolean; stats: boolean }
-export const OVERLAYS: Overlays = { grid: true, axes: true, edges: true, ghosts: true, bounds: false, faceOrientation: false, stats: true }
+export type Overlays = { grid: boolean; axes: boolean; edges: boolean; ghosts: boolean; bounds: boolean; cog: boolean; faceOrientation: boolean; stats: boolean }
+export const OVERLAYS: Overlays = { grid: true, axes: true, edges: true, ghosts: true, bounds: false, cog: false, faceOrientation: false, stats: true }
 /** Solid-shading colour: each part's own colour, its analysis material, a random colour per part, or plain clay. */
 export type ColorMode = 'part' | 'material' | 'random' | 'single'
 
@@ -98,7 +101,7 @@ const edgesOf = (geo: THREE.BufferGeometry) =>
   geo.getAttribute('position').count / 3 > EDGE_LIMIT ? new THREE.BufferGeometry() : new THREE.EdgesGeometry(geo, 25)
 
 /** colors: what solid shading shows (colour mode applied); own: the model's own colours, for agent snapshots */
-type PartMesh = { mesh: THREE.Mesh; edges: THREE.LineSegments; cap: THREE.Mesh; tri: Int32Array; name: string; colors: Float32Array; own: Float32Array }
+type PartMesh = { mesh: THREE.Mesh; edges: THREE.LineSegments; cap: THREE.Mesh; tri: Int32Array; name: string; kind: string; colors: Float32Array; own: Float32Array }
 
 export class Viewport {
   renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true })
@@ -119,6 +122,11 @@ export class Viewport {
   materialColors = new Map<string, string>()
   /** Local view (Blender's /): only these parts show; null shows all. */
   isolated: Set<string> | null = null
+  pose: Pose = 'assembled'
+  /** the model's centre of gravity (assembled pose), for the cog overlay */
+  cog: number[] | null = null
+  /** exploded: how far parts move, times their distance from the assembly centre */
+  explode = 0.6
   highlightMesh: THREE.Mesh | null = null
   meshes: PartMesh[] = []
   hidden = new Set<string>()
@@ -291,7 +299,8 @@ export class Viewport {
     this.dirty = true
     if (!r) return
     r.parts.forEach((p, i) => {
-      const geo = triGeometry(p.positions)
+      const { positions, tri } = this.pose === 'print' && p.print ? p.print : p
+      const geo = triGeometry(positions)
       const base = parseColor(p.color) ?? (p.material ? parseColor(FINISHES[p.material].color) : null) ?? new THREE.Color(palette[i % palette.length])
       const mode = this.colorMode
       const flat = mode === 'single' ? new THREE.Color('#b9b4ad')
@@ -300,20 +309,20 @@ export class Viewport {
         : null
       const look = LOOKS[this.look]
       // PBR: a material index per triangle into `used` (0: no finish)
-      const used: (string | null)[] = [null], fin = look.pbr ? new Uint8Array(p.tri.length) : null
-      const col = new Float32Array(p.positions.length), own = new Float32Array(p.positions.length)
-      for (let t = 0; t < p.tri.length; t++) {
-        const o = instColors.get(p.tri[t]) ?? base, c = flat ?? o
+      const used: (string | null)[] = [null], fin = look.pbr ? new Uint8Array(tri.length) : null
+      const col = new Float32Array(positions.length), own = new Float32Array(positions.length)
+      for (let t = 0; t < tri.length; t++) {
+        const o = instColors.get(tri[t]) ?? base, c = flat ?? o
         for (let k = 0; k < 3; k++) { col.set([c.r, c.g, c.b], 9 * t + 3 * k); own.set([o.r, o.g, o.b], 9 * t + 3 * k) }
         if (fin) {
-          const f = instFinishes.get(p.tri[t]) ?? p.material ?? null
+          const f = instFinishes.get(tri[t]) ?? p.material ?? null
           const at = used.indexOf(f)
           fin[t] = at < 0 ? used.push(f) - 1 : at
         }
       }
       geo.setAttribute('color', new THREE.BufferAttribute(col.slice(), 3))
       const clippingPlanes = [this.clip]
-      if (look.smooth && p.tri.length <= SMOOTH_LIMIT) toCreasedNormals(geo, Math.PI / 6) // in place: non-indexed
+      if (look.smooth && tri.length <= SMOOTH_LIMIT) toCreasedNormals(geo, Math.PI / 6) // in place: non-indexed
       const flatShading = !geo.getAttribute('normal')
       let surface: THREE.MeshStandardMaterial | THREE.MeshStandardMaterial[]
       if (fin) {
@@ -329,9 +338,10 @@ export class Viewport {
       const cap = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ toneMapped: false, color: this.colors?.cut ?? '#c8553d', side: THREE.BackSide, clippingPlanes }))
       mesh.add(edges, cap)
       if (look.outline) mesh.add(this.silhouette(geo, this.colors?.edges ?? '#15171a'))
-      mesh.visible = this.shows(p.name)
+      const pm: PartMesh = { mesh, edges, cap, tri, name: p.name, kind: p.kind, colors: col, own }
+      mesh.visible = this.shows(pm)
       this.parts.add(mesh)
-      this.meshes.push({ mesh, edges, cap, tri: p.tri, name: p.name, colors: col, own })
+      this.meshes.push(pm)
     })
     for (const g of r.ghosts) {
       const mat = g.mod === '%'
@@ -340,10 +350,26 @@ export class Viewport {
       this.ghosts.add(new THREE.Mesh(triGeometry(g.positions), mat))
     }
     this.applyHeat()
-    this.applyOverlays()
+    this.applyPose()
     this.applyDisplay()
     if (!this.fitted && r.parts.length) { this.fitted = true; this.view(this.lastView) }
     this.placeSection()
+  }
+
+  setPose(pose: Pose, explode = this.explode) {
+    const swap = (pose === 'print') !== (this.pose === 'print') // print pose draws other meshes
+    this.pose = pose
+    this.explode = explode
+    if (swap) { const last = this.last; this.last = null; this.setResult(last) } else this.applyPose()
+    if (swap) this.frame(this.bounds())
+  }
+
+  /** Offsets for Print layout and Exploded; ghosts are in assembled pose, so both hide them. */
+  private applyPose() {
+    const boxes = this.meshes.map(m => { if (this.pose === 'print' && m.kind !== 'printed') return null; const g = m.mesh.geometry; g.computeBoundingBox(); const b = g.boundingBox!; return b.isEmpty() ? null : [b.min.toArray(), b.max.toArray()] as [number[], number[]] })
+    const off = this.pose === 'print' ? bedLayout(boxes) : this.pose === 'exploded' ? explode(boxes, this.explode) : null
+    this.meshes.forEach((m, i) => m.mesh.position.fromArray(off?.[i] ?? [0, 0, 0]))
+    this.applyOverlays()
   }
 
   /** Replace part colours with per-vertex colours (r,g,b per vertex) by part name; null restores. */
@@ -505,10 +531,11 @@ export class Viewport {
     this.overlays.add(mesh)
   }
 
-  private shows(name: string) { return !this.hidden.has(name) && (!this.isolated || this.isolated.has(name)) }
+  // Print layout is the bed: bought parts (vitamins) aren't printed
+  private shows(m: PartMesh) { return !this.hidden.has(m.name) && (!this.isolated || this.isolated.has(m.name)) && (this.pose !== 'print' || m.kind === 'printed') }
 
   private applyVisibility() {
-    for (const m of this.meshes) m.mesh.visible = this.shows(m.name)
+    for (const m of this.meshes) m.mesh.visible = this.shows(m)
     this.applyOverlays()
     this.dirty = true
   }
@@ -531,6 +558,31 @@ export class Viewport {
     this.frame(this.bounds())
   }
 
+  /** Triangles of the part meshes that came from these instances, where they are drawn now (in any pose). */
+  drawnTriangles(ids: Set<number>): Float32Array {
+    const out: number[] = []
+    for (const { mesh, tri } of this.meshes) {
+      if (!mesh.visible) continue // e.g. a vitamin in print pose, never laid out on the bed
+      const p = mesh.geometry.getAttribute('position').array, o = mesh.position.toArray()
+      tri.forEach((id, t) => { if (ids.has(id)) for (let k = 0; k < 9; k++) out.push(p[9 * t + k] + o[k % 3]) })
+    }
+    return new Float32Array(out)
+  }
+
+  /** Frame these parts as drawn now (in any pose). */
+  frameParts(names: string[]) {
+    const box = new THREE.Box3()
+    for (const m of this.meshes) if (names.includes(m.name) && m.mesh.visible) box.expandByObject(m.mesh)
+    // a % ghost board has no triangles of its own: frame its ghost, drawn in the assembled pose only
+    const ghost = (n: TreeNode) => {
+      if (n.part && n.bbox && names.includes(n.part) && this.meshes.some(m => m.name === n.part && !m.tri.length && m.mesh.visible))
+        box.union(new THREE.Box3(new THREE.Vector3(...n.bbox[0]), new THREE.Vector3(...n.bbox[1])))
+      n.children.forEach(ghost)
+    }
+    if (this.pose === 'assembled' && this.last?.tree) ghost(this.last.tree)
+    if (!box.isEmpty()) this.frame(box)
+  }
+
   /** Name of the part a picked instance belongs to. */
   partOf(id: number) { return this.meshes.find(m => m.tri.includes(id))?.name ?? null }
 
@@ -544,11 +596,18 @@ export class Viewport {
     const o = this.overlayFlags
     this.grid.visible = o.grid
     this.axes.visible = o.axes
-    this.ghosts.visible = o.ghosts && !this.preview
+    this.ghosts.visible = o.ghosts && !this.preview && this.pose === 'assembled' // ghosts stay where they were placed
     for (const c of this.boxes.children) dispose(c)
     this.boxes.clear()
     if (o.bounds) for (const m of this.meshes) if (m.mesh.visible) this.boxes.add(new THREE.BoxHelper(m.mesh, this.colors?.palette[1] ?? '#5fa8d3'))
+    // the cog is of the assembly as placed: other poses move the parts away from it
+    if (o.cog && this.cog && this.pose === 'assembled') this.boxes.add(cogMarker(this.cog, 0.04 * this.bounds().getSize(new THREE.Vector3()).length(), this.colors?.select ?? '#ff9f1c'))
     this.dirty = true
+  }
+
+  setCog(c: number[] | null) {
+    this.cog = c
+    this.applyOverlays()
   }
 
   setColorMode(mode: ColorMode, materialColors?: Map<string, string>) {
@@ -708,7 +767,9 @@ export class Viewport {
   snapshot(views: string[]): string | null {
     if (!this.meshes.length) return null
     // the agent sees the model, not the user's view state: all parts, solid, uncut, own colours, no selection or preview
-    const { display, section, preview, heat, look } = this
+    const { display, section, preview, heat, look, pose } = this
+    const rebuild = () => { const last = this.last; this.last = null; this.setResult(last) }
+    if (pose !== 'assembled') { this.pose = 'assembled'; rebuild() } // not the bed layout or exploded
     const background = this.scene.background
     this.setLook('standard') // the agent reads shapes best in the plain look
     for (const m of this.meshes) m.mesh.visible = true
@@ -733,7 +794,7 @@ export class Viewport {
       this.scene.background = background
       this.overlayFlags = overlayFlags
       this.boxes.visible = this.measureGroup.visible = !preview
-      for (const m of this.meshes) m.mesh.visible = this.shows(m.name)
+      for (const m of this.meshes) m.mesh.visible = this.shows(m)
       if (this.highlightMesh) this.highlightMesh.visible = true
       if (preview) { preview.visible = true; this.parts.visible = this.overlays.visible = false }
       this.preview = preview
@@ -741,6 +802,7 @@ export class Viewport {
       this.setDisplay(display)
       this.setSection(section)
       this.setLook(look)
+      if (pose !== 'assembled') { this.pose = pose; rebuild() } // without setPose's frame(): the user's camera stays
     }
   }
 
@@ -864,6 +926,16 @@ export function instanceColors(tree: TreeNode | null): Map<number, THREE.Color> 
   }
   if (tree) visit(tree, null, null)
   return out
+}
+
+/** Centre-of-gravity mark: three axis lines and a ball, drawn over the model. */
+function cogMarker(at: number[], r: number, color: string) {
+  const mat = { toneMapped: false, depthTest: false, depthWrite: false, color }
+  const axes = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute([-r, 0, 0, r, 0, 0, 0, -r, 0, 0, r, 0, 0, 0, -r, 0, 0, r], 3))
+  const g = new THREE.Group().add(new THREE.LineSegments(axes, new THREE.LineBasicMaterial(mat)), new THREE.Mesh(new THREE.SphereGeometry(r / 4, 16, 12), new THREE.MeshBasicMaterial(mat)))
+  g.children.forEach(c => { c.renderOrder = 11 })
+  g.position.fromArray(at)
+  return g
 }
 
 function dispose(o: THREE.Object3D) {

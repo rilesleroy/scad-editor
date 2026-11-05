@@ -3,6 +3,9 @@ import { signal } from '@preact/signals'
 import type { Span } from '../lang/ast'
 import type { EvalResult, TreeNode } from '../kernel/run'
 import type { EvalRequest, MeshRequest, WorkerReply } from '../kernel/worker'
+import { catalogMasses, parseCatalog, type Catalog } from '../analysis/bom'
+import { extractParams, formatParam, type ParamValue } from '../lang/params'
+import { parse } from '../lang/parser'
 import { binaryStl, parseStl, zip } from './stl'
 
 export const files = signal<string[]>([])
@@ -121,7 +124,7 @@ export function evaluate(): number {
   const entry = active.value
   if (!isModel(entry)) return seq // a netlist: the Circuit area runs it
   busy.value = true
-  const req: EvalRequest = { type: 'eval', seq: ++seq, files: { ...Object.fromEntries(boards), ...Object.fromEntries(disk), [entry]: text.value }, entry }
+  const req: EvalRequest = { type: 'eval', seq: ++seq, files: { ...Object.fromEntries(boards), ...Object.fromEntries(disk), [entry]: text.value }, entry, masses: catalogMasses(catalog.value ?? new Map()) }
   worker.postMessage(req)
   return seq
 }
@@ -152,6 +155,15 @@ export function meshFor(ids: number[]): Promise<Float32Array | null> {
 // --- files -------------------------------------------------------------------
 
 const url = (p: string) => `/api/file?path=${encodeURIComponent(p)}`
+/** Buying data the BOM joins vitamins against (hardware/parts/catalog.csv: the project root is hardware/). */
+export const CATALOG = 'parts/catalog.csv'
+
+/** null until read; empty when the project has no readable catalog. Its mass_g column reaches mass() in checks. */
+export const catalog = signal<Catalog | null>(null)
+export async function loadCatalog() {
+  catalog.value = await readFile(CATALOG).then(parseCatalog, () => new Map())
+  scheduleEval(30)
+}
 
 export async function readFile(p: string) {
   const r = await fetch(url(p))
@@ -194,6 +206,7 @@ export async function refreshTree() {
 
 export async function loadProject() {
   await refreshTree()
+  void loadCatalog()
   const want = decodeURIComponent(location.hash.slice(1))
   open(disk.has(want) ? want : files.value.find(isModel) ?? null)
 }
@@ -254,22 +267,24 @@ export async function remove(p: string) {
   }
 }
 
-/** STL files for the open file's parts, at paths next to it: <name>.stl for a single unnamed
- *  part, else <name>_<part>.stl. Uses only a successful, current evaluation. */
+/** STL files for the open file's printed parts, in print pose, at paths next to it: <name>.stl for a
+ *  single unnamed part, else <name>_<part path>.stl. Vitamins are bought, never exported. Uses only a
+ *  successful, current evaluation. */
 async function stlFiles(only?: string): Promise<{ base: string; files: { path: string; data: ArrayBuffer }[] }> {
   const file = active.value
   if (file && !isModel(file)) throw new Error(`${file} is a netlist, not a model: nothing to export`)
   const r = await evalNow() // the geometry of the text as it is now, not an earlier evaluation
   if (!file || !r || active.value !== file) throw new Error('no file is open')
   if (!r.ok) throw new Error(`${file} has errors; fix them before exporting`)
-  const parts = r.parts.filter(p => !only || p.name === only)
-  if (!parts.length) throw new Error(only ? `no part named "${only}" (parts: ${r.parts.map(p => p.name).join(', ')})` : 'nothing to export')
+  const printed = r.parts.filter(p => p.kind === 'printed')
+  const parts = printed.filter(p => !only || p.name === only)
+  if (!parts.length) throw new Error(only ? `no printed part named "${only}" (printed parts: ${printed.map(p => p.name).join(', ') || 'none'})` : 'nothing to export')
   const base = file.replace(/\.scad$/i, '')
   return {
     base,
     files: parts.map(p => ({
-      path: r.parts.length === 1 && p.name === 'main' ? `${base}.stl` : `${base}_${p.name.replace(/[^\w.-]+/g, '_')}.stl`,
-      data: binaryStl(p.positions),
+      path: printed.length === 1 && p.name === 'main' ? `${base}.stl` : `${base}_${p.name.replace(/[^\w.-]+/g, '_')}.stl`,
+      data: binaryStl((p.print ?? p).positions), // always the print pose
     })),
   }
 }
@@ -419,6 +434,26 @@ export async function applyFile(p: string, next: string, edit?: { span: Span; te
   if (p === active.value) dirty.value = text.value !== next // stays set if the user typed during the save
 }
 
+// Parameters panel edits to an included file (dims.scad from zyn_node.scad): written there at once and the model
+// re-run. One write at a time, in order, and only the latest value of each (a dragged slider fires dozens); each
+// finds the assignment afresh, since the write before may have changed the text's length.
+let paramWrites = Promise.resolve()
+const paramNext = new Map<string, ParamValue>()
+export function setIncludedParam(file: string, name: string, v: ParamValue): Promise<void> {
+  const key = `${file}\0${name}`, queued = paramNext.has(key)
+  paramNext.set(key, v)
+  if (queued) return paramWrites
+  return (paramWrites = paramWrites.then(async () => {
+    const value = paramNext.get(key)!
+    paramNext.delete(key)
+    const t = fileText(file)
+    const p = t === undefined ? undefined : extractParams(parse(t, file).stmts, t).find(x => x.name === name)
+    if (!p) throw new Error(`${name} is no longer a parameter in ${file}`)
+    await applyFile(file, t!.slice(0, p.span.start) + formatParam(value) + t!.slice(p.span.end))
+    scheduleEval()
+  }).catch(e => flash((e as Error).message)))
+}
+
 export function flash(msg: string) {
   toast.value = msg
   setTimeout(() => { if (toast.value === msg) toast.value = null }, 3000)
@@ -519,4 +554,16 @@ export function instancesAt(t: TreeNode | null | undefined, file: string, pos: n
   }
   if (t) visit(t)
   return best ? (best as { ids: number[] }).ids : []
+}
+
+const hasPart = (n: TreeNode): boolean => !!n.part || n.children.some(hasPart)
+/** The instances of a part path (part() or vitamin() nodes), for highlight. `main` has no node: it is the
+ *  geometry outside every part(), split off the way run.ts does (not under a %, not a cut_into()). */
+export function partInstances(t: TreeNode | null | undefined, path: string): number[] {
+  const out: number[] = []
+  const visit = (n: TreeNode) => { if (n.part === path) out.push(n.id); n.children.forEach(visit) }
+  const loose = (n: TreeNode) => { for (const c of n.children) if (!c.part && !c.mod.includes('%') && c.op !== 'cut') hasPart(c) ? loose(c) : out.push(c.id) }
+  if (t) visit(t)
+  if (t && path === 'main' && !out.length) loose(t)
+  return out
 }

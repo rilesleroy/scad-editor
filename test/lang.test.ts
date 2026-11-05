@@ -94,6 +94,33 @@ describe('customizer params', async () => {
   })
 })
 
+test('includedParams: an include<>d file\'s parameters under its name; the file\'s own assignments win', async () => {
+  const { includedParams } = await import('../src/lang/params')
+  const { parse } = await import('../src/lang/parser')
+  const files: Record<string, string> = {
+    'z/main.scad': 'include <dims.scad>\ninclude <../lib/l.scad>\nuse <u.scad>\nwall = 3;\ncube(can_d);',
+    'z/dims.scad': '/* [Can] */\ncan_d = 62; // [40:80] inside diameter\nwall = 1;\nderived = can_d * 2;',
+    'lib/l.scad': 'tol = 0.2;',
+    'z/u.scad': 'used = 1; // use<> does not import variables',
+  }
+  const inc = (f: string) => includedParams(parse(files[f], f).stmts, f, p => files[p])
+  expect(inc('z/main.scad').map(i => [i.file, i.params.map(p => [p.name, p.group, p.span.file])])).toEqual([
+    ['z/dims.scad', [['can_d', 'Can', 'z/dims.scad']]],
+    ['lib/l.scad', [['tol', 'Parameters', 'lib/l.scad']]],
+  ])
+  expect(inc('z/dims.scad')).toEqual([]) // no includes: nothing more than before
+})
+
+test('zyn_node.scad shows the can sliders from dims.scad', async () => {
+  const { includedParams } = await import('../src/lang/params')
+  const { parse } = await import('../src/lang/parser')
+  const { corpus } = await import('./util')
+  const files = corpus(), f = 'zyn_node/zyn_node.scad'
+  const [dims] = includedParams(parse(files[f], f).stmts, f, p => files[p])
+  expect(dims.file).toBe('zyn_node/dims.scad')
+  expect(dims.params.filter(p => p.group === 'Can - measure').map(p => p.name)).toEqual(['can_d', 'can_h', 'can_wall', 'lid_t'])
+})
+
 import { findDef } from '../src/lang/defs'
 
 test('findDef: innermost scope, own file, include/use, then anywhere', () => {

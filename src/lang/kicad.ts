@@ -529,3 +529,21 @@ export function board(text: string): Board {
   }
   return b
 }
+
+/** Area in mm² of a board outline, even-odd like polygon(): a loop inside an odd number of others is a cutout. */
+export function outlineArea({ points, paths }: Board['outline']): number {
+  const loops = paths.map(p => p.map(i => points[i]))
+  const inside = ([x, y]: Vec2, l: Vec2[]) => {
+    let c = false
+    for (let i = 0, j = l.length - 1; i < l.length; j = i++) {
+      const [xi, yi] = l[i], [xj, yj] = l[j]
+      if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) c = !c
+    }
+    return c
+  }
+  return loops.reduce((s, l, k) => {
+    const a = Math.abs(l.reduce((t, p, i) => { const q = l[(i + 1) % l.length]; return t + p[0] * q[1] - q[0] * p[1] }, 0)) / 2
+    const depth = loops.filter((o, j) => j !== k && l.length && inside(l[0], o)).length
+    return s + (depth % 2 ? -a : a)
+  }, 0)
+}

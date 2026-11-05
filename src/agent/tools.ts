@@ -8,7 +8,8 @@ import { boardRules, bom, connectivity, DEFAULT_RULES, drc, traceCapacity, type 
 import { erc, netlist, parseSchematic } from '../electronics/schematic'
 import { simulate, type SimResult } from '../electronics/sim'
 import { parseNetlist, type Problem } from '../electronics/spice'
-import { active, applyFile, boards, dirty, disk, evalNow, fileText, files, isModel, open, result, schematics, shown, view, writeStl } from '../ui/store'
+import { active, applyFile, boards, CATALOG, dirty, disk, evalNow, fileText, files, isModel, open, readFile, result, schematics, shown, view, writeStl } from '../ui/store'
+import { bomText, parseCatalog, partsBom } from '../analysis/bom'
 
 import { EDIT, type ToolSpec } from './llm'
 
@@ -21,7 +22,7 @@ export const TOOLS: ToolSpec[] = [
       'View, create and edit project files (paths relative to the project root, e.g. "chair_macropad/chair_macropad.scad"). ' +
       'Commands: view (a file with line numbers, or a directory listing), create (write a whole .scad model or .cir/.sp SPICE netlist), ' +
       'str_replace (replace exactly one occurrence of old_str with new_str), insert (insert_text after line insert_line; 0 = top). ' +
-      'Every change is saved and shown in the editor; a .scad change is re-evaluated and answered with an eval report, a netlist change is simulated and answered with a simulation summary. ' +
+      'Every change is saved and shown in the editor; a .scad change is re-evaluated and answered with an eval report (after the first, it leaves out passing checks, parts and echo lines unchanged since the previous one; status gives the full report), a netlist change is simulated and answered with a simulation summary. ' +
       'KiCad .kicad_pcb/.kicad_sch files are read-only and too big to view: use board_info / schematic_info.',
     schema: {
       type: 'object',
@@ -76,6 +77,15 @@ export const TOOLS: ToolSpec[] = [
         path: { type: 'string', description: 'file to export; switches the editor to it (default: the open file)' },
       },
     },
+  },
+  {
+    name: 'bom',
+    description:
+      'Bill of materials for the open file: printed parts (path, material, qty, volume, mass at the part\'s infill) and bought vitamin() parts ' +
+      '(id, qty multiplied through loops, where used, unit price, on hand, short, mass) joined by id with parts/catalog.csv, boards placed with pcb() (one fab line each with its component BOM), ' +
+      'plus totals (cost, mass, parts to print, distinct parts to buy). A vitamin with no vitamin(mass =) and no catalog mass_g is unweighed: its mass is blank and it is left out of the mass total (counted as unweighed). ' +
+      'A blank catalog cell or a missing id shows as no price / on hand ?.',
+    schema: { type: 'object', properties: { path: { type: 'string', description: 'file to evaluate; switches the editor to it' } } },
   },
   {
     name: 'status',
@@ -156,23 +166,42 @@ function lineOf(span: Span) {
 }
 const where = (s: Span | null) => (!s ? '' : s.file === active.value ? `L${lineOf(s)}` : `${s.file}:${lineOf(s)}`)
 
-export function report(r: EvalResult | null): string {
+/** Per file, every line of the last report the chat agent got, so the next one can leave out what it already knows. */
+const lastSent = new Map<string, Set<string>>()
+/** A new or reloaded conversation hasn't seen any report. */
+export const resetReports = () => lastSent.clear()
+
+/** The eval report. `changesOnly`: leave out passing checks, parts and echo lines identical to the
+ *  previous changesOnly report for this file (errors, warnings and failing checks always stay). */
+export function report(r: EvalResult | null, changesOnly = false): string {
   // evalNow() also returns null while a netlist is open, which is not "nothing open"
   if (!r) return active.value ? `${active.value} is not a .scad model; pass a .scad path (or use simulate for a netlist)` : 'no file is open'
   const errs = r.diags.filter(d => d.severity === 'error')
   const warns = r.diags.filter(d => d.severity === 'warning')
-  const out = [r.ok
+  const head = [r.ok
     ? `${active.value}: ok · ${(r.stats.evalMs + r.stats.geomMs).toFixed(0)} ms · ${r.stats.nodes} instances`
     : `${active.value}: FAILED with ${errs.length} error(s); the 3D view still shows the last good model`]
-  for (const d of [...errs, ...warns].slice(0, 20)) out.push(`${d.severity} ${where(d.span)}: ${d.message}`)
-  if (errs.length + warns.length > 20) out.push(`… ${errs.length + warns.length - 20} more diagnostics`)
-  for (const p of r.parts) {
+  for (const d of [...errs, ...warns].slice(0, 20)) head.push(`${d.severity} ${where(d.span)}: ${d.message}`)
+  if (errs.length + warns.length > 20) head.push(`… ${errs.length + warns.length - 20} more diagnostics`)
+  const parts = r.parts.map(p => {
     const size = p.bbox ? p.bbox[1].map((x, i) => r3(x - p.bbox![0][i])).join(' × ') : '0'
-    out.push(`part "${p.name}": bbox ${box(p.bbox)} · size ${size} mm · ${p.bodies} bod${p.bodies === 1 ? 'y' : 'ies'} · ${(p.volume / 1000).toFixed(2)} cm³`)
-  }
-  for (const c of r.checks) out.push(`check ${c.pass ? '✓' : '✗'} ${c.label}${c.detail ? ` (${c.detail})` : ''}`)
-  for (const e of r.echo.slice(0, 20)) out.push(e.length > 500 ? `${e.slice(0, 500)}…` : e)
-  return out.join('\n')
+    return `${p.kind === 'printed' ? 'part' : p.kind} "${p.name}"${p.count > 1 ? ` ×${p.count}` : ''}${p.print ? ' (placed by at=; bbox in print pose)' : ''}: bbox ${box(p.bbox)} · size ${size} mm · ${p.bodies} bod${p.bodies === 1 ? 'y' : 'ies'} · ${(p.volume / 1000).toFixed(2)} cm³`
+  })
+  const failing = r.checks.filter(c => !c.pass).map(c => `check ✗ ${c.label}${c.detail ? ` (${c.detail})` : ''}`)
+  const passing = r.checks.filter(c => c.pass).map(c => `check ✓ ${c.label}${c.detail ? ` (${c.detail})` : ''}`)
+  const echo = r.echo.slice(0, 20).map(e => (e.length > 500 ? `${e.slice(0, 500)}…` : e))
+  const all = [...head, ...parts, ...failing, ...passing, ...echo]
+  const seen = changesOnly && active.value ? lastSent.get(active.value) : undefined
+  if (changesOnly && active.value) lastSent.set(active.value, new Set(all))
+  if (!seen) return all.join('\n')
+  const fresh = (lines: string[]) => lines.filter(l => !seen.has(l))
+  const [p, c, e] = [fresh(parts), fresh(passing), fresh(echo)]
+  const same = [
+    passing.length - c.length && `${passing.length - c.length} passing checks`,
+    parts.length - p.length && `${parts.length - p.length} parts`,
+    echo.length - e.length && `${echo.length - e.length} echo lines`,
+  ].filter(Boolean)
+  return [...head, ...p, ...failing, ...c, ...e, ...(same.length ? [`unchanged since the last report: ${same.join(', ')} (status lists everything)`] : [])].join('\n')
 }
 
 function outline(nodes: TreeNode[], depth: number, maxDepth: number, out: string[]) {
@@ -267,7 +296,7 @@ async function edit(input: Record<string, any>): Promise<ToolOutput> {
   if (NETLIST.test(path)) return { text: done + simSummary(path, next) }
   // the user's unsaved edits kept another file open: evaluating now would report that file, not this one
   if (path !== active.value) return { text: `${done}saved, not evaluated: ${active.value} is open with unsaved edits; ask the user to save it, then call status with path "${path}"` }
-  return { text: done + report(await evalNow()) }
+  return { text: done + report(await evalNow(), true) }
 }
 
 // --- electronics -------------------------------------------------------------------
@@ -520,6 +549,12 @@ export async function runTool(name: string, input: Record<string, any>): Promise
       return { text: simSummary(path, src, input.probes, input.at) }
     }
     if (name === 'status') return { text: report(await ensure(input.path)) }
+    if (name === 'bom') {
+      const r = await ensure(input.path)
+      if (!r?.ok) return { text: report(r), isError: true }
+      const catalog = await readFile(CATALOG).then(parseCatalog, () => new Map())
+      return { text: `${bomText(partsBom(r.parts, catalog))}${catalog.size ? '' : `\n(no ${CATALOG}: prices and stock unknown)`}` }
+    }
     if (name === 'export_stl') {
       await ensure(input.path)
       const written = await writeStl(typeof input.part === 'string' && input.part ? input.part : undefined)
@@ -551,7 +586,7 @@ export async function runTool(name: string, input: Record<string, any>): Promise
       // snapshot applies the current good result itself; with none, there's nothing true to show
       const image = shown.value ? view.snapshot(views) : null
       if (!image) return { text: `nothing to render\n\n${report(r ?? result.value)}`, isError: true }
-      return { text: `views: ${views.join(', ')}\n\n${report(r ?? result.value)}`, image }
+      return { text: `views: ${views.join(', ')}\n\n${report(r ?? result.value, true)}`, image }
     }
     return { text: `unknown tool ${name}`, isError: true }
   } catch (e) {

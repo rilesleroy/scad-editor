@@ -1,10 +1,10 @@
 // Chat state and the agent loop: send → model → tool calls → results → model … until it stops.
 // History is append-only (Claude rejects edited history once thinking blocks are in it).
 import { signal } from '@preact/signals'
-import { callModel, listModels, type AssistantMsg, type Msg, type Result } from './llm'
+import { KEEP_RESULTS, callModel, listModels, type AssistantMsg, type Msg, type Result } from './llm'
 import { ideContext, systemPrompt } from './prompt'
 import { PROVIDERS, provider, type KeyStatus } from './providers'
-import { TOOLS, runTool, type ToolOutput } from './tools'
+import { TOOLS, resetReports, runTool, type ToolOutput } from './tools'
 import { beginJournal, endJournal, holdFileEvents, revert } from '../ui/store'
 
 const MAX_STEPS = 30
@@ -32,6 +32,9 @@ export const lastEdit = signal<Map<string, string | null> | null>(null)
 let system: string | null = null
 let abort: AbortController | null = null
 let pendingNote = '' // told to the model with the next message (e.g. that the user undid its edits)
+let sinceFull = 0 // tool results since eval reports last started over in full
+/** Make the next eval report of each file a full one. */
+const fullReports = () => { resetReports(); sinceFull = 0 }
 
 // no silent pick from the model list: its first entry may not do chat or tools
 export const model = () => chosenModels.value[providerId.value] || provider(providerId.value)?.defaultModel || ''
@@ -82,6 +85,7 @@ export function newChat() {
   chatId.value = null
   lastEdit.value = null
   pendingNote = ''
+  fullReports()
 }
 
 // --- history -------------------------------------------------------------------
@@ -182,11 +186,20 @@ export async function send(text: string) {
       }
       // every tool call gets a result, even when we can't run it, so the history stays valid
       const results: Result[] = []
+      // only the last KEEP_RESULTS tool results survive clearing, so a trimmed report must not lean on
+      // a full one older than that: start over in full before the full one would drop out of view
+      if (sinceFull + turn.calls.length > KEEP_RESULTS) fullReports()
+      sinceFull += turn.calls.length
       for (const c of turn.calls) {
         if (aborted.aborted) results.push({ id: c.id, name: c.name, text: 'not run: the user pressed stop', isError: true })
         else if (turn.stop === 'max_tokens' || turn.stop === 'length') results.push({ id: c.id, name: c.name, text: 'not run: the reply was cut off at the output limit, so the arguments may be incomplete', isError: true })
         else if ('__invalid_json' in c.input) results.push({ id: c.id, name: c.name, text: 'not run: the arguments were not valid JSON', isError: true })
-        else results.push({ id: c.id, name: c.name, ...(await Promise.race([runTool(c.name, c.input as Record<string, any>), stopped])) })
+        else {
+          const out = runTool(c.name, c.input as Record<string, any>)
+          results.push({ id: c.id, name: c.name, ...(await Promise.race([out, stopped])) })
+          // stopped mid-tool: the agent never gets the report the tool goes on to write, so the next one is full
+          if (aborted.aborted) void out.then(fullReports, fullReports)
+        }
       }
       append({ role: 'tool', results })
       if (aborted.aborted) break

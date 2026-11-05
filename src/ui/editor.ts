@@ -14,7 +14,7 @@ const openscad = StreamLanguage.define(clike({
   name: 'openscad',
   keywords: words('module function if else for let each include use intersection_for'),
   atoms: words('true false undef PI'),
-  builtin: words('cube sphere cylinder polyhedron square circle polygon text translate rotate scale mirror multmatrix resize color union difference intersection hull minkowski linear_extrude rotate_extrude offset projection render children echo assert part material check bbox size volume bodies gap overlap'),
+  builtin: words('cube sphere cylinder polyhedron square circle polygon text translate rotate scale mirror multmatrix resize color union difference intersection hull minkowski linear_extrude rotate_extrude offset projection render children echo assert part vitamin cut_into material check bbox size volume bodies gap overlap interference mass cog magnets_attract'),
   blockKeywords: words('module function if else for'),
   indentStatements: false,
   hooks: {

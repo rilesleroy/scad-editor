@@ -5,19 +5,19 @@ import { Color } from 'three'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks'
 import type { Diag, Expr, Span, Stmt } from '../lang/ast'
 import { findDef } from '../lang/defs'
-import { extractParams, formatParam, type Param } from '../lang/params'
+import { extractParams, formatParam, includedParams, type Param } from '../lang/params'
 import { parse } from '../lang/parser'
-import type { TreeNode } from '../kernel/run'
+import type { PartOut, TreeNode } from '../kernel/run'
 import { MAC, createEditor } from './editor'
 import { Chat, KeysDialog, keysOpen } from './chat'
 import { VoiceArea, VoiceHeader, startCall } from './voice'
 import { rank } from './fuzzy'
 import {
   active, autosave, busy, clearPreview, conflict, createFile, createFolder, dirs, dirty, disk, duplicate, editor, exportStl, files, flash,
-  highlight, instancesAt, loadProject, meshFor, move, open, preview, previewStl, remove, result, save, scheduleEval,
-  scheduleSave, setAutosave, shown, takeDisk, text, toast, view, TEXT_FILE, isModel,
+  catalog, highlight, instancesAt, loadProject, partInstances, meshFor, move, open, preview, previewStl, remove, result, save, scheduleEval,
+  scheduleSave, setAutosave, setIncludedParam, shown, takeDisk, text, toast, view, TEXT_FILE, isModel, fileText,
 } from './store'
-import { LOOKS, OVERLAYS, Viewport, type ColorMode, type Display, type Gizmo, type Look, type Measure, type Navigation, type Overlays, type Section, type View } from './viewport'
+import { LOOKS, OVERLAYS, Viewport, type ColorMode, type Display, type Gizmo, type Look, type Measure, type Navigation, type Overlays, type Pose, type Section, type View } from './viewport'
 import { openEnclosure, showBoard, showSchematic } from '../electronics/state'
 import { spiceCommentTokens, spiceLanguage } from '../electronics/spice-mode'
 import { PcbArea, PcbHeader } from './pcb'
@@ -25,6 +25,7 @@ import { SchematicArea, SchematicHeader } from './schematic'
 import { BoardChecksArea } from './boardchecks'
 import { CalculatorsArea } from './calculators'
 import { MaterialsArea } from './materials'
+import { BomArea } from './bom'
 import { FINISHES } from '../analysis/materials'
 import { CIRCUIT_TEMPLATE, CircuitArea, CircuitHeader, circuitDiags, circuitRun } from './circuit'
 import { sampleWith, track } from './usage'
@@ -35,6 +36,7 @@ import {
 } from './areas'
 import { THEMES, motion, setMotion, setTheme, theme, type Motion } from './themes'
 import { AnalysisPanel, HeatLegend, heatmap, materialColors, materials as materialsVersion, sectionAreas } from './analysis'
+import { analysisMaterial, catalogMasses, idOf, massCentre, massOf } from '../analysis/bom'
 import './style.css'
 import './themes.css'
 
@@ -573,9 +575,11 @@ type ViewState = {
   toolbar: boolean; sidebar: boolean; overlays: Overlays; color: ColorMode; fov: number; isolated: string[] | null
   /** how the model is drawn; 'theme' follows the theme's own look */
   look: Look | 'theme'
+  /** assembled, print layout or exploded (by `explode`) */
+  pose: Pose; explode: number
 }
 const viewStates = new Map<string, Signal<ViewState>>()
-const VIEW_DEFAULTS: ViewState = { display: 'solid', section: null, measuring: false, toolbar: true, sidebar: false, overlays: OVERLAYS, color: 'part', fov: 40, isolated: null, look: 'theme' }
+const VIEW_DEFAULTS: ViewState = { display: 'solid', section: null, measuring: false, toolbar: true, sidebar: false, overlays: OVERLAYS, color: 'part', fov: 40, isolated: null, look: 'theme', pose: 'assembled', explode: 0.6 }
 function viewState(id: string) {
   let s = viewStates.get(id)
   if (!s) {
@@ -642,10 +646,14 @@ effect(() => {
 
 /** Names of the parts an instance contributes to: any of its descendants' triangles in the part. */
 function partsOfNode(n: TreeNode): string[] {
-  const ids = new Set<number>()
-  const walk = (x: TreeNode) => { ids.add(x.id); x.children.forEach(walk) }
-  walk(n)
+  const ids = idsUnder([n])
   return (shown.value?.result.parts ?? []).filter(p => p.tri.some(t => ids.has(t))).map(p => p.name)
+}
+
+/** Ids of these instances and everything under them. */
+function idsUnder(ns: TreeNode[], ids = new Set<number>()) {
+  for (const x of ns) { ids.add(x.id); idsUnder(x.children, ids) }
+  return ids
 }
 
 /** Part names of the current selection (for hide, local view). */
@@ -772,14 +780,6 @@ function ViewPane({ id }: { id: string }) {
   useEffect(() => { vp?.refit(); if (viewState(id).peek().isolated) patchView(id, { isolated: null }) }, [file, vp])
   const s = shown.value
   useEffect(() => { vp?.setResult(s?.result ?? null) }, [s, vp])
-  const ids = highlight.value
-  useEffect(() => {
-    if (!vp) return
-    if (!ids.length) { vp.setHighlight(null); return }
-    let live = true
-    meshFor(ids).then(p => { if (live) vp.setHighlight(p) })
-    return () => { live = false }
-  }, [ids, s, vp])
   const st = viewState(id).value
   useEffect(() => { vp?.setDisplay(st.display) }, [st.display, vp])
   const look = st.look === 'theme' ? theme.value.scene.look : st.look
@@ -789,11 +789,33 @@ function ViewPane({ id }: { id: string }) {
   useEffect(() => { vp?.setOverlays(st.overlays) }, [st.overlays, vp])
   useEffect(() => { vp?.setFov(st.fov) }, [st.fov, vp])
   useEffect(() => { vp?.setIsolated(st.isolated) }, [st.isolated, vp])
+  useEffect(() => { vp?.setPose(st.pose, st.explode) }, [st.pose, st.explode, vp])
+  // after setPose: Print layout and Exploded move the part meshes, so the highlight is cut from them as drawn
+  const ids = highlight.value
+  useEffect(() => {
+    if (!vp) return
+    if (!ids.length) { vp.setHighlight(null); return }
+    if (st.pose !== 'assembled') {
+      const tree = s?.result.tree
+      vp.setHighlight(vp.drawnTriangles(idsUnder(ids.map(i => findNodeById(tree, i)).filter((n): n is TreeNode => !!n))))
+      return
+    }
+    let live = true
+    meshFor(ids).then(p => { if (live) vp.setHighlight(p) })
+    return () => { live = false }
+  }, [ids, s, vp, st.pose, st.explode])
   void materialsVersion.value
   useEffect(() => { vp?.setColorMode(st.color, st.color === 'material' ? materialColors((s?.result.parts ?? []).map(p => p.name)) : undefined) }, [st.color, vp, materialsVersion.value, st.color === 'material' ? s : null])
   const pv = preview.value
   useEffect(() => { vp?.showPreview(pv?.positions ?? null) }, [pv, vp])
   useEffect(() => { if (vp) for (const name of hiddenParts.value) vp.setHidden(name, true) }, [vp])
+  // the BOM's masses (as mass() in checks): the code's materials, the catalog's mass_g
+  const weight = useMemo(() => {
+    if (!s) return null
+    const masses = catalogMasses(catalog.value ?? new Map())
+    return massCentre(s.result.parts, p => massOf(p, analysisMaterial(p), masses[idOf(p)]))
+  }, [s, catalog.value])
+  useEffect(() => { vp?.setCog(weight?.cog ?? null) }, [weight, vp])
   const r = s?.result
   return (
     // clicking the view takes keyboard focus from the editor, so view keys (1 3 7, `, N …) reach it
@@ -804,7 +826,7 @@ function ViewPane({ id }: { id: string }) {
       {st.overlays.stats !== false && r && (
         <div class="view-stats mono" aria-label="statistics">
           {st.isolated && <div class="accent">Local view: {st.isolated.join(', ')} <span class="dim">(/ to exit)</span></div>}
-          <div>{r.parts.length} part{r.parts.length === 1 ? '' : 's'} · {r.stats.tris.toLocaleString()} tris</div>
+          <div>{r.parts.length} part{r.parts.length === 1 ? '' : 's'} · {r.stats.tris.toLocaleString()} tris{weight && weight.mass > 0 ? ` · ${weight.mass.toFixed(1)} g${weight.unweighed ? ` (+${weight.unweighed} unweighed)` : ''}` : ''}</div>
           {hiddenParts.value.size > 0 && <div class="dim">{hiddenParts.value.size} hidden (Alt H)</div>}
         </div>
       )}
@@ -903,7 +925,7 @@ function Sidebar({ id, vp }: { id: string; vp: Viewport }) {
   )
 }
 
-const OVERLAY_LABELS: Record<keyof Overlays, string> = { grid: 'floor grid', axes: 'axes', edges: 'edges', ghosts: '% and # ghosts', bounds: 'bounding boxes', faceOrientation: 'face orientation', stats: 'statistics' }
+const OVERLAY_LABELS: Record<keyof Overlays, string> = { grid: 'floor grid', axes: 'axes', edges: 'edges', ghosts: '% and # ghosts', bounds: 'bounding boxes', cog: 'centre of gravity', faceOrientation: 'face orientation', stats: 'statistics' }
 
 const AXIS_VIEW: Record<string, [View, View]> = { x: ['right', 'left'], y: ['back', 'front'], z: ['top', 'bottom'] }
 
@@ -999,10 +1021,17 @@ function ViewHeader({ id }: { id: string }) {
       </Popover>
       <span class="seg" role="group" aria-label="shading">
         {(['wire', 'solid', 'xray'] as Display[]).map(d => (
-          <button key={d} class={st.display === d ? 'on' : ''} disabled={pv} onClick={() => set({ display: d })}
+          <button key={d} class={st.display === d ? 'on' : ''} aria-pressed={st.display === d} disabled={pv} onClick={() => set({ display: d })}
             title={{ wire: 'wireframe (Shift Z)', solid: 'solid', xray: 'x-ray (Alt Z)' }[d]}>{d}</button>
         ))}
       </span>
+      <span class="seg" role="group" aria-label="pose">
+        {([['assembled', 'Assembled', 'parts placed by at='], ['print', 'Print', 'print layout: every part in print pose, spread over the bed (what Export STL writes)'], ['exploded', 'Exploded', 'parts pushed out from the assembly centre']] as [Pose, string, string][]).map(([p, l, t]) => (
+          <button key={p} class={st.pose === p ? 'on' : ''} aria-pressed={st.pose === p} disabled={pv} title={t} onClick={() => { set({ pose: p }); track(`view:pose ${p}`) }}>{l}</button>
+        ))}
+      </span>
+      {st.pose === 'exploded' && <input type="range" min={0} max={2} step={0.05} value={st.explode} title="explode distance" aria-label="explode distance"
+        onInput={e => set({ explode: (e.target as HTMLInputElement).valueAsNumber })} />}
       <Popover label="Shading ▾" title="look and shading colour (Z for the pie)">
         <label class="check-label" title="how the model is drawn">look
           <select value={st.look} aria-label="look" onChange={e => { const v = (e.target as HTMLSelectElement).value as ViewState['look']; set({ look: v }); track(`view:look ${v}`) }}>
@@ -1046,44 +1075,93 @@ function setPartHidden(name: string, hide: boolean) {
   for (const v of viewports.values()) v.setHidden(name, hide)
 }
 
-/** Blender's Outliner: the parts with visibility and local view, opening into their instances. */
+/** A row of the outliner: a part path, with its part if it has geometry of its own. */
+type PartRow = { path: string; part?: PartOut; kids: PartRow[] }
+
+function partRows(parts: PartOut[]): PartRow[] {
+  const top: PartRow[] = [], rows = new Map<string, PartRow>()
+  const row = (path: string): PartRow => {
+    let r = rows.get(path)
+    if (r) return r
+    rows.set(path, (r = { path, kids: [] }))
+    const up = path.lastIndexOf('/')
+    ;(up < 0 ? top : row(path.slice(0, up)).kids).push(r)
+    return r
+  }
+  for (const p of parts) row(p.name).part = p
+  return top
+}
+
+/** The parts drawn for a row: its own and its sub-assembly's. */
+const partsUnder = (r: PartRow): string[] => [...(r.part ? [r.part.name] : []), ...r.kids.flatMap(partsUnder)]
+
+const KINDS = [['', 'all'], ['printed', 'printed'], ['vitamin', 'vitamins'], ['board', 'boards']] as const
+
+/** Blender's Outliner: the part tree (paths), with hide, solo, local view and check badges per part. */
 function Outliner() {
   const r = shown.value?.result
   const [q, setQ] = useState('')
+  const [kind, setKind] = useState('')
+  const [closed, setClosed] = useState<Set<string>>(new Set())
   const [open, setOpen] = useState<Set<string>>(new Set())
   if (!r?.parts.length) return <div class="empty">No geometry yet.</div>
   const needle = q.trim().toLowerCase()
-  // the top-level instances that put triangles into each part
-  const roots = r.tree?.children ?? []
-  const of = (name: string) => roots.filter(n => partsOfNode(n).includes(name))
+  const all = r.parts.map(p => p.name)
+  const checks = (result.value?.ok ? result.value : r).checks
   // local view in every 3D view: the Outliner isn't tied to one
-  const isolate = (name: string) => {
-    const ids = [...viewports.keys()]
-    const on = ids.some(id => { const i = viewState(id).value.isolated; return i?.length === 1 && i[0] === name })
-    for (const id of ids) patchView(id, { isolated: on ? null : [name] })
+  const isolated = (names: string[]) => [...viewports.keys()].some(id => viewState(id).value.isolated?.join() === names.join())
+  const isolate = (names: string[]) => {
+    const on = isolated(names)
+    for (const id of viewports.keys()) patchView(id, { isolated: on ? null : names })
+  }
+  const setHidden = (names: string[], hide: boolean) => { for (const n of names) setPartHidden(n, hide) }
+  // solo: hide everything else; again shows all
+  const soloed = (names: string[]) => all.every(n => hiddenParts.value.has(n) !== names.includes(n))
+  const solo = (names: string[]) => {
+    const on = soloed(names)
+    setHidden(names, false)
+    setHidden(all.filter(n => !names.includes(n)), !on)
+  }
+  const shows = (row: PartRow): boolean =>
+    (!!row.part && (!kind || row.part.kind === kind) && (!needle || row.path.toLowerCase().includes(needle))) || row.kids.some(shows)
+  // a function, not a component: one defined in here would remount its subtree on every render
+  const Row = (row: PartRow, depth: number): preact.JSX.Element => {
+    const p = row.part, names = partsUnder(row)
+    const hidden = names.every(n => hiddenParts.value.has(n)), isClosed = closed.has(row.path), isOpen = open.has(row.path)
+    const mine = checks.filter(c => c.parts.includes(row.path)), bad = mine.filter(c => !c.pass)
+    const leaf = row.path.slice(row.path.lastIndexOf('/') + 1)
+    const color = typeof p?.color === 'string' ? p.color : p?.material ? FINISHES[p.material].color : p ? '#9aa3ad' : 'transparent'
+    const toggle = (set: Set<string>, f: (s: Set<string>) => void) => { const n = new Set(set); n.has(row.path) ? n.delete(row.path) : n.add(row.path); f(n) }
+    return (
+      <div key={row.path}>
+        <div class="row outliner-row" role="treeitem" aria-expanded={row.kids.length ? !isClosed : undefined} style={{ paddingLeft: depth * 14 + 4 }}>
+          <span class="caret" onClick={() => row.kids.length ? toggle(closed, setClosed) : toggle(open, setOpen)}>{(row.kids.length ? !isClosed : isOpen) ? '▾' : '▸'}</span>
+          <span class="swatch" style={{ background: color }} />
+          <span class={`mono grow ${hidden ? 'dim' : ''}`} title={`${row.path}: click to highlight, double-click to frame`}
+            onClick={() => { highlight.value = names.flatMap(n => partInstances(r.tree, n)) }}
+            onDblClick={() => { for (const v of viewports.values()) v.frameParts(names) }}>{leaf}</span>
+          {p && p.count > 1 && <span class="dim small">×{p.count}</span>}
+          {mine.length > 0 && <span class={`small ${bad.length ? 'bad' : 'ok'}`} title={mine.map(c => `${c.pass ? '✓' : '✗'} ${c.label}`).join('\n')}>{bad.length ? `✗${bad.length}` : `✓${mine.length}`}</span>}
+          {p && <span class="dim small">{(p.volume / 1000).toFixed(2)} cm³</span>}
+          <button class="icon" title="solo: hide every other part (again: show all)" aria-label={`solo ${row.path}`} aria-pressed={soloed(names)} onClick={() => { solo(names); track('outliner:solo') }}>◉</button>
+          <button class="icon" title="local view: show only this (/)" aria-label={`isolate ${row.path}`} aria-pressed={isolated(names)} onClick={() => isolate(names)}>◎</button>
+          <button class={`icon ${hidden ? 'off' : ''}`} title={hidden ? 'show' : 'hide (H)'} aria-label={`show ${row.path}`} aria-pressed={!hidden}
+            onClick={() => { setHidden(names, !hidden); track('outliner:visibility') }}>{hidden ? '◌' : '👁'}</button>
+        </div>
+        {!isClosed && row.kids.filter(shows).map(k => Row(k, depth + 1))}
+        {isOpen && partInstances(r.tree, row.path).map((id, i, all) => { const n = findNodeById(r.tree, id); return n && <InstanceRow key={id} n={n} depth={depth + 1} sel={new Set(highlight.value)} open={new Set()} tag={all.length > 1 ? `[${i}]` : undefined} /> })}
+      </div>
+    )
   }
   return (
     <div class="outliner">
-      <input class="outliner-search" placeholder="filter…" aria-label="filter parts" value={q} onInput={e => setQ((e.target as HTMLInputElement).value)} />
-      <div class="tree" role="tree">
-        {r.parts.filter(p => !needle || p.name.toLowerCase().includes(needle)).map(p => {
-          const hidden = hiddenParts.value.has(p.name), isOpen = open.has(p.name)
-          return (
-            <div key={p.name}>
-              <div class="row outliner-row" role="treeitem" aria-expanded={isOpen}>
-                <span class="caret" onClick={() => { const n = new Set(open); isOpen ? n.delete(p.name) : n.add(p.name); setOpen(n) }}>{isOpen ? '▾' : '▸'}</span>
-                <span class="swatch" style={{ background: typeof p.color === 'string' ? p.color : p.material ? FINISHES[p.material].color : '#9aa3ad' }} />
-                <span class="mono grow">{p.name}</span>
-                <span class="dim small">{(p.volume / 1000).toFixed(2)} cm³</span>
-                <button class="icon" title="local view: show only this part (/)" aria-label={`isolate ${p.name}`} onClick={() => isolate(p.name)}>◎</button>
-                <button class={`icon ${hidden ? 'off' : ''}`} title={hidden ? 'show' : 'hide (H)'} aria-label={`${hidden ? 'show' : 'hide'} ${p.name}`} aria-pressed={!hidden}
-                  onClick={() => { setPartHidden(p.name, !hidden); track('outliner:visibility') }}>{hidden ? '◌' : '👁'}</button>
-              </div>
-              {isOpen && of(p.name).map(n => <InstanceRow key={n.id} n={n} depth={1} sel={new Set(highlight.value)} open={new Set()} />)}
-            </div>
-          )
-        })}
+      <div class="outliner-search">
+        <input placeholder="filter…" aria-label="filter parts" value={q} onInput={e => setQ((e.target as HTMLInputElement).value)} />
+        <select value={kind} aria-label="part kind" onChange={e => setKind((e.target as HTMLSelectElement).value)}>
+          {KINDS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+        </select>
       </div>
+      <div class="tree" role="tree">{partRows(r.parts).filter(shows).map(row => Row(row, 0))}</div>
       {r.ghosts.length > 0 && <div class="dim small outliner-note">{r.ghosts.length} ghost{r.ghosts.length > 1 ? 's' : ''} (% / #): toggle them under Overlays.</div>}
     </div>
   )
@@ -1128,7 +1206,8 @@ function Instances() {
   return <div class="tree">{tree.children.map(c => <InstanceRow key={c.id} n={c} depth={0} sel={sel} open={open} />)}</div>
 }
 
-function InstanceRow({ n, depth, sel, open }: { n: TreeNode; depth: number; sel: Set<number>; open: Set<number> }) {
+/** tag: the instance's index among its part's repeats ("head/M3x8 SHCS[0]"), in the Outliner */
+function InstanceRow({ n, depth, sel, open, tag }: { n: TreeNode; depth: number; sel: Set<number>; open: Set<number>; tag?: string }) {
   const [expanded, setExpanded] = useState<boolean | null>(null)
   const isOpen = expanded ?? (depth < 1 || open.has(n.id))
   const site = n.site && n.site.file === active.value ? `L${lineOf(n.site.file, n.site.start)}` : n.site ? `${n.site.file.split('/').pop()}:${lineOf(n.site.file, n.site.start)}` : ''
@@ -1136,6 +1215,7 @@ function InstanceRow({ n, depth, sel, open }: { n: TreeNode; depth: number; sel:
     <div>
       <div class={`row ${sel.has(n.id) ? 'sel' : ''} ${n.mod ? 'mod' : ''}`} style={{ paddingLeft: depth * 14 + 4 }} onClick={() => selectInstance(n.id)} {...pressable(() => selectInstance(n.id))}>
         <span class="caret" onClick={e => { e.stopPropagation(); setExpanded(!isOpen) }}>{n.children.length ? (isOpen ? '▾' : '▸') : ' '}</span>
+        {tag && <span class="dim mono">{tag}</span>}
         <span class="mono">{n.mod}{n.label}</span>
         <span class="dim">{site}</span>
         <span class="dim right">{fmtBox(n.bbox)}</span>
@@ -1220,16 +1300,29 @@ function AstRow({ it, depth }: { it: AstItem; depth: number }) {
 function Params() {
   const src = text.value
   const file = active.value ?? ''
-  const params = useMemo(() => extractParams(parsed(src, file).stmts, src), [src, file])
-  if (!params.length) return null
-  const groups = [...new Set(params.map(p => p.group))]
+  void result.value // an included file's edit (here or on disk) re-runs the model: re-read it then
+  const stmts = useMemo(() => parsed(src, file).stmts, [src, file])
+  const params = useMemo(() => extractParams(stmts, src), [stmts, src])
+  // included files' parameters (zyn_node.scad's can size lives in dims.scad), each under its file name
+  const included = includedParams(stmts, file, fileText)
+  if (!params.length && !included.length) return null
+  const grouped = (ps: Param[]) => {
+    const groups = [...new Set(ps.map(p => p.group))]
+    return groups.map(g => (
+      <div key={g}>
+        {groups.length > 1 && <div class="dir">{g}</div>}
+        {ps.filter(p => p.group === g).map(p => <ParamRow key={p.name} p={p} />)}
+      </div>
+    ))
+  }
   return (
     <div class="params">
       <h3>Parameters</h3>
-      {groups.map(g => (
-        <div key={g}>
-          {groups.length > 1 && <div class="dir">{g}</div>}
-          {params.filter(p => p.group === g).map(p => <ParamRow key={p.name} p={p} />)}
+      {grouped(params)}
+      {included.map(inc => (
+        <div key={inc.file}>
+          <h3 title={`${inc.file}: edits are saved there`}>{inc.file.split('/').pop()}</h3>
+          {grouped(inc.params)}
         </div>
       ))}
     </div>
@@ -1237,7 +1330,7 @@ function Params() {
 }
 
 function ParamRow({ p }: { p: Param }) {
-  const set = (v: Param['value']) => editor.replace(p.span, formatParam(v))
+  const set = (v: Param['value']) => p.span.file === active.value ? editor.replace(p.span, formatParam(v)) : void setIncludedParam(p.span.file, p.name, v)
   const val = p.value
   let control
   if (p.options) {
@@ -1295,11 +1388,11 @@ function PartsPanel() {
                 hiddenParts.value = next
                 for (const v of viewports.values()) v.setHidden(p.name, !show)
               }} /></td>
-              <td class="mono">{p.name}</td>
+              <td class="mono">{p.name}{p.count > 1 && <span class="dim"> ×{p.count}</span>}</td>
               <td>{fmtBox(p.bbox)}</td>
               <td>{(p.volume / 1000).toFixed(2)} cm³</td>
               <td class={p.bodies > 1 ? 'bad' : ''}>{p.bodies}</td>
-              <td><button onClick={() => exportPart(p.name)}>Export STL</button></td>
+              <td>{p.kind === 'printed' ? <button aria-label={`export ${p.name} STL`} onClick={() => exportPart(p.name)}>Export STL</button> : <span class="dim" title="bought: listed in the BOM, never exported">{p.kind}</span>}</td>
             </tr>
           ))}
         </tbody>
@@ -1348,6 +1441,7 @@ defineArea('chat', { label: 'Chat', icon: '✦', single: true, render: () => <Ch
 defineArea('voice', { label: 'Voice', icon: '◉', single: true, render: () => <VoiceArea />, header: () => <VoiceHeader /> })
 defineArea('analysis', { label: 'Analysis', icon: '∿', render: () => <AnalysisPanel /> })
 defineArea('outliner', { label: 'Outliner', icon: '☷', render: () => <Outliner /> })
+defineArea('bom', { label: 'BOM', icon: '≡', render: () => <BomArea /> })
 defineArea('usage', { label: 'Usage', icon: '◷', render: () => <div class="tab-body"><UsageArea /></div> })
 defineArea('performance', { label: 'Performance', icon: '⏱', render: () => <div class="tab-body"><PerformanceArea /></div> })
 defineArea('spend', { label: 'LLM Spend', icon: '$', render: () => <div class="tab-body"><SpendArea /></div> })

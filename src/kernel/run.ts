@@ -5,19 +5,48 @@ import type { Diag, Span } from '../lang/ast'
 import { EvalError, Evaluator, type Node } from '../lang/eval'
 import * as M from '../lang/matrix'
 import { cmp, eq, fmt, truthy, type Value } from '../lang/values'
+import { FINISHES } from '../analysis/materials'
+import { massProperties } from '../analysis/mesh'
+import { analysisMaterial, idOf, massCentre, massOf, type Masses } from '../analysis/bom'
+import type { BomPart } from '../electronics/checks'
 import { type Kernel, type Reg, triangles } from './geometry'
 
 export type TreeNode = {
   id: number; op: string; label: string; site: Span | null; mod: string
   /** render finish id, on material() and part(.., material) nodes */
   color?: unknown; material?: string; bbox: [number[], number[]] | null; children: TreeNode[]
+  /** on part() and vitamin() nodes: the part's path */
+  part?: string
 }
+/** printed (part()), vitamin (vitamin(): bought, never exported), board (pcb(): a vitamin with a KiCad file) */
+export type PartKind = 'printed' | 'vitamin' | 'board' | (string & {})
 export type PartOut = {
-  /** material: the part's own finish, else its nearest material() ancestor's */
-  name: string; color: unknown; material?: string; positions: Float32Array; tri: Int32Array
+  /** the part's path: enclosing part() names joined with "/", e.g. "head/shell" */
+  name: string
+  /** the enclosing part's path, for a part inside a part() */
+  parent?: string
+  kind: PartKind
+  /** vitamin(id, source = ...) */
+  source?: string
+  /** vitamin(id, mass = g): grams each, over the catalog's mass_g */
+  grams?: number
+  /** instances merged into this part (part() in a for()), each one's assembled world matrix */
+  count: number; transforms: number[][]
+  /** material: the part's own finish, else its nearest material() or part() ancestor's;
+   *  analysis: part(material = "petg") naming an analysis material rather than a finish; infill: part(infill = 0.3) */
+  color: unknown; material?: string; analysis?: string; infill?: number
+  /** a board: its file (a key of the evaluated files), outline area mm², thickness mm and components */
+  board?: { file: string; area: number; thickness: number; parts: BomPart[] }
+  /** assembled pose; `print` holds the print pose only when an at= moves the part */
+  positions: Float32Array; tri: Int32Array
+  print?: { positions: Float32Array; tri: Int32Array }
+  /** bbox: print pose; volume and bodies: all instances, assembled */
   bbox: [number[], number[]] | null; volume: number; bodies: number
+  /** centroid of all instances, assembled pose; null without volume */
+  cog: number[] | null
 }
-export type CheckOut = { label: string; pass: boolean; detail: string; site: Span }
+/** parts: paths of the parts the condition queried */
+export type CheckOut = { label: string; pass: boolean; detail: string; site: Span; parts: string[] }
 export type EvalResult = {
   ok: boolean
   diags: Diag[]
@@ -36,19 +65,30 @@ const box = (m: Manifold): [number[], number[]] | null => {
   return [[...b.min], [...b.max]]
 }
 
-function serialize(n: Node): TreeNode {
-  const color = n.op === 'color' || n.op === 'part' ? n.args.color : undefined
-  const material = n.op === 'material' || n.op === 'part' ? n.args.material : undefined
-  return { id: n.id, op: n.op, label: n.label, site: n.site, mod: n.mod, color, material, bbox: n.bbox ?? null, children: n.children.map(serialize) }
+// a vitamin is drawn as steel, not in the colour or finish of the part it sits in; its own color()s still win.
+// A board is PCB green and not metal (pcb() colours board and parts itself).
+export const VITAMIN = { color: FINISHES.steel.color, material: 'steel' }
+export const BOARD = { color: '#2f6b3a', material: 'plastic' }
+const isPart = (n: Node) => n.op === 'part' || n.op === 'vitamin'
+const look = (n: Node) => (n.args.board ? BOARD : VITAMIN)
+
+function serialize(n: Node, under?: string): TreeNode {
+  const vit = n.op === 'vitamin'
+  const color = n.op === 'color' || n.op === 'part' ? n.args.color : vit ? look(n).color : undefined
+  const material = n.op === 'material' || n.op === 'part' ? n.args.material : vit ? look(n).material : undefined
+  const part = isPart(n) ? (under ? `${under}/${n.args.name}` : n.args.name) : undefined
+  return { id: n.id, op: n.op, label: n.label, site: n.site, mod: n.mod, color, material, bbox: n.bbox ?? null, children: n.children.map(c => serialize(c, part ?? under)), part }
 }
 
 function walk(n: Node, f: (n: Node) => void) { f(n); n.children.forEach(c => walk(c, f)) }
 // background (%) children are not part of the model, so their part()s don't count
-const hasPart = (n: Node): boolean => n.op === 'part' || n.children.some(c => !c.mod.includes('%') && hasPart(c))
+const subParts = (n: Node): boolean => n.children.some(c => !c.mod.includes('%') && hasPart(c))
+const hasPart = (n: Node): boolean => isPart(n) || subParts(n)
 // nodes whose geometry is just the union of their children, so a part() below can be split out
 const PASS = new Set(['group', 'module', 'union', 'color', 'material', 'transform'])
 
-export function evaluate(kernel: Kernel, files: Record<string, string>, entry: string): EvalResult & { nodes: Map<number, Node> } {
+/** masses: catalog mass_g by vitamin or board id, for mass() and cog() in checks (else a board is weighed from its outline, a vitamin not at all) */
+export function evaluate(kernel: Kernel, files: Record<string, string>, entry: string, masses: Masses = {}): EvalResult & { nodes: Map<number, Node> } {
   const t0 = performance.now()
   const ev = new Evaluator(files)
   const root = ev.run(entry)
@@ -64,53 +104,142 @@ export function evaluate(kernel: Kernel, files: Record<string, string>, entry: s
   const nodes = new Map<number, Node>()
   walk(root, n => nodes.set(n.id, n))
 
-  // outputs: a `!` root wins; otherwise part()s (found through union-like nodes), plus everything else as `main`
+  // outputs: a `!` root wins; otherwise part()s (found through union-like nodes), plus everything else as `main`.
+  // A part's geometry is its own node (`whole`), or, around inner part()s, the union of its other children.
+  type Out = Pick<PartOut, 'name' | 'parent' | 'kind' | 'source' | 'grams' | 'color' | 'material' | 'analysis' | 'infill' | 'board'> & { n?: Node; whole?: Node; own: Node[]; ghost?: boolean }
   let forced: Node | null = null
   walk(root, n => { if (!forced && n.mod.includes('!')) forced = n })
-  const outs: { name: string; color: unknown; material?: string; solid: Manifold | null }[] = []
-  if (forced) outs.push({ name: 'main', color: undefined, solid: kernel.worldSolid(forced) })
+  const main: Out = { name: 'main', kind: 'printed', color: undefined, own: [] }
+  const outs: Out[] = []
+  if (forced) main.whole = forced
   else {
-    const parts: { n: Node; material?: string }[] = [], others: Node[] = []
-    const split = (n: Node, material?: string) => {
+    const vitamin = (c: Node, parent?: string): Out => ({
+      name: parent ? `${parent}/${c.args.name}` : c.args.name, parent, kind: c.args.board ? 'board' : 'vitamin',
+      source: c.args.source, grams: c.args.mass, board: c.args.board, analysis: c.args.board ? 'pcb_fr4' : undefined, ...look(c), n: c, own: [],
+    })
+    // a board drawn as a % ghost (% pcb(file), the usual way to place one) is still bought: tracked,
+    // queried and weighed, but drawn by its ghost only. Anywhere under a %, below a part or not.
+    const ghostBoards = (n: Node, under: string | undefined, ghost: boolean) => {
+      if (ghost && n.op === 'vitamin' && n.args.board) return void outs.push({ ...vitamin(n, under), whole: n, ghost: true })
+      const u = isPart(n) ? (under ? `${under}/${n.args.name}` : n.args.name) : under
+      n.children.forEach(c => ghostBoards(c, u, ghost || c.mod.includes('%')))
+    }
+    const split = (n: Node, o: Out, material?: string) => {
       for (const c of n.children) {
-        if (c.mod.includes('%')) continue
-        if (c.op === 'part') parts.push({ n: c, material: c.args.material ?? material })
-        else if (!hasPart(c)) others.push(c)
-        else if (PASS.has(c.op)) split(c, c.op === 'material' ? c.args.material : material)
-        else { ev.warn(`part() inside ${c.op}() is merged into main`, c.site); others.push(c) }
+        if (c.mod.includes('%') || c.op === 'cut') continue
+        if (isPart(c)) {
+          const name = o === main ? c.args.name : `${o.name}/${c.args.name}`, parent = o === main ? undefined : o.name
+          const p: Out = c.op === 'vitamin' ? vitamin(c, parent)
+            : {
+              name, parent, kind: 'printed', color: c.args.color, material: c.args.material ?? material, n: c, own: [],
+              // part("head", material = "petg", infill = 0.3) { part("shell") … }: shell is PETG at 30 % unless it has a finish
+              analysis: c.args.analysis ?? (c.args.material ?? material ? undefined : o.analysis), infill: c.args.infill ?? o.infill,
+            }
+          outs.push(p)
+          if (subParts(c)) split(c, p, p.material)
+          else p.whole = c
+        } else if (!hasPart(c)) o.own.push(c)
+        else if (PASS.has(c.op)) split(c, o, c.op === 'material' ? c.args.material : material)
+        else { ev.warn(`part() inside ${c.op}() is merged into ${o.name}`, c.site); o.own.push(c) }
       }
     }
-    split(root)
-    for (const { n, material } of parts) outs.push({ name: n.args.name, color: n.args.color, material, solid: kernel.worldSolid(n) })
-    if (!parts.length) outs.push({ name: 'main', color: undefined, solid: kernel.worldSolid(root) })
-    else {
-      const rest = others.map(c => kernel.worldSolid(c)).filter((m): m is Manifold => !!m)
-      if (rest.length) {
-        outs.push({ name: 'main', color: undefined, solid: kernel.w.Manifold.union(rest) })
-        rest.forEach(m => m.delete())
-      }
-    }
+    split(root, main)
+    if (!outs.length) main.whole = root // ghost boards don't count: main stays the whole model
+    ghostBoards(root, undefined, false)
   }
+  if (main.whole || main.own.length) outs.push(main)
 
-  // same-named outputs (part() in a for(), or repeated) are one part: export writes a file per name
-  const named = new Map<string, { color: unknown; material?: string; solids: Manifold[] }>()
-  for (const o of outs) if (o.solid) {
-    const g = named.get(o.name)
-    if (g) g.solids.push(o.solid)
-    else named.set(o.name, { color: o.color, material: o.material, solids: [o.solid] })
+  // cut_into(name) cutters, unioned by the part they cut (assembled pose); one under a % cuts nothing
+  const names = [...new Set(outs.map(o => o.name))]
+  const cutters = new Map<string, Manifold[]>()
+  const findCuts = (n: Node) => {
+    if (n.mod.includes('%')) return
+    if (n.op !== 'cut') return n.children.forEach(findCuts)
+    const into = n.args.into as string, hits = names.includes(into) ? [into] : names.filter(k => k.endsWith(`/${into}`))
+    if (hits.length !== 1) return ev.warn(`cut_into(${fmt(into)}): ${hits.length ? `ambiguous (${hits.join(', ')})` : 'no part by that name'}`, n.site)
+    cutters.set(hits[0], [...(cutters.get(hits[0]) ?? []), ...n.children.map(c => kernel.worldSolid(c)).filter((m): m is Manifold => !!m)])
   }
-  const solids = new Map<string, Manifold>()
+  if (!forced) findCuts(root)
+  const cuts = new Map<string, Manifold>()
+  for (const [k, ms] of cutters) { cuts.set(k, kernel.w.Manifold.union(ms)); ms.forEach(m => m.delete()) }
+
+  // magnet(d, h, pole) calls (parts/magnets.scad) by part: where each sits and which way its N face points, assembled
+  const magnets: Magnet[] = []
+  const findMagnets = (n: Node, part: string) => {
+    if (n.mod.includes('%')) return
+    if (n.op === 'module' && n.label.startsWith('magnet(')) {
+      const w = n.world ?? M.I4, k = (/"S"/.test(n.label) ? -1 : 1) / Math.hypot(w[8], w[9], w[10])
+      magnets.push({ part, at: M.apply(w, [0, 0, 0]), n: [w[8] * k, w[9] * k, w[10] * k] })
+    }
+    n.children.forEach(c => findMagnets(c, part))
+  }
+  for (const o of outs) for (const n of o.whole ? [o.whole] : o.own) findMagnets(n, o.name)
+
+  const solidOf = (o: Out, print: boolean): Manifold | null => {
+    if (o.whole) return kernel.worldSolid(o.whole, print)
+    const ms = o.own.map(c => kernel.worldSolid(c, print)).filter((m): m is Manifold => !!m)
+    if (!ms.length) return null
+    const u = kernel.w.Manifold.union(ms)
+    ms.forEach(m => m.delete())
+    return u
+  }
+  // same-named outputs (part() in a for(), or repeated) are one part: export writes a file per name
+  // ponytail: a board both ghosted and placed under one path draws all its instances solid (the ghost one twice)
+  // printed and bought stay apart under one name: a bought body is never exported, a printed one always is
+  const named = new Map<string, { o: Out; ghost: boolean; asm: Manifold[]; prn: Manifold[]; transforms: number[][] }>()
+  for (const o of outs) {
+    let asm = solidOf(o, false)
+    if (!asm && o.kind === 'printed') continue // a vitamin without a body is still bought
+    const bought = o.kind !== 'printed', key = `${bought}:${o.name}`
+    let g = named.get(key)
+    if (!g) {
+      if (named.has(`${!bought}:${o.name}`)) ev.warn(`part ${fmt(o.name)} is both printed and bought: queries see the first`, o.n?.site ?? null)
+      named.set(key, (g = { o, ghost: true, asm: [], prn: [], transforms: [] }))
+    }
+    g.ghost &&= !!o.ghost
+    g.transforms.push([...(o.n?.world ?? M.I4)])
+    if (!asm) continue
+    const moved = (o.whole ? [o.whole] : o.own).some(c => c.print !== c.world)
+    let prn = (moved && solidOf(o, true)) || asm
+    const cut = !o.ghost && cuts.get(o.name)
+    if (cut && prn !== asm) {
+      // the cutters sit in the assembly: move them to a part placed by at=, cut it in print pose (what export
+      // writes), and move that into the assembly, so both poses keep one triangle order (heatmaps index one by the other)
+      const P = M.mul(o.n!.print!, M.invert(o.n!.world!)), cp = cut.transform(P as any), p = prn.subtract(cp)
+      cp.delete(); prn.delete(); asm.delete()
+      prn = p; asm = p.transform(M.invert(P) as any)
+    } else if (cut) { const a = asm.subtract(cut); asm.delete(); asm = prn = a }
+    g.asm.push(asm); g.prn.push(prn)
+  }
+  const solids = new Map<string, Manifold>(), prints = new Map<string, Manifold>()
   const partsOut: PartOut[] = []
   let tris = 0
-  for (const [name, g] of named) {
-    const solid = g.solids.length === 1 ? g.solids[0] : kernel.w.Manifold.union(g.solids)
-    if (g.solids.length > 1) g.solids.forEach(m => m.delete())
-    solids.set(name, solid)
-    const { positions, tri } = triangles(solid, reg)
+  const extra: Manifold[] = []
+  for (const { o, ghost, asm: as, prn: ps, transforms } of named.values()) {
+    const { name, parent, kind, source, grams, color, material, analysis, infill, board } = o
+    const meta = { name, parent, kind, source, grams, count: transforms.length, transforms, color, material, analysis, infill, board }
+    if (!as.length) {
+      partsOut.push({ ...meta, positions: new Float32Array(0), tri: new Int32Array(0), bbox: null, volume: 0, bodies: 0, cog: null })
+      continue
+    }
+    // print pose first: its solids may be the assembled ones, which the assembled union frees
+    const same = ps.every((m, i) => m === as[i])
+    const prn = same ? null : ps.length === 1 ? ps[0] : kernel.w.Manifold.union(ps)
+    if (prn && ps.length > 1) ps.forEach((m, i) => m !== as[i] && m.delete())
+    const asm = as.length === 1 ? as[0] : kernel.w.Manifold.union(as)
+    if (as.length > 1) as.forEach(m => m.delete())
+    if (solids.has(name)) extra.push(asm, ...(prn ? [prn] : []))
+    else { solids.set(name, asm); if (prn) prints.set(name, prn) }
+    let { positions, tri } = triangles(asm, ghost ? [] : reg)
+    // volume and bodies from the assembly: print pose drops at=, so repeats placed by it would coincide
+    const volume = asm.volume(), cog = volume > 0 ? massProperties(positions, 1).centre : null
+    if (ghost) { positions = new Float32Array(0); tri = new Int32Array(0) } // the ghost draws it
     tris += tri.length
-    const pieces = solid.decompose()
-    partsOut.push({ name, color: g.color, material: g.material, positions, tri, bbox: box(solid), volume: solid.volume(), bodies: pieces.length })
-    pieces.forEach(p => p.delete())
+    const pieces = asm.decompose()
+    partsOut.push({
+      ...meta, positions, tri, print: prn && !ghost ? triangles(prn, reg, true) : undefined, bbox: box(prn ?? asm), volume, bodies: pieces.length, cog,
+    })
+    pieces.forEach(x => x.delete())
   }
 
   const ghosts: EvalResult['ghosts'] = []
@@ -125,9 +254,12 @@ export function evaluate(kernel: Kernel, files: Record<string, string>, entry: s
     s.delete()
   })
 
-  const checks = runChecks(ev, solids)
+  cuts.forEach(m => m.delete())
+  const checks = runChecks(ev, solids, prints, partsOut, masses, magnets)
   const geomMs = performance.now() - t0 - evalMs
   solids.forEach(m => m.delete())
+  prints.forEach(m => m.delete())
+  extra.forEach(m => m.delete())
   kernel.sweep()
 
   return {
@@ -143,22 +275,86 @@ export function evaluate(kernel: Kernel, files: Record<string, string>, entry: s
   }
 }
 
-/** check() conditions run after geometry exists, with the part query functions enabled. */
-function runChecks(ev: Evaluator, solids: Map<string, Manifold>): CheckOut[] {
-  const part = (v: Value, span: Span) => {
-    const m = typeof v === 'string' ? solids.get(v) : undefined
-    if (!m) throw new EvalError(`no part named ${fmt(v)} (parts: ${[...solids.keys()].join(', ') || 'none'})`, span)
-    return m
+type Magnet = { part: string; at: number[]; n: number[] }
+
+/** interference() ignores intersections below this, mm³: parts that only touch */
+export const INTERFERENCE_TOL = 0.001
+
+/** check() conditions run after geometry exists, with the part query functions enabled. Per-part
+ *  bbox() and size() see the print pose; volume(), bodies() and ones comparing parts (and mass/cog) see
+ *  the assembled pose, where repeats placed by at= don't coincide. A name is a
+ *  part's path or, when unique, its last segments ("lid" for "box/lid").
+ *  mass(name?) g and cog(name?) [x, y, z]: the whole model, or a part with everything under it; printed
+ *  parts by volume × density × infill, vitamins and boards by vitamin(mass =) or `masses` (catalog mass_g);
+ *  a vitamin with neither is left out (unweighed).
+ *  interference(a?, b?): [[a, b, mm³], …], every pair of parts (or those with a, or a and b) whose
+ *  solids intersect by more than INTERFERENCE_TOL; [] when nothing collides.
+ *  magnets_attract(a, b): each magnet() in a (with everything under it) meets the nearest one in b;
+ *  true when every such pair attracts, i.e. both point their N faces the same way (N meets S). */
+function runChecks(ev: Evaluator, solids: Map<string, Manifold>, prints: Map<string, Manifold>, parts: PartOut[], masses: Masses, magnets: Magnet[]): CheckOut[] {
+  let used = new Set<string>()
+  const find = (names: string[], v: Value, span: Span) => {
+    if (typeof v === 'string') {
+      const hits = names.includes(v) ? [v] : names.filter(k => k.endsWith(`/${v}`))
+      if (hits.length > 1) throw new EvalError(`part name ${fmt(v)} is ambiguous (${hits.join(', ')})`, span)
+      if (hits.length) { used.add(hits[0]); return hits[0] }
+    }
+    throw new EvalError(`no part named ${fmt(v)} (parts: ${names.join(', ') || 'none'})`, span)
+  }
+  const path = (v: Value, span: Span) => find([...solids.keys()], v, span)
+  const asm = (v: Value, s: Span) => solids.get(path(v, s))!
+  const part = (v: Value, s: Span) => { const p = path(v, s); return prints.get(p) ?? solids.get(p)! }
+  // a sub-assembly ("head") weighs everything under it, even without geometry of its own
+  const assemblies = [...new Set(parts.flatMap(p => p.name.split('/').map((_, i, a) => a.slice(0, i + 1).join('/'))))]
+  const grams = (p: PartOut) => massOf(p, analysisMaterial(p), masses[idOf(p)])
+  const under = (args: Value[], s: Span) => {
+    if (!args.length) return massCentre(parts, grams)
+    const at = find(assemblies, args[0], s)
+    return massCentre(parts.filter(p => p.name === at || p.name.startsWith(`${at}/`)), grams)
+  }
+  const magnetsIn = (v: Value, s: Span) => {
+    const at = find(assemblies, v, s), ms = magnets.filter(m => m.part === at || m.part.startsWith(`${at}/`))
+    if (!ms.length) throw new EvalError(`no magnet() in ${fmt(v)}`, s)
+    return ms
   }
   ev.queries = {
     bbox: ([a], s) => box(part(a, s)) ?? undefined,
     size: ([a], s) => { const b = box(part(a, s)); return b ? [0, 1, 2].map(i => b[1][i] - b[0][i]) : undefined },
-    volume: ([a], s) => part(a, s).volume(),
-    bodies: ([a], s) => { const d = part(a, s).decompose(); const n = d.length; d.forEach(x => x.delete()); return n },
-    gap: ([a, b], s) => gap(part(a, s), part(b, s)),
-    overlap: ([a, b], s) => { const i = part(a, s).intersect(part(b, s)); const v = i.volume(); i.delete(); return v },
+    // the same in either pose, but repeats placed by at= coincide in print pose
+    volume: ([a], s) => asm(a, s).volume(),
+    bodies: ([a], s) => { const d = asm(a, s).decompose(); const n = d.length; d.forEach(x => x.delete()); return n },
+    gap: ([a, b], s) => gap(asm(a, s), asm(b, s)),
+    overlap: ([a, b], s) => { const i = asm(a, s).intersect(asm(b, s)); const v = i.volume(); i.delete(); return v },
+    magnets_attract: ([a, b], s) => {
+      const A = magnetsIn(a, s), B = magnetsIn(b, s)
+      const d = (p: number[], q: number[]) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2])
+      return A.every(m => {
+        const o = B.reduce((x, y) => (d(m.at, y.at) < d(m.at, x.at) ? y : x))
+        return m.n[0] * o.n[0] + m.n[1] * o.n[1] + m.n[2] * o.n[2] > 0
+      })
+    },
+    mass: (args, s) => under(args, s).mass,
+    cog: (args, s) => under(args, s).cog ?? undefined,
+    interference: (args, s) => {
+      const [a, b] = args.slice(0, 2).map(v => path(v, s))
+      // ponytail: every pair, bbox-culled; a model with hundreds of parts wants a sweep over sorted boxes
+      const names = [...solids.keys()], out: Value[] = []
+      for (let i = 0; i < names.length; i++) for (let j = i + 1; j < names.length; j++) {
+        const x = names[i], y = names[j]
+        if (a && x !== a && y !== a) continue
+        if (b && x !== b && y !== b) continue
+        const p = solids.get(x)!, q = solids.get(y)!, P = p.boundingBox(), Q = q.boundingBox()
+        if ([0, 1, 2].some(k => P.min[k] >= Q.max[k] || Q.min[k] >= P.max[k])) continue
+        const c = p.intersect(q), v = c.volume()
+        c.delete()
+        if (v > INTERFERENCE_TOL) out.push([x, y, v])
+      }
+      return out
+    },
   }
   return ev.checks.map(c => {
+    used = new Set()
+    const done = (o: Omit<CheckOut, 'parts'>) => ({ ...o, parts: [...used] })
     try {
       const e = c.cond
       let pass: boolean, detail = ''
@@ -168,9 +364,9 @@ function runChecks(ev: Evaluator, solids: Map<string, Manifold>): CheckOut[] {
         pass = truthy(e.op === '==' ? eq(l, r) : e.op === '!=' ? !eq(l, r) : cmp(e.op, l, r))
         detail = `${ev.source(e.left.span)} = ${fmt(l)}${pass ? '' : `, want ${e.op} ${fmt(r)}`}`
       } else pass = truthy(ev.expr(e, c.scope))
-      return { label: c.label, pass, detail, site: c.site }
+      return done({ label: c.label, pass, detail, site: c.site })
     } catch (e) {
-      return { label: c.label, pass: false, detail: (e as Error).message, site: c.site }
+      return done({ label: c.label, pass: false, detail: (e as Error).message, site: c.site })
     }
   })
 }

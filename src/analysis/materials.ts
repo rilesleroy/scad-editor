@@ -60,6 +60,7 @@ const fin = (id: string, label: string, color: string, roughness: number, metaln
 export const FINISHES: Record<string, Finish> = Object.fromEntries([
   fin('aluminium', 'Aluminium', '#c9ccd1', 0.3, 1, 1, 0, 'aluminium_6061', 'bare machined or bead-blasted; heatsinks, brackets'),
   fin('brass', 'Brass', '#c8a24a', 0.25, 1, 1, 0, 'brass', 'inserts, contacts, turned fittings'),
+  fin('steel', 'Steel', '#a3a7ad', 0.35, 1, 1, 0, 'steel_304', 'screws, nuts, shafts; bought parts (vitamin()) default to it'),
   fin('plastic', 'Plastic', '#d4d1cb', 0.45, 0, 1, 0.15, 'petg', 'printed or moulded PETG/ABS; give it a colour'),
   // printed PLA is satin: smoother than rubber, so black keeps highlights that show its shape (same albedo floor as rubber)
   fin('pla_black', 'PLA black', '#303033', 0.4, 0, 1, 0.1, 'pla', 'printed PLA; softens ~55 °C'),
@@ -85,6 +86,9 @@ const RULES: [RegExp, string][] = [
 ]
 // a board named after a star LED ("star_pcb") is the LED's aluminium-core board
 const METAL_CORE = /star|mcpcb/
+
+/** Printed plastics (filament), as opposed to metals, boards and gels. */
+export const printable = (id: string) => !!MATERIALS[id] && MATERIALS[id].density < 2 && !['fr4', 'pcb_fr4', 'silicone_gel'].includes(id)
 
 /** Best-guess material id from a part name; PETG when nothing matches. */
 export function guessMaterial(partName: string): string {

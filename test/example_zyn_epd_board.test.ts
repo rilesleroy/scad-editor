@@ -22,7 +22,7 @@ test('board parses, 26 x 12 x 0.8, the size zyn_node.scad leaves for it', () => 
   expect(board.thickness).toBe(0.8)
   expect(board.size[0]).toBeCloseTo(26, 3)
   expect(board.size[1]).toBeCloseTo(12, 3)
-  expect(read('zyn_node.scad')).toMatch(/boost_board = \[26, 12, 3\]/)
+  expect(read('dims.scad')).toMatch(/boost_board = \[26, 12, 3\]/)
   // nothing taller than the pocket's 3 mm
   for (const c of board.components) expect(c.height, c.ref).toBeLessThanOrEqual(3)
 })
