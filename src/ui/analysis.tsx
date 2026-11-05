@@ -3,7 +3,8 @@
 // analysis worker; colour maps are painted onto every 3D view through `heatmap`.
 import { effect, signal } from '@preact/signals'
 import { useMemo, useState } from 'preact/hooks'
-import { FINISHES, MATERIALS, guessMaterial } from '../analysis/materials'
+import { MATERIALS, guessMaterial, printable } from '../analysis/materials'
+import { analysisMaterial } from '../analysis/bom'
 import { massProperties, overhangs, sectionArea, surfaceArea, type Vec3 } from '../analysis/mesh'
 import { printEstimate } from '../analysis/print'
 import { boxTemps } from '../analysis/thermal'
@@ -22,16 +23,16 @@ export const heatmap = signal<Heatmap | null>(null)
 const load = <T,>(k: string, d: T): T => { try { const v = localStorage.getItem(k); return v ? { ...d, ...JSON.parse(v) } : d } catch { return d } }
 const keep = (k: string, v: unknown) => { try { localStorage.setItem(k, JSON.stringify(v)) } catch { /* private mode */ } }
 
-/** Material per part name, remembered per file. Unpicked: the code's finish (material("brass")), else a guess from the name. */
+/** Material per part name, remembered per file. Unpicked: the code's (part(material = "petg"), a finish's), else a guess from the name. */
 export const materials = signal<Record<string, string>>({})
 let materialsFile: string | null = null
-function materialOf(name: string) {
+export function materialOf(name: string) {
   if (materialsFile !== active.value) {
     materialsFile = active.value
     materials.value = load(`scad.materials:${materialsFile}`, {})
   }
-  const coded = shown.value?.result.parts.find(p => p.name === name)?.material
-  return materials.value[name] ?? (coded && FINISHES[coded]?.analysis) ?? guessMaterial(name)
+  const p = shown.value?.result.parts.find(p => p.name === name)
+  return materials.value[name] ?? (p ? analysisMaterial(p) : guessMaterial(name))
 }
 function setMaterial(name: string, id: string) {
   materials.value = { ...materials.value, [name]: id }
@@ -148,22 +149,24 @@ function MaterialSelect({ name }: { name: string }) {
 const f1 = (x: number) => (Number.isFinite(x) ? x.toFixed(1) : '–')
 const f2 = (x: number) => (Number.isFinite(x) ? x.toFixed(2) : '–')
 const vec = (v: Vec3) => v.map(x => x.toFixed(1)).join(', ')
-const plastic = (id: string) => MATERIALS[id] && MATERIALS[id].density < 2 && !['fr4', 'pcb_fr4', 'silicone_gel'].includes(id)
 
 // --- properties ---------------------------------------------------------------------------------
 
 type PrintSettings = { infill: number; walls: number; layer: number }
 
+// bought parts (vitamins, boards) aren't printed or made of the picked material: the BOM weighs them
+const usePrinted = () => { const all = shown.value!.result.parts; return useMemo(() => all.filter(p => p.kind === 'printed'), [all]) }
+
 function Properties() {
-  const parts = shown.value!.result.parts
+  const parts = usePrinted()
   const [ps, setPs] = useState<PrintSettings>(() => load('scad.print', { infill: 0.2, walls: 3, layer: 0.2 }))
   const set = (patch: Partial<PrintSettings>) => { const n = { ...ps, ...patch }; setPs(n); keep('scad.print', n) }
   void materials.value // re-render on material changes
-  const rows = useMemo(() => parts.map(p => {
+  const rows = useMemo(() => parts.filter(p => p.positions.length).map(p => {
     const mat = materialOf(p.name)
     const mp = massProperties(p.positions, MATERIALS[mat]?.density ?? 1)
     const area = surfaceArea(p.positions)
-    const est = plastic(mat) ? printEstimate(mp.volume, area, { densityGPerCm3: MATERIALS[mat].density, infill: ps.infill, walls: ps.walls, layer: ps.layer }) : null
+    const est = printable(mat) ? printEstimate(mp.volume, area, { densityGPerCm3: MATERIALS[mat].density, infill: ps.infill, walls: ps.walls, layer: ps.layer }) : null
     return { name: p.name, mat, mp, area, est }
   }), [parts, materials.value, ps])
   const mass = rows.reduce((s, r) => s + r.mp.mass, 0)
@@ -226,7 +229,7 @@ function Properties() {
 // --- printability --------------------------------------------------------------------------------
 
 function Printability() {
-  const parts = shown.value!.result.parts
+  const parts = usePrinted()
   const [angle, setAngle] = useState(45)
   const [thin, setThin] = useState(1.2)
   const [busyT, setBusyT] = useState(false)
@@ -235,7 +238,8 @@ function Printability() {
   const thick = measured && sameBodies(measured.of, parts) ? measured : null
   // a wall thinner than a voxel has no measurable thickness, only an upper bound
   const mm = (x: number) => (thick && x < thick.cell ? `< ${f2(thick.cell)}` : f2(x))
-  const over = useMemo(() => parts.map(p => ({ name: p.name, ...overhangs(p.positions, angle) })), [parts, angle])
+  // overhangs are a printability check: measured in print pose
+  const over = useMemo(() => parts.map(p => ({ name: p.name, ...overhangs((p.print ?? p).positions, angle) })), [parts, angle])
 
   const showOverhangs = () => {
     track('analysis:overhangs')
@@ -255,7 +259,7 @@ function Printability() {
     try {
       const res = await run<ThicknessJobResult>({ type: 'thickness', parts: parts.map(p => ({ name: p.name, positions: p.positions })) })
       const now = shown.value?.result
-      if (!now || !sameBodies(now.parts, parts)) return flash('the model changed while measuring: measure again')
+      if (!now || !sameBodies(now.parts.filter(p => p.kind === 'printed'), parts)) return flash('the model changed while measuring: measure again')
       setThick({ ...res, of: parts })
       const colors = new Map<string, Float32Array>()
       res.parts.forEach((t, i) => colors.set(parts[i].name, paint(t.thickness, 0, thin * 3, THICK)))
@@ -410,7 +414,8 @@ function Thermal() {
   const ghosts = setup.ghosts ? r.ghosts.filter(g => g.mod === '%').map((g, i) => ({
     name: `${g.label.split('(')[0]} (ghost ${i + 1})`, positions: g.positions,
   })) : []
-  const bodies = [...r.parts.map(p => ({ name: p.name, positions: p.positions })), ...ghosts]
+  const solid = r.parts.filter(p => p.positions.length)
+  const bodies = [...solid.map(p => ({ name: p.name, positions: p.positions })), ...ghosts]
   const names = bodies.map(b => b.name)
   const nodes = useMemo(() => instances(r.tree), [r.tree])
   const selKey = highlight.value.length ? [...nodes].find(([, n]) => n.id === highlight.value[0])?.[0] : undefined
@@ -458,7 +463,7 @@ function Thermal() {
       const now = shown.value?.result
       if (now !== r && !(now && sameGeometry(now, r))) return setError('The model changed during the run: run it again.')
       const board = rows.flatMap(p => (p.boxes.length ? [{ ref: p.ref, boxes: p.boxes, watts: heated.includes(p) ? p.watts : 0 }] : []))
-      thermal.value = { result, names, mats, parts: r.parts.length, ambient: setup.ambient, board }
+      thermal.value = { result, names, mats, parts: solid.length, ambient: setup.ambient, board }
       showMap()
     } catch (e) {
       if ((e as Error).name !== 'AbortError') setError((e as Error).message)

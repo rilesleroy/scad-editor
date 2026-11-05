@@ -8,7 +8,8 @@ import { boardRules, bom, connectivity, DEFAULT_RULES, drc, traceCapacity, type 
 import { erc, netlist, parseSchematic } from '../electronics/schematic'
 import { simulate, type SimResult } from '../electronics/sim'
 import { parseNetlist, type Problem } from '../electronics/spice'
-import { active, applyFile, boards, dirty, disk, evalNow, exportStl, fileText, files, isModel, open, result, schematics, shown, view } from '../ui/store'
+import { active, applyFile, boards, CATALOG, dirty, disk, evalNow, exportStl, fileText, files, isModel, open, readFile, result, schematics, shown, view } from '../ui/store'
+import { bomText, parseCatalog, partsBom } from '../analysis/bom'
 
 import { EDIT, type ToolSpec } from './llm'
 
@@ -76,6 +77,15 @@ export const TOOLS: ToolSpec[] = [
         path: { type: 'string', description: 'file to export; switches the editor to it (default: the open file)' },
       },
     },
+  },
+  {
+    name: 'bom',
+    description:
+      'Bill of materials for the open file: printed parts (path, material, qty, volume, mass at the part\'s infill) and bought vitamin() parts ' +
+      '(id, qty multiplied through loops, where used, unit price, on hand, short, mass) joined by id with parts/catalog.csv, boards placed with pcb() (one fab line each with its component BOM), ' +
+      'plus totals (cost, mass, parts to print, distinct parts to buy). A vitamin with no vitamin(mass =) and no catalog mass_g is unweighed: its mass is blank and it is left out of the mass total (counted as unweighed). ' +
+      'A blank catalog cell or a missing id shows as no price / on hand ?.',
+    schema: { type: 'object', properties: { path: { type: 'string', description: 'file to evaluate; switches the editor to it' } } },
   },
   {
     name: 'status',
@@ -175,7 +185,7 @@ export function report(r: EvalResult | null, changesOnly = false): string {
   if (errs.length + warns.length > 20) head.push(`… ${errs.length + warns.length - 20} more diagnostics`)
   const parts = r.parts.map(p => {
     const size = p.bbox ? p.bbox[1].map((x, i) => r3(x - p.bbox![0][i])).join(' × ') : '0'
-    return `part "${p.name}": bbox ${box(p.bbox)} · size ${size} mm · ${p.bodies} bod${p.bodies === 1 ? 'y' : 'ies'} · ${(p.volume / 1000).toFixed(2)} cm³`
+    return `${p.kind === 'printed' ? 'part' : p.kind} "${p.name}"${p.count > 1 ? ` ×${p.count}` : ''}${p.print ? ' (placed by at=; bbox in print pose)' : ''}: bbox ${box(p.bbox)} · size ${size} mm · ${p.bodies} bod${p.bodies === 1 ? 'y' : 'ies'} · ${(p.volume / 1000).toFixed(2)} cm³`
   })
   const failing = r.checks.filter(c => !c.pass).map(c => `check ✗ ${c.label}${c.detail ? ` (${c.detail})` : ''}`)
   const passing = r.checks.filter(c => c.pass).map(c => `check ✓ ${c.label}${c.detail ? ` (${c.detail})` : ''}`)
@@ -539,6 +549,12 @@ export async function runTool(name: string, input: Record<string, any>): Promise
       return { text: simSummary(path, src, input.probes, input.at) }
     }
     if (name === 'status') return { text: report(await ensure(input.path)) }
+    if (name === 'bom') {
+      const r = await ensure(input.path)
+      if (!r?.ok) return { text: report(r), isError: true }
+      const catalog = await readFile(CATALOG).then(parseCatalog, () => new Map())
+      return { text: `${bomText(partsBom(r.parts, catalog))}${catalog.size ? '' : `\n(no ${CATALOG}: prices and stock unknown)`}` }
+    }
     if (name === 'export_stl') {
       await ensure(input.path)
       const written = await exportStl(typeof input.part === 'string' && input.part ? input.part : undefined)

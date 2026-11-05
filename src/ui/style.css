@@ -227,6 +227,8 @@ button.link { background: none; border: none; color: var(--dim); padding: 0; tex
 .grid-table tfoot td { border-top: 2px solid var(--line); }
 .grid-table select { max-width: 150px; }
 .grid-table tr.sel td { background: var(--select); }
+.bom tr.clickable { cursor: pointer; }
+.bom tr.clickable:hover td { background: var(--select); }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip { display: flex; align-items: center; gap: 6px; padding: 3px 6px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); }
 .stat-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
@@ -274,7 +276,8 @@ button.primary { background: var(--accent); color: var(--on-accent); border-colo
 
 /* --- outliner ---------------------------------------------------------------------------------- */
 .outliner { display: flex; flex-direction: column; min-height: 0; }
-.outliner-search { margin: 6px; padding: 3px 6px; }
+.outliner-search { display: flex; gap: 4px; margin: 6px; }
+.outliner-search input { flex: 1; min-width: 0; padding: 3px 6px; }
 .outliner .tree { overflow: auto; flex: 1; }
 .outliner-row .icon { border: none; background: transparent; padding: 0 3px; }
 .outliner-row .icon.off { opacity: 0.45; }

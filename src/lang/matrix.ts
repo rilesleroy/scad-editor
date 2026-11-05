@@ -58,3 +58,13 @@ export function apply(m: M4, [x, y, z]: number[]): number[] {
 }
 
 export const isIdentity = (m: M4) => m.every((x, i) => Math.abs(x - I4[i]) < 1e-12)
+
+/** Inverse of an affine matrix (bottom row 0 0 0 1). */
+export function invert(m: M4): M4 {
+  const [a, b, c, , d, e, f, , g, h, i, , x, y, z] = m
+  const A = e * i - f * h, B = f * g - d * i, C = d * h - e * g
+  const det = a * A + b * B + c * C
+  const r = [A, c * h - b * i, b * f - c * e, B, a * i - c * g, c * d - a * f, C, b * g - a * h, a * e - b * d].map(v => v / det)
+  return [r[0], r[1], r[2], 0, r[3], r[4], r[5], 0, r[6], r[7], r[8], 0,
+    -(r[0] * x + r[3] * y + r[6] * z), -(r[1] * x + r[4] * y + r[7] * z), -(r[2] * x + r[5] * y + r[8] * z), 1]
+}

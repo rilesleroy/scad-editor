@@ -2,7 +2,7 @@
 
 A browser IDE where a CAD model is a program, the program's AST is visible and navigable, and an LLM agent edits it in a tight **edit → evaluate → inspect → fix** loop. The same tools are exposed over MCP, so Claude Code (or any MCP client) can drive the open IDE too.
 
-Status (2026-10-13): **Phases 0–2 built, plus a first cut of Phase 3.** Done: evaluator, Manifold kernel, IDE with hot reload, `part()` and `check()` with geometric queries, and an LLM chat agent with tools. Next: an eval suite (Phase 5) and the MCP bridge (Phase 4).
+Status (2026-11-04): **Phases 0–2 and 7 built, plus a first cut of Phase 3.** Done: evaluator, Manifold kernel, IDE with hot reload, `part()` and `check()` with geometric queries, an LLM chat agent with tools, and assemblies (nested parts, `at=` poses, vitamins, the `hardware/parts/` library, BOM, mass). Next: an eval suite (Phase 5) and the MCP bridge (Phase 4).
 
 Decisions taken while building:
 - Skipped the Phase 0 bake-off and wrote the evaluator (~1k lines). The candidates didn't advertise the per-node hooks needed for the instance tree and provenance; the corpus and STL oracles passed on the first run.
@@ -12,6 +12,15 @@ Decisions taken while building:
   - Keys: pasted in the UI and stored by the dev server in `~/.config/scad-editor/keys.json` (0600, outside the served folder), or taken from environment variables. Requests go through a `/llm/<provider>` proxy, so keys never reach the browser.
   - Verified end to end against a scripted mock of both APIs. A one-file build was tried and dropped in favor of the dev server.
 - Open question 4 (saving): explicit ⌘S. Disk edits from other tools reload a clean buffer; if the buffer is dirty, a banner offers keep mine / take disk.
+- **Assemblies (Phase 7):** built as §4.4 describes. Choices made along the way:
+  - Files with flat top-level `part()` calls and no new arguments export byte-identical STLs; a baseline of every `hardware/` part was checked after each step.
+  - `at=` is a marked transform above the part. The print pose is the world transform with every `at=` dropped, so a part without one has a single pose.
+  - A part name that is a unique last segment still works in queries (`bbox("lid")` for `box/lid`). Repeated instances still merge into one exported STL.
+  - `pcb()` is `vitamin(board = file)`. A board inside a `%` ghost is still bought and weighed; other ghosted vitamins are not.
+  - Mass: printed parts by volume × density × infill; vitamins by `vitamin(id, mass = g)`, else catalog `mass_g`, else unweighed (left out of `mass()`/`cog()`, counted as "+N unweighed" in the BOM); boards by FR-4 area plus 0.2 g per part.
+  - `fasten()` is a library module in `parts/fasteners.scad` on top of one builtin, `cut_into(part)`, which subtracts its children from a part defined anywhere. Stock OpenSCAD draws the screws and skips the cut.
+  - `magnets_attract()` reads the pole from each `magnet(...)` call in the instance tree, the same way `pcb_part` is found, so the library stays plain OpenSCAD.
+  - zyn_node is split into `dims.scad`, `sled.scad` (renders alone) and the assembly `zyn_node.scad`. Its only magnet is the MagSafe ring and it has no screws. The `chair_macropad/*_export.scad` stubs are deleted.
 
 ---
 
@@ -26,6 +35,7 @@ Decisions taken while building:
 | Agent harness | **One tool registry, two surfaces**: an in-app agent loop (Claude via the official SDK, other models via OpenAI-compatible APIs) and an MCP endpoint for Claude Code / Claude Desktop / any MCP client | — |
 | Server | Vite dev server + **one plugin**: project files (read/write/watch), LLM key store + proxy, MCP endpoint (Phase 4) | Distributing to other people → standalone server |
 | UI | TypeScript, Preact + signals, CodeMirror 6, three.js | — |
+| Assemblies | Nested `part()` paths, print pose + `at=` assembled pose, `vitamin()` with a `hardware/parts/` library and a CSV catalog feeding one BOM (§4.4) | `at=` arithmetic dominates agent failures → mates/joints |
 | History | git (repo initialized 2026-10-13). Files are edited in place, with no `_00N` copies; diffs and earlier versions come from git | — |
 
 ---
@@ -136,6 +146,110 @@ Conventions (documented and taught to the agent, not enforced): units mm, Z up, 
           ├ key_grid(3.8) → choc_switch_cut(3.8) ×9   L122 → L80
           └ encoder_cut(3.8)          L123
   ```
+
+### 4.4 Assemblies, parts library and BOM
+
+Added 2026-11-04. Scope: organize multi-part products inside the current dialect. A Python rewrite was considered and set aside (it replaces the evaluator, kernel and click-to-source that already work).
+
+**Today.** One file per product; `part()` calls sit at top level, so the part list is flat. Boards come in as `translate(...) pcb(file)`, a ghost, not a tracked part. Parts are modeled in print orientation, so there is no assembled view and print layout at once. Nothing is reused: `hardware/parts/` is empty and screws and magnets are remodeled per product. `chair_macropad/*_export.scad` are leftover stubs that `part()` replaced.
+
+**Already there to build on.** The instance tree (§4.3) already has the nesting and world transforms. `bom()` / `bomCsv()` in `src/electronics/checks.ts` group a board's parts by value, footprint and MPN. `src/analysis/materials.ts` has densities. `hardware/lib/print_lib.scad` has calibrated clearances and M3-only hole helpers (`bolt_hole`, `heatset_m3`, `nut_trap_m3`, `heatset_boss_m3`).
+
+#### Hierarchy
+
+A `part()` inside a `part()` is a sub-assembly. Names are paths; repeated parts get an index.
+
+```scad
+part("head") {
+  part("shell", "SteelBlue") shell();
+  part("lens") lens();
+  for (i = [0:3]) translate(screw_xy[i]) vitamin("M3x8 SHCS") shcs(3, 8);   // head/M3x8 SHCS[0..3]
+}
+```
+
+Parts from a `use <>`d file are named under the calling part, so two files can both have a `"lid"`. Larger products split into one file per part plus an assembly file that places them; each part file still renders alone. Small products stay one file.
+
+#### Print pose vs assembled pose
+
+Model each part in print orientation (the existing convention). `at = [translate, rotate]` places it in the assembly:
+
+```scad
+part("lid", "Orange", at = [[0, 0, 15.8], [180, 0, 0]]) lid();
+```
+
+The 3D view gets a toggle: **Assembled**, **Print layout** (every part in print pose, spread over a bed) and **Exploded** (a slider pushes parts out from the assembly centre). STL export always uses print pose. Checks that compare parts (`gap`, `overlap`, `interference`) run in assembled pose; per-part printability checks (`bbox(...)[0][2] >= 0`) run in print pose.
+
+#### Vitamins (bought parts)
+
+`vitamin(id)` marks geometry as bought: drawn and placed like a part, never exported, counted in the BOM. `pcb()` registers as a vitamin automatically, with its components as children.
+
+```scad
+vitamin("M3x10 SHCS") shcs(3, 10);
+vitamin("magnet 4x2 N52") magnet(4, 2, pole = "N");
+vitamin("CA glue", source = "bulk");   // no body; listed only
+```
+
+#### Parts library: `hardware/parts/`
+
+Every vitamin is two modules: the **body** (placed, shown) and the **cutter** (the hole or pocket in a printed part). Cutters use the `print_lib` clearances, so tolerances live in one place. Size tables are plain lists, e.g. `SHCS = [[3, 5.5, 3.0, 2.5], …]` for d, head d, head h, hex key (ISO 4762).
+
+| File | Bodies | Cutters |
+|---|---|---|
+| `fasteners.scad` | `shcs(d, l)`, `button_head(d, l)`, `nut(d)`, `washer(d)`, `heatset(d)`, `standoff(d, l)`; M2, M2.5, M3, M4, M5 | `shcs_hole(d, l, head_depth)`, `nut_trap(d)`, `heatset_hole(d)` |
+| `magnets.scad` | `magnet(d, h, pole)` discs, starting with 4 mm | `magnet_pocket(d, h, fit = "press" \| "glue")` |
+| `bearings.scad` | 608, MR and 6xx miniature | `bearing_pocket(id)` |
+| `motion.scad` | SG90 / MG90S servo with horn and tabs; N20 gearmotor | matching mounts |
+| `power.scad` | 21700, 18650, D cell; Qi receiver coil | cell cradles |
+
+Warnings the library raises: a non-stock length (`shcs(3, 9)` → "M3x9 not a stock length (8, 10)"); facing magnets that repel (`magnets_attract("lid", "base")` compares recorded poles, the classic magnetic-connector mistake).
+
+**One position list for hole and screw.** A screw and its hole placed separately drift apart. The pattern is one list used twice, with an optional helper that does both:
+
+```scad
+screws = [[5, 5], [59, 5], [5, 91], [59, 91]];
+part("case") difference() { shell(); for (p = screws) translate(p) shcs_hole(3, 10); }
+for (p = screws) translate([p.x, p.y, top]) vitamin("M3x10 SHCS") shcs(3, 10);
+// or: fasten(screws, d = 3, l = 10, into = "case");
+```
+
+#### Catalog: `hardware/parts/catalog.csv`
+
+Buying data keyed by vitamin id. OpenSCAD never reads it; the BOM panel joins against it. Missing ids show blank cells, not errors.
+
+```
+id,name,supplier,url,unit_price,mass_g,on_hand
+M3x10 SHCS,ISO 4762 M3x10 A2,…,0.06,1.1,200
+```
+
+`hardware/` is public at `/cad/`: prices and links are fine there, account numbers and private supplier notes are not.
+
+#### BOM panel
+
+Built from the assembly tree; quantities multiply through repeats (4 legs × 2 screws = 8).
+
+| Section | Columns |
+|---|---|
+| Printed | part path, material, qty, volume, mass, filament g |
+| Bought | vitamin id, qty, where used (paths), unit price, total, on hand → short by N |
+| Boards | one fab line per board, expanding to that board's existing `bom()` |
+
+Totals: cost, mass, parts to print, distinct parts to buy. Clicking a row highlights every instance in the viewport (reuses click-to-highlight). Exports: full CSV, a shopping list of shortages grouped by supplier, and print-pose STLs for every printed part. The agent gets a `bom` tool.
+
+#### Mass and centre of gravity
+
+Printed parts: volume × density × an infill factor (`part("leg", material = "petg", infill = 0.3)`; walls are not modeled separately, good to about 10 %). Vitamins: `mass_g` from the catalog. Boards: area × FR-4 density plus a component allowance. The viewport shows a CoG marker; `mass()` and `cog()` work in checks (`check("under 500 g", mass() < 500)`).
+
+#### Outliner
+
+The flat Parts panel becomes a Blender-style outliner: the tree, eye (hide), solo, isolate, colour swatch, check badges (✓/✗) per part, and a filter for printed / vitamins / boards. Click a name to highlight, double-click to frame.
+
+#### Compatibility
+
+`at=`, `infill=`, `vitamin()` and the new queries get no-op shims in `lib/scad-editor.scad`, so files still open in stock OpenSCAD. Files with flat top-level `part()` calls behave as now. `/cad/<path>` and `/editor/#<path>` URLs do not change.
+
+#### Not planned yet
+
+Mates and joints (snap a part to a named face of another): add when `at=` arithmetic turns out to be the pain point in agent evals. Live supplier prices and stock sync: add if hand-editing the catalog gets tedious.
 
 ---
 
@@ -336,6 +450,17 @@ Each phase ends in something usable. Sizes are rough lines of TypeScript.
 *Exit:* a baseline table for at least two models.
 
 **Phase 6: language v2 decision.** Categorize failure traces (placement, orientation, syntax, semantics). Apply the §3 ladder (queries everywhere → stdlib anchors → new language via AST translation) only as far as the data pushes.
+
+**Phase 7: assemblies, parts library and BOM (§4.4). Built 2026-11-04.** In order, each step usable on its own:
+1. Outliner with nested part paths (UI only; the instance tree already has the data).
+2. `at=` and the Assembled / Print layout / Exploded toggle; export follows print pose.
+3. `parts/fasteners.scad` and `parts/magnets.scad` (bodies + cutters), `vitamin()` and its shim.
+4. BOM panel: Printed and Bought sections, row → highlight, CSV export.
+5. `catalog.csv` join: price, mass, on hand, shortages.
+6. Mass, CoG marker, `mass()` / `cog()` in checks.
+7. Boards section via the existing `bom()`; `pcb()` as a vitamin; `interference()`.
+8. `magnets_attract()`, `fasten()`, and the bearings, motion and power libraries.
+*Exit:* zyn_node split into part files plus an assembly file; its BOM lists every screw, magnet and board with totals; Print layout exports the same STLs as today; deleting `chair_macropad/*_export.scad` changes nothing.
 
 ---
 

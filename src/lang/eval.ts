@@ -1,9 +1,9 @@
 // OpenSCAD interpreter: AST → instance tree (the CSG tree after modules, loops and
 // conditionals expand). Geometry happens later, in the kernel.
-import { FINISH_IDS } from '../analysis/materials'
+import { FINISH_IDS, MATERIALS } from '../analysis/materials'
 import type { Arg, Diag, Expr, Param, Span, Stmt } from './ast'
 import { parse } from './parser'
-import { board, type Board } from './kicad'
+import { board, outlineArea, type Board } from './kicad'
 import * as M from './matrix'
 import {
   FUNCTIONS, Range, type Value, add, cmp, div, eq, fmt, isFn, isNumVec, iterValues, mul, neg, sub, truthy,
@@ -21,6 +21,8 @@ export type Node = {
   key?: string
   geom?: unknown
   world?: M.M4
+  /** world transform with every part(at=) transform dropped: the print pose */
+  print?: M.M4
   matrix?: M.M4
   bbox?: [number[], number[]] | null
 }
@@ -38,7 +40,7 @@ class Abort extends Error {}
 
 const STEP_LIMIT = 20_000_000
 const DEPTH_LIMIT = 1000
-export const QUERY_FUNCTIONS = ['bbox', 'size', 'volume', 'bodies', 'gap', 'overlap']
+export const QUERY_FUNCTIONS = ['bbox', 'size', 'volume', 'bodies', 'gap', 'overlap', 'interference', 'mass', 'cog', 'magnets_attract']
 /** KiCad board data for models (lib/pcb.scad builds modules on these). */
 export const PCB_FUNCTIONS = ['pcb_info', 'pcb_outline', 'pcb_holes', 'pcb_components']
 const SHIM = 'scad-editor.scad'
@@ -587,12 +589,7 @@ export class Evaluator {
   private pcb(name: string, args: Value[], span: Span): Value {
     const path = args[0]
     if (typeof path !== 'string') throw new EvalError(`${name}() needs the board's .kicad_pcb path`, span)
-    // relative to the calling file, or to the design (a path handed through a library like lib/pcb.scad)
-    const file = this.resolve(path, span.file) ?? this.resolve(path, this.entry)
-    if (!file) throw new EvalError(`can't find the board ${path} (paths are relative to the design)`, span)
-    let b: Board
-    try { b = board(this.files[file]) } catch (err) { throw new EvalError(`${path}: ${(err as Error).message}`, span) }
-    if (!this.pcbWarned.has(file)) { this.pcbWarned.add(file); for (const w of b.warnings) this.warn(`${path}: ${w}`, span) }
+    const { b } = this.board(path, span)
     switch (name) {
       case 'pcb_info': return [b.size, b.thickness, b.origin]
       case 'pcb_outline': return [b.outline.points, b.outline.paths]
@@ -606,6 +603,16 @@ export class Evaluator {
         return b.components.map(c => [c.ref, c.footprint, c.side, c.at, c.rot, c.centre, c.size, own.get(c.ref) ?? c.height, c.bbox, c.value, c.power ?? 0])
       }
     }
+  }
+
+  /** A .kicad_pcb, relative to the calling file or to the design (a path handed through a library like lib/pcb.scad). */
+  board(path: string, span: Span): { file: string; b: Board } {
+    const file = this.resolve(path, span.file) ?? this.resolve(path, this.entry)
+    if (!file) throw new EvalError(`can't find the board ${path} (paths are relative to the design)`, span)
+    let b: Board
+    try { b = board(this.files[file]) } catch (err) { throw new EvalError(`${path}: ${(err as Error).message}`, span) }
+    if (!this.pcbWarned.has(file)) { this.pcbWarned.add(file); for (const w of b.warnings) this.warn(`${path}: ${w}`, span) }
+    return { file, b }
   }
 
   private apply(params: Param[], body: Expr, defScope: Scope, args: Arg[], caller: Scope, span: Span): Value {
@@ -774,10 +781,49 @@ export const MODULES: Record<string, Builtin> = {
     return [ev.mk('color', s, b, { color: b.v.c ?? b.v.color, alpha: num(b.v.alpha, 1) }, ev.kids(s, sc, b))]
   },
   part(ev, s, sc) {
-    const b = ev.bind(s, sc, ['name', 'color', 'material'])
+    const b = ev.bind(s, sc, ['name', 'color', 'material', 'at', 'infill'])
     const name = typeof b.v.name === 'string' ? b.v.name : `part${s.head.start}`
-    const material = b.v.material === undefined ? undefined : finish(ev, b.v.material, s)
-    return [ev.mk('part', s, b, { name, color: b.v.color, material }, ev.kids(s, sc, b))]
+    // material: a finish (the look, and its analysis material), or an analysis material alone ("petg")
+    const stock = typeof b.v.material === 'string' && !FINISH_IDS.includes(b.v.material) && MATERIALS[b.v.material] ? b.v.material : undefined
+    const material = b.v.material === undefined || stock ? undefined : finish(ev, b.v.material, s)
+    const { infill } = b.v, fill = typeof infill === 'number' && infill > 0 && infill <= 1 ? infill : undefined
+    if (infill !== undefined && fill === undefined) ev.warn('part(infill=) is a fraction, 0 < infill <= 1 (0.3 for 30 %)', s.head)
+    const node = ev.mk('part', s, b, { name, color: b.v.color, material, analysis: stock, infill: fill }, ev.kids(s, sc, b))
+    // at = [translate, rotate] places the part (modeled in print pose) in the assembly: a transform
+    // above it, marked so the kernel can drop it again for the print pose
+    const at = b.v.at
+    if (at === undefined) return [node]
+    const t = Array.isArray(at) && isNumVec(at[0]) ? vec(at[0], 3, 0) : null
+    const r = Array.isArray(at) && (at[1] === undefined || isNumVec(at[1])) ? vec(at[1] ?? [0, 0, 0], 3, 0) : null
+    if (!t || !r) { ev.warn('part(at=) needs [[x, y, z], [rx, ry, rz]]', s.head); return [node] }
+    const wrap = ev.mk('transform', s, b, { m: M.mul(M.translate(t), M.rotateEuler(r)), at: true }, [node])
+    wrap.label = `at=${short(at)}`
+    return [wrap]
+  },
+  // a bought part: drawn and placed like a part(), never exported, counted in the BOM; no children = listed only.
+  // mass = g each, over the catalog's mass_g (a vitamin with neither is unweighed)
+  // board = "x.kicad_pcb" makes it a board (lib/pcb.scad's pcb() does this): id defaults to the file's name
+  vitamin(ev, s, sc) {
+    const b = ev.bind(s, sc, ['id', 'source', 'board', 'mass'])
+    const kids = ev.kids(s, sc, b)
+    const source = typeof b.v.source === 'string' ? b.v.source : undefined
+    const mass = typeof b.v.mass === 'number' && b.v.mass >= 0 ? b.v.mass : undefined
+    if (b.v.mass !== undefined && mass === undefined) ev.warn('vitamin(mass =) needs grams, a number >= 0', s.head)
+    if (typeof b.v.board === 'string') {
+      const { file, b: bd } = ev.board(b.v.board, s.head)
+      const id = typeof b.v.id === 'string' && b.v.id ? b.v.id : file.split('/').pop()!.replace(/\.kicad_pcb$/i, '')
+      const parts = bd.components.map(c => ({ ref: c.ref, value: c.value, footprint: c.footprint, dnp: c.dnp, inBom: c.inBom, fields: c.fields }))
+      return [ev.mk('vitamin', s, b, { name: id, source, mass, board: { file, area: outlineArea(bd.outline), thickness: bd.thickness, parts } }, kids)]
+    }
+    if (typeof b.v.id !== 'string' || !b.v.id) { ev.warn('vitamin(id) needs an id string, e.g. vitamin("M3x10 SHCS")', s.head); return [ev.mk('group', s, b, {}, kids)] }
+    return [ev.mk('vitamin', s, b, { name: b.v.id, source, mass }, kids)]
+  },
+  // cut_into("case") cutter(): the children are cut from the part named "case" (wherever it is
+  // defined), not drawn here. parts/fasteners.scad's fasten() uses it to drill the holes for its screws.
+  cut_into(ev, s, sc) {
+    const b = ev.bind(s, sc, ['into'])
+    if (typeof b.v.into !== 'string' || !b.v.into) { ev.warn('cut_into(name) needs the name of the part to cut', s.head); return [] }
+    return [ev.mk('cut', s, b, { into: b.v.into }, ev.kids(s, sc, b))]
   },
   // a render finish for the PBR look (and Analysis' default material); a bad name keeps the children unfinished
   material(ev, s, sc) {

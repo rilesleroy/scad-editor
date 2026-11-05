@@ -5,7 +5,8 @@ import type { Node } from '../lang/eval'
 import { Kernel, triangles } from './geometry'
 import { evaluate, type EvalResult } from './run'
 
-export type EvalRequest = { type: 'eval'; seq: number; files: Record<string, string>; entry: string }
+/** masses: the catalog's mass_g by id, for mass() and cog() in checks */
+export type EvalRequest = { type: 'eval'; seq: number; files: Record<string, string>; entry: string; masses?: Record<string, number> }
 export type MeshRequest = { type: 'mesh'; seq: number; evalSeq: number; ids: number[] }
 export type WorkerReply =
   | { type: 'result'; seq: number; result: EvalResult }
@@ -35,7 +36,7 @@ async function flush() {
   if (!msg) return
   let result: EvalResult
   try {
-    const { nodes, ...r } = evaluate(kernel, msg.files, msg.entry)
+    const { nodes, ...r } = evaluate(kernel, msg.files, msg.entry, msg.masses)
     if (r.ok) last = { seq: msg.seq, nodes }
     result = r
   } catch (err) {
@@ -45,7 +46,7 @@ async function flush() {
       stats: { evalMs: 0, geomMs: 0, nodes: 0, hits: 0, misses: 0, tris: 0 },
     }
   }
-  const transfer = [...result.parts.flatMap(p => [p.positions.buffer, p.tri.buffer]), ...result.ghosts.map(g => g.positions.buffer)]
+  const transfer = [...result.parts.flatMap(p => [p.positions.buffer, p.tri.buffer, ...(p.print ? [p.print.positions.buffer, p.print.tri.buffer] : [])]), ...result.ghosts.map(g => g.positions.buffer)]
   reply({ type: 'result', seq: msg.seq, result }, transfer)
 }
 

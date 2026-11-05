@@ -9,7 +9,8 @@ import { cosd, sind } from '../lang/values'
 
 export type Geom = { dim: 3; m: Manifold } | { dim: 2; cs: CrossSection }
 type Entry = { g: Geom | null; gen: number; owned: boolean; matrix?: M.M4 }
-export type Reg = { oid: number; world: M.M4; id: number }
+/** print: the instance's print-pose world (see Node.print) */
+export type Reg = { oid: number; world: M.M4; print: M.M4; id: number }
 
 // ops whose results are fresh meshes (they carry their own Manifold original ID)
 const PRODUCERS = new Set(['cube', 'sphere', 'cylinder', 'polyhedron', 'hull', 'minkowski', 'linear_extrude', 'rotate_extrude'])
@@ -139,6 +140,7 @@ export class Kernel {
         const polys = (a.paths as number[][]).map(p => p.map(i => a.points[i]).filter(Boolean).map(q => [q[0], q[1]] as Vec2))
         return [{ dim: 2, cs: new CrossSection(polys, 'EvenOdd') }, true]
       }
+      case 'cut': return [null, true] // cut_into(): its children are subtracted from another part (run.ts)
       case 'transform': return this.transformed(n, kids, a.m)
       case 'resize': {
         const u = this.union(kids, n)
@@ -307,20 +309,24 @@ export class Kernel {
   }
 
   /** Top-down pass: world transforms, world-space bboxes, and the provenance registry. */
-  annotate(n: Node, world: M.M4, reg: Reg[]) {
+  annotate(n: Node, world: M.M4, reg: Reg[], print = world) {
     n.world = world
+    n.print = print
     const g = n.geom as Geom | null | undefined
     n.bbox = g ? worldBox(g, world) : null
-    if (g?.dim === 3 && PRODUCERS.has(n.op)) reg.push({ oid: g.m.originalID(), world, id: n.id })
-    const cw = (n.op === 'transform' || n.op === 'resize') && (n.matrix || n.args.m) ? M.mul(world, n.matrix ?? n.args.m) : world
-    for (const c of n.children) this.annotate(c, cw, reg)
+    if (g?.dim === 3 && PRODUCERS.has(n.op)) reg.push({ oid: g.m.originalID(), world, print, id: n.id })
+    const m = (n.op === 'transform' || n.op === 'resize') && (n.matrix || n.args.m)
+    const cw = m ? M.mul(world, n.matrix ?? n.args.m) : world
+    // print pose skips part(at=) transforms; it stays the same object as world until one is skipped
+    const cp = !m || n.args.at ? print : print === world ? cw : M.mul(print, n.matrix ?? n.args.m)
+    for (const c of n.children) this.annotate(c, cw, reg, cp)
   }
 
-  /** World-space 3D manifold for a node (2D gets a thin slab). Caller must delete. */
-  worldSolid(n: Node): Manifold | null {
+  /** World-space 3D manifold for a node (2D gets a thin slab), in print pose if asked. Caller must delete. */
+  worldSolid(n: Node, print = false): Manifold | null {
     const g = n.geom as Geom | null | undefined
     if (!g) return null
-    const w = n.world ?? M.I4
+    const w = (print ? n.print : n.world) ?? M.I4
     if (g.dim === 3) return g.m.transform(w as any)
     const slab = g.cs.extrude(0.02)
     const out = slab.transform(w as any)
@@ -350,7 +356,8 @@ function worldBox(g: Geom, w: M.M4): [number[], number[]] | null {
 
 /** Flatten a manifold to non-indexed triangles, tagging each triangle with the instance
  *  that produced it (Manifold keeps original IDs + transforms per run through booleans). */
-export function triangles(m: Manifold, reg: Reg[]): { positions: Float32Array; tri: Int32Array } {
+/** Triangles of a manifold, each tagged with the instance it came from; `print` when m is in print pose. */
+export function triangles(m: Manifold, reg: Reg[], print = false): { positions: Float32Array; tri: Int32Array } {
   const mesh = m.getMesh()
   const { numProp, vertProperties: vp, triVerts: tv } = mesh
   const nTri = tv.length / 3
@@ -370,7 +377,7 @@ export function triangles(m: Manifold, reg: Reg[]): { positions: Float32Array; t
       if (cands.length > 1 && runTransform) {
         const T = runTransform.subarray(12 * r, 12 * r + 12)
         const diff = (x: Reg) => {
-          const W = x.world
+          const W = print ? x.print : x.world
           const cols = [W[0], W[1], W[2], W[4], W[5], W[6], W[8], W[9], W[10], W[12], W[13], W[14]]
           return cols.reduce((s, c, i) => s + Math.abs(c - T[i]), 0)
         }

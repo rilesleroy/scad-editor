@@ -5,9 +5,11 @@ const fsys = new Map<string, string>()
 const puts: { path: string; body: string }[] = []
 const sources: { fire: (type: string, data?: unknown) => void }[] = []
 let store: typeof import('../src/ui/store')
+const workers: { onmessage: ((e: { data: unknown }) => void) | null }[] = []
+const posted: { seq: number }[] = []
 
 beforeAll(async () => {
-  vi.stubGlobal('Worker', class { onmessage = null; postMessage() {} })
+  vi.stubGlobal('Worker', class { onmessage = null; constructor() { workers.push(this) } postMessage(m: { seq: number }) { posted.push(m) } })
   vi.stubGlobal('addEventListener', () => {})
   vi.stubGlobal('document', { hidden: false })
   vi.stubGlobal('location', { hash: '' })
@@ -57,4 +59,50 @@ test('.SCAD is a model whatever its case', async () => {
   expect(store.isModel('rc.cir')).toBe(false)
   await store.createFile('Part.SCAD')
   expect(puts.at(-1)).toEqual({ path: 'Part.SCAD', body: '// Part\n$fn = 48;\n\npart("Part") cube([20, 20, 10]);\n' })
+})
+
+test('Export STL writes printed parts only: a vitamin is bought, never exported', async () => {
+  fsys.set('v.scad', 'cube(1); vitamin("M3 nut") cube(1);')
+  await store.refreshTree()
+  await store.open('v.scad')
+  const part = (name: string, kind: string) => ({ name, kind, count: 1, transforms: [], color: undefined, positions: new Float32Array(9), tri: new Int32Array(1), bbox: null, volume: 0, bodies: 1 })
+  const result = { ok: true, diags: [], echo: [], tree: null, parts: [part('M3 nut', 'vitamin'), part('main', 'printed')], ghosts: [], checks: [], stats: { evalMs: 0, geomMs: 0, nodes: 0, hits: 0, misses: 0, tris: 0 } }
+  // exportStl evaluates first: answer as the worker would
+  const exported = (only?: string) => {
+    const p = store.exportStl(only)
+    workers[0].onmessage!({ data: { type: 'eval', seq: posted.at(-1)!.seq, result } })
+    return p
+  }
+  expect(await exported()).toEqual(['v.stl']) // the one printed part is still the file's own STL
+  expect(fsys.has('v.stl')).toBe(true)
+  await expect(exported('M3 nut')).rejects.toThrow(/no printed part named "M3 nut"/)
+})
+
+test('a Parameters edit to an included file is written there, in order, latest value only', async () => {
+  fsys.set('z/main.scad', 'include <dims.scad>\ncube(can_d);')
+  fsys.set('z/dims.scad', 'can_d = 62; // [40:80]\ncan_h = 16;\n')
+  await store.refreshTree()
+  await store.open('z/main.scad')
+  const before = puts.length
+  // a dragged slider: one write goes out; 63.25 is overtaken by 7 while it waits; each finds its span afresh
+  const first = store.setIncludedParam('z/dims.scad', 'can_d', 62.5)
+  await Promise.resolve()
+  const writes = [first, ...[63.25, 7].map(v => store.setIncludedParam('z/dims.scad', 'can_d', v))]
+  await store.setIncludedParam('z/dims.scad', 'can_h', 18.5)
+  await Promise.all(writes)
+  expect(puts.slice(before).map(p => p.body)).toEqual([
+    'can_d = 62.5; // [40:80]\ncan_h = 16;\n',
+    'can_d = 7; // [40:80]\ncan_h = 16;\n',
+    'can_d = 7; // [40:80]\ncan_h = 18.5;\n',
+  ])
+  expect(store.disk.get('z/dims.scad')).toBe(fsys.get('z/dims.scad'))
+  expect(store.text.value).toBe('include <dims.scad>\ncube(can_d);') // the open file is untouched
+})
+
+test('partInstances("main") finds the geometry outside every part(), as the BOM row and Outliner need', async () => {
+  const { run } = await import('./util')
+  const r = await run('part("a") cube(1);\ncube(2);\ngroup() { sphere(1); part("b") cube(3); }\n%cube(4);')
+  const ids = store.partInstances(r.tree, 'main')
+  expect(ids.map(id => r.nodes.get(id)!.op)).toEqual(['cube', 'sphere'])
+  expect(store.partInstances(r.tree, 'a')).toHaveLength(1)
 })

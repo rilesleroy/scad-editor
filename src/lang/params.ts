@@ -2,6 +2,8 @@
 // trailing `// [min:step:max]` comment, a description from the comment line above,
 // and groups from `/* [Group] */` markers. Same conventions as OpenSCAD's Customizer.
 import type { Expr, Span, Stmt } from './ast'
+import { norm } from './defs'
+import { parse } from './parser'
 
 export type ParamValue = number | boolean | string | number[]
 export type Param = {
@@ -64,6 +66,24 @@ export function extractParams(stmts: Stmt[], src: string): Param[] {
     const above = prev.startsWith('//') && !/^\/\/\s*(\[|[-=*#]{3})/.test(prev) ? prev.replace(/^\/\/+\s*/, '') : ''
     p.description = tail.trim() || above
     out.push(p)
+  }
+  return out
+}
+
+/** The parameters of the files `file` include<>s directly (resolved as go-to-definition does), one entry per file;
+ *  names `file` assigns itself are left out, since its own assignment wins. A param's span.file is its file.
+ *  read: a project file's current text, undefined if there is none. */
+export function includedParams(stmts: Stmt[], file: string, read: (p: string) => string | undefined): { file: string; params: Param[] }[] {
+  const own = new Set(stmts.flatMap(s => (s.type === 'assign' ? [s.name] : [])))
+  const dir = file.includes('/') ? file.slice(0, file.lastIndexOf('/') + 1) : ''
+  const out: { file: string; params: Param[] }[] = []
+  for (const s of stmts) {
+    if (s.type !== 'include') continue
+    const f = [norm(dir + s.path), norm(s.path)].find(c => read(c) !== undefined)
+    if (!f || f === file || out.some(o => o.file === f)) continue
+    const src = read(f)!
+    const params = extractParams(parse(src, f).stmts, src).filter(p => !own.has(p.name))
+    if (params.length) out.push({ file: f, params })
   }
   return out
 }

@@ -8,18 +8,21 @@ const st = vi.hoisted(() => ({
   dirty: { value: false },
   opened: [] as string[],
   boards: new Map<string, string>(),
+  parts: [] as unknown[],
 }))
 vi.mock('../src/ui/store', () => ({
   isModel: (p: string | null | undefined) => !!p && /\.scad$/i.test(p),
   active: st.active, dirty: st.dirty, result: { value: null }, shown: { value: null },
   fileText: (p: string) => st.files.get(p), disk: st.files,
+  CATALOG: 'parts/catalog.csv',
+  readFile: async (p: string) => { const t = st.files.get(p); if (t === undefined) throw new Error(`no such file: ${p}`); return t },
   boards: st.boards, schematics: new Map(),
   files: { get value() { return [...st.files.keys(), ...st.boards.keys()].sort() } },
   applyFile: async (p: string, next: string) => { st.files.set(p, next) },
   // like the real open(): switches synchronously unless the user has unsaved edits
   open: (p: string) => { st.opened.push(p); if (!st.dirty.value) st.active.value = p },
   // like the real evalNow(): only a .scad is evaluated
-  evalNow: async () => (/\.scad$/.test(st.active.value ?? '') ? { ok: true, diags: [], parts: [], checks: [], echo: [], stats: { evalMs: 0, geomMs: 0, nodes: 0 } } : null),
+  evalNow: async () => (/\.scad$/.test(st.active.value ?? '') ? { ok: true, diags: [], parts: st.parts, checks: [], echo: [], stats: { evalMs: 0, geomMs: 0, nodes: 0 } } : null),
 }))
 vi.mock('../src/agent/prompt', () => ({ systemPrompt: () => 'SYS', ideContext: () => '' }))
 
@@ -27,7 +30,7 @@ import { EDIT } from '../src/agent/llm'
 import { runTool } from '../src/agent/tools'
 
 beforeEach(() => {
-  st.files.clear(); st.boards.clear(); st.opened.length = 0
+  st.files.clear(); st.boards.clear(); st.opened.length = 0; st.parts = []
   st.active.value = null; st.dirty.value = false
 })
 
@@ -84,3 +87,21 @@ describe('netlist open', () => {
     expect(out.text).toContain('case.scad: ok')
   })
 })
+
+describe('bom', () => {
+  const vit = (name: string, parent: string | undefined, count: number) => ({ name, parent, kind: 'vitamin', count, volume: 0 })
+  test('joins the catalog when there is one, and says so when there is not', async () => {
+    st.files.set('m.scad', '')
+    st.active.value = 'm.scad'
+    st.parts = [{ name: 'case', kind: 'printed', count: 1, volume: 1000, material: 'pla_black' }, vit('case/M3x10 SHCS', 'case', 4)]
+    const bare = (await runTool('bom', {})).text
+    expect(bare).toContain('  case · pla · ×1 · 1 cm³ · 1.24 g')
+    expect(bare).toContain('  M3x10 SHCS ×4 · in case · no price · on hand ?')
+    expect(bare).toMatch(/\(no parts\/catalog\.csv: prices and stock unknown\)$/)
+    st.files.set('parts/catalog.csv', 'id,name,supplier,url,unit_price,mass_g,on_hand\nM3x10 SHCS,,,,0.10,1,1\n')
+    const t = (await runTool('bom', {})).text
+    expect(t).toContain('  M3x10 SHCS ×4 · in case · 0.1 ea = 0.4 · on hand 1, short 3')
+    expect(t).toMatch(/^totals: cost 0\.4 · mass 5\.24 g · 1 to print · 1 to buy$/m)
+  })
+})
+
