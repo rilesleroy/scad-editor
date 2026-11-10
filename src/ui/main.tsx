@@ -7,16 +7,18 @@ import type { Diag, Expr, Span, Stmt } from '../lang/ast'
 import { findDef } from '../lang/defs'
 import { extractParams, formatParam, includedParams, type Param } from '../lang/params'
 import { parse } from '../lang/parser'
-import type { PartOut, TreeNode } from '../kernel/run'
+import type { CheckOut, EvalResult, PartOut, TreeNode } from '../kernel/run'
 import { MAC, createEditor } from './editor'
-import { Chat, KeysDialog, keysOpen } from './chat'
-import { VoiceArea, VoiceHeader, startCall } from './voice'
+import { Agent, KeysDialog, keysOpen } from './chat'
+import { startCall } from './voice'
 import { rank } from './fuzzy'
 import {
-  active, autosave, busy, clearPreview, conflict, createFile, createFolder, dirs, dirty, disk, duplicate, editor, exportStl, files, flash,
+  active, autosave, busy, clearPreview, conflict, createFile, createFolder, dirty, disk, duplicate, editor, exportProjectZip, exportStl, flash,
   catalog, highlight, instancesAt, loadProject, partInstances, meshFor, move, open, preview, previewStl, remove, result, save, scheduleEval,
   scheduleSave, setAutosave, setIncludedParam, shown, takeDisk, text, toast, view, TEXT_FILE, isModel, fileText,
+  activeProject, declaredParts, manifestErrors, partsByModel, projects, scopedDirs, scopedFiles, setActiveProject,
 } from './store'
+import { declaredStlPath, isManifest } from './manifest'
 import { LOOKS, OVERLAYS, Viewport, type ColorMode, type Display, type Gizmo, type Look, type Measure, type Navigation, type Overlays, type Pose, type Section, type View } from './viewport'
 import { openEnclosure, showBoard, showSchematic } from '../electronics/state'
 import { spiceCommentTokens, spiceLanguage } from '../electronics/spice-mode'
@@ -29,7 +31,7 @@ import { BomArea } from './bom'
 import { FINISHES } from '../analysis/materials'
 import { CIRCUIT_TEMPLATE, CircuitArea, CircuitHeader, circuitDiags, circuitRun } from './circuit'
 import { sampleWith, track } from './usage'
-import { PerformanceArea, ServerArea, SpendArea, UsageArea } from './insights'
+import { AnalyticsArea } from './insights'
 import {
   Areas, areaHints, defineArea, findAreas, hovered, leafExists, maximized, resetWorkspace, setWorkspace, splitArea, toggleArea, toggleMaximize,
   workspaces, activeId, active as activeSpace, type Leaf,
@@ -37,6 +39,7 @@ import {
 import { THEMES, motion, setMotion, setTheme, theme, type Motion } from './themes'
 import { AnalysisPanel, HeatLegend, heatmap, materialColors, materials as materialsVersion, sectionAreas } from './analysis'
 import { analysisMaterial, catalogMasses, idOf, massCentre, massOf } from '../analysis/bom'
+import { activateOnKey, download, loadLS, saveLS } from './util'
 import './style.css'
 import './themes.css'
 
@@ -48,22 +51,20 @@ const palette = signal<null | 'files' | 'commands'>(null)
 const helpOpen = signal(false)
 /** Cursor line and column in the editor, for the status bar. */
 const cursor = signal<[number, number]>([1, 1])
-const stored = (k: string, d: string) => { try { return localStorage.getItem(k) ?? d } catch { return d } }
-const keep = (k: string, v: string) => { try { localStorage.setItem(k, v) } catch { /* private mode */ } }
-export const navigation = signal<Navigation>(stored('scad.nav', 'default') as Navigation)
+export const navigation = signal<Navigation>(loadLS('scad.nav', 'default') as Navigation)
 const recent = signal<string[]>((() => {
-  try { const v = JSON.parse(stored('scad.recent', '[]')); return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [] } catch { return [] }
+  const v = loadLS('scad.recent', [] as string[])
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []
 })())
 effect(() => {
   const f = active.value
   if (!f) return
   const next = [f, ...recent.peek().filter(x => x !== f)].slice(0, 12)
   recent.value = next
-  keep('scad.recent', JSON.stringify(next))
+  saveLS('scad.recent', JSON.stringify(next))
 })
 
 const lineOf = (file: string, pos: number) => ((file === active.value ? text.value : disk.get(file)) ?? '').slice(0, pos).split('\n').length
-const parsed = (src: string, file: string) => parse(src, file)
 
 function pathTo(t: TreeNode | null | undefined, id: number): TreeNode[] {
   if (!t) return []
@@ -109,14 +110,25 @@ function showFile(f: string) {
   if (ext === 'stl') return act(() => previewStl(f))()
   if (ext === 'kicad_pcb') return showBoard(f)
   if (ext === 'kicad_sch') return showSchematic(f)
+  if (isManifest(f)) return flash(manifestNote(f))
   clearPreview()
   void open(f)
+}
+
+/** What a project.json or part.json row says when clicked: they are edited outside the IDE. */
+function manifestNote(f: string) {
+  const errs = manifestErrors.value.filter(e => e.file === f)
+  if (errs.length) return `${f}: ${errs.map(e => e.message).join('; ')}`
+  const proj = projects.value.find(p => `${p.dir}/project.json` === f)
+  if (proj) return `${f}: project "${proj.name}", ${proj.models.length} model${proj.models.length === 1 ? '' : 's'} (edit it in a text editor; it reloads on save)`
+  const parts = [...partsByModel.value].find(([m]) => m.slice(0, m.lastIndexOf('/') + 1) + 'part.json' === f)?.[1]
+  return `${f}: ${parts ? `${parts.length} declared part${parts.length === 1 ? '' : 's'}` : 'manifest'} (edit it in a text editor; it reloads on save)`
 }
 
 /** Keyboard access for clickable rows: focusable, Enter or Space acts like a click. */
 const pressable = (f: () => void) => ({
   role: 'treeitem' as const, tabIndex: 0,
-  onKeyDown: (e: KeyboardEvent) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); f() } },
+  onKeyDown: activateOnKey(f),
 })
 
 const typing = (e: Event) => {
@@ -136,6 +148,7 @@ function App() {
       if (mod(e) && !e.altKey && k === 'p') { e.preventDefault(); openPalette(e.shiftKey ? 'commands' : 'files') }
       else if (mod(e) && !e.altKey && !e.shiftKey && k === 'k') { e.preventDefault(); openPalette('commands') }
       else if (e.ctrlKey && e.code === 'Space' && !typing(e)) { e.preventDefault(); toggleMaximize() }
+      else if (mod(e) && e.shiftKey && !e.altKey && k === 'f') { e.preventDefault(); toggleFullscreen() }
     }
     // Blender-style: plain keys act on the area under the pointer, unless typing somewhere
     const local = (e: KeyboardEvent) => {
@@ -167,6 +180,7 @@ function TopBar() {
   return (
     <header class="topbar">
       <b class="brand">scad-editor</b>
+      <ProjectPicker />
       <nav class="workspaces" aria-label="workspaces">
         {workspaces.value.map(w => (
           <button key={w.id} class={w.id === activeId.value ? 'on' : ''} onClick={() => setWorkspace(w.id)}>{w.label}</button>
@@ -179,13 +193,40 @@ function TopBar() {
       </label>
       <button disabled={!result.value?.ok} title="download every part as an STL (a .zip when there are several)"
         onClick={act(async () => { track('export:stl'); flash(`downloaded ${await exportStl()}`) })}>Export STL</button>
+      <button disabled={!result.value?.ok} title="download the project as a zip (all source files + STLs, BOM, shopping list)"
+        onClick={act(async () => { track('export:zip'); const z = await exportProjectZip(); flash(`downloaded ${z}`) })}>Export Project Zip</button>
       <span class="grow" />
       <ThemePicker />
-      <button class={findAreas('chat').length ? 'on' : ''} onClick={() => toggleArea('chat')} title="open or close a chat area">Chat</button>
+      <button class={findAreas('agent').length ? 'on' : ''} onClick={() => toggleArea('agent')} title="open or close the agent panel (chat + voice)">Agent</button>
       <button onClick={() => { keysOpen.value = true }} title="paste or remove API keys (Claude, OpenAI, ElevenLabs …)" aria-label="API keys">🔑</button>
       <button onClick={() => openPalette('commands')} title="command palette (⌘K)" aria-label="command palette">⌘K</button>
       <button onClick={() => { helpOpen.value = true }} title="keyboard shortcuts (?)" aria-label="keyboard shortcuts">?</button>
     </header>
+  )
+}
+
+/** Only with a project.json somewhere: picks which project the file list, quick open and agent see. */
+function ProjectPicker() {
+  const list = projects.value, errs = manifestErrors.value
+  if (!list.length && !errs.length) return null
+  const cur = list.some(p => p.dir === activeProject.value) ? activeProject.value! : ''
+  return (
+    <>
+      {list.length > 0 && (
+        <label class="theme-picker" title="project: scopes the file list, quick open and the agent (new conversations)">
+          <span aria-hidden="true">▣</span>
+          <select value={cur} aria-label="project" onChange={e => act(() => setActiveProject((e.target as HTMLSelectElement).value || null))()}>
+            <option value="">All files</option>
+            {list.map(p => <option key={p.dir} value={p.dir} title={p.description}>{p.name}</option>)}
+          </select>
+        </label>
+      )}
+      {errs.length > 0 && (
+        <button class="bad" title={errs.map(e => `${e.file}: ${e.message}`).join('\n')} onClick={() => flash(`${errs[0].file}: ${errs[0].message}${errs.length > 1 ? ` (+${errs.length - 1} more)` : ''}`)}>
+          ⚠ {errs.length} manifest problem{errs.length === 1 ? '' : 's'}
+        </button>
+      )}
+    </>
   )
 }
 
@@ -270,15 +311,15 @@ function commands(): Command[] {
     { label: 'Area: split vertically', hint: 'area under the pointer', run: () => target && splitArea(target, 'row') },
     { label: 'Area: split horizontally', hint: 'area under the pointer', run: () => target && splitArea(target, 'col') },
     { label: 'Area: maximize / restore', hint: 'Ctrl Space', run: () => toggleMaximize(target ?? maximized.value) },
-    { label: 'Toggle chat area', run: () => toggleArea('chat') },
-    { label: 'Toggle voice area', run: () => toggleArea('voice', 0.72) },
+    { label: '3D view: fullscreen (Esc to exit)', hint: '⌘⇧F', run: () => toggleFullscreen() },
+    { label: 'Toggle agent panel (chat + voice)', run: () => toggleArea('agent') },
     { label: 'Toggle PCB area', run: () => toggleArea('pcb', 0.55) },
     { label: 'Toggle schematic area', run: () => toggleArea('schematic', 0.55) },
     { label: 'Toggle board checks & BOM', run: () => toggleArea('boardchecks', 0.68) },
     { label: 'Toggle circuit simulator', run: () => toggleArea('circuit', 0.6) },
     { label: 'Toggle calculators', run: () => toggleArea('calculators', 0.72) },
     { label: 'New circuit (.cir)', run: () => newFile(active.value ? parentOf(active.value) : '', 'circuit.cir') },
-    { label: 'Voice: start a call', run: () => { if (!findAreas('voice').length) toggleArea('voice', 0.72); startCall() } },
+    { label: 'Agent: start a voice call', run: () => { if (!findAreas('agent').length) toggleArea('agent'); startCall() } },
     { label: 'Toggle analysis area', run: () => toggleArea('analysis', 0.7) },
     { label: 'File: save', hint: '⌘S', run: () => { save().catch(e => flash(e.message)) } },
     { label: 'File: export STL', run: act(async () => flash(`downloaded ${await exportStl()}`)) },
@@ -296,9 +337,18 @@ function commands(): Command[] {
 
 function setNavigation(n: Navigation) {
   navigation.value = n
-  keep('scad.nav', n)
+  saveLS('scad.nav', n)
   for (const v of viewports.values()) v.setNavigation(n)
   flash(n === 'blender' ? 'Blender navigation: middle-drag orbits, Shift+middle pans, wheel zooms' : 'Default navigation: left-drag orbits, right-drag pans')
+}
+
+/** Toggle browser fullscreen on the 3D view under the pointer (its whole area incl. overlays). */
+function toggleFullscreen() {
+  const vp = hovered.value ? viewports.get(hovered.value) : undefined
+  const el = vp?.renderer.domElement.closest('.viewport') ?? document.querySelector('.viewport')
+  if (!el) return
+  if (document.fullscreenElement === el) { if (document.exitFullscreen) void document.exitFullscreen() }
+  else if (el.requestFullscreen) void el.requestFullscreen().catch(() => {})
 }
 
 /** Save what a viewport shows as a PNG. */
@@ -311,10 +361,8 @@ function screenshot(vp: Viewport | undefined) {
   const url = vp.renderer.domElement.toDataURL('image/png')
   vp.scene.background = bg
   vp.requestRender()
-  const a = document.createElement('a')
-  a.href = url
-  a.download = `${(active.value ?? 'model').split('/').pop()!.replace(/\.scad$/, '')}.png`
-  a.click()
+  const png = Uint8Array.from(atob(url.split(',')[1]), c => c.charCodeAt(0))
+  download(`${(active.value ?? 'model').split('/').pop()!.replace(/\.scad$/, '')}.png`, new Blob([png], { type: 'image/png' }))
 }
 
 function Palette({ mode, close }: { mode: 'files' | 'commands'; close: () => void }) {
@@ -331,7 +379,8 @@ function Palette({ mode, close }: { mode: 'files' | 'commands'; close: () => voi
       return rank(q, all.map(c => c.label)).map(l => byLabel.get(l)!)
     }
     // recent files first when nothing is typed
-    const pool = q ? files.value : [...recent.value.filter(f => files.value.includes(f)), ...files.value.filter(f => !recent.value.includes(f))]
+    const all = scopedFiles.value
+    const pool = q ? all : [...recent.value.filter(f => all.includes(f)), ...all.filter(f => !recent.value.includes(f))]
     return (q ? rank(q, pool) : pool).map(f => ({ label: f, hint: recent.value.includes(f) && !q ? 'recent' : '', run: () => showFile(f) }))
   }, [q, mode])
   const hits = items.slice(0, 60)
@@ -367,7 +416,7 @@ function Palette({ mode, close }: { mode: 'files' | 'commands'; close: () => voi
 
 const SHORTCUTS: [string, string][] = [
   ['⌘P', 'open a file (recent first)'], ['⌘K or ⇧⌘P', 'command palette'], ['⌘S', 'save'], ['⌘/', 'comment / uncomment lines'],
-  ['⌘-click or F12', 'go to definition'], ['?', 'this help'], ['Ctrl Space', 'maximize / restore the area under the pointer'],
+  ['⌘-click or F12', 'go to definition'], ['?', 'this help'], ['Ctrl Space', 'maximize / restore the area under the pointer'], ['⌘⇧F', 'fullscreen the 3D view'],
   ['1 · 3 · 7', '3D view: front · right · top (with Ctrl: back · left · bottom)'], ['0', '3D view: isometric'], ['5', '3D view: perspective / orthographic'],
   ['2 4 6 8', '3D view: orbit in 15° steps'], ['. or Home', '3D view: frame selection / everything'],
   ['click geometry', 'select the instance and jump to its code'], ['drag a divider', 'resize areas (double-click evens them)'],
@@ -448,8 +497,8 @@ const draggable = (path: string) => ({
 })
 
 function FileList() {
-  const all = files.value
-  const folders = ['', ...dirs.value]
+  const all = scopedFiles.value
+  const folders = ['', ...scopedDirs.value]
   const depth = (p: string) => (p ? p.split('/').length : 0)
   return (
     <div class="files">
@@ -477,11 +526,11 @@ function FileList() {
             )}
             {inside.map(f => {
               const stl = f.toLowerCase().endsWith('.stl')
-              const board = /\.kicad_pcb$/i.test(f), kicad = board || /\.kicad_sch$/i.test(f)
+              const board = /\.kicad_pcb$/i.test(f), kicad = board || /\.kicad_sch$/i.test(f), manifest = isManifest(f)
               return (
-                <div key={f} class={`file-row tree-row ${f === (preview.value?.path ?? active.value) ? 'on' : ''} ${stl ? 'stl' : ''} ${kicad ? 'kicad' : ''}`}
+                <div key={f} class={`file-row tree-row ${f === (preview.value?.path ?? active.value) ? 'on' : ''} ${stl ? 'stl' : ''} ${kicad || manifest ? 'kicad' : ''}`}
                   style={{ paddingLeft: 18 + Math.max(0, depth(dir)) * 12 }}
-                  onClick={() => showFile(f)} title={stl ? `${f} (click to preview)` : kicad ? `${f} (KiCad, read-only: click to view)` : f} {...draggable(f)} {...pressable(() => showFile(f))}>
+                  onClick={() => showFile(f)} title={stl ? `${f} (click to preview)` : kicad ? `${f} (KiCad, read-only: click to view)` : manifest ? `${f} (manifest: edit it in a text editor)` : f} {...draggable(f)} {...pressable(() => showFile(f))}>
                   <span class="grow">{f.split('/').pop()}</span>
                   <span class="row-actions" onClick={e => e.stopPropagation()}>
                     {board && <button title="open or make an enclosure model for this board" onClick={act(() => openEnclosure(f))}>⧈</button>}
@@ -584,14 +633,13 @@ function viewState(id: string) {
   let s = viewStates.get(id)
   if (!s) {
     // panel and overlay choices carry over to new 3D views; cuts, tools and local view don't
-    let saved: Partial<ViewState> = {}
-    try { saved = JSON.parse(localStorage.getItem('scad.view') ?? '{}') } catch { /* defaults */ }
+    const saved = loadLS('scad.view', {} as Partial<ViewState>)
     // a preset's look (Shading starts in PBR) is that area's own: it doesn't carry over to new 3D views
     const hint = areaHints.get(id), pinned = hint && Object.hasOwn(LOOKS, hint) ? { look: hint as Look } : null
     s = signal<ViewState>({ ...VIEW_DEFAULTS, ...saved, overlays: { ...OVERLAYS, ...saved.overlays }, section: null, measuring: false, isolated: null, ...pinned })
     if (!pinned) effect(() => {
       const { toolbar, sidebar, overlays, color, fov, display, look } = s!.value
-      keep('scad.view', JSON.stringify({ toolbar, sidebar, overlays, color, fov, display, look }))
+      saveLS('scad.view', JSON.stringify({ toolbar, sidebar, overlays, color, fov, display, look }))
     })
     viewStates.set(id, s)
   }
@@ -1167,31 +1215,6 @@ function Outliner() {
   )
 }
 
-// --- inspector (tabbed panel) -------------------------------------------------
-
-function Tabs() {
-  const [tab, setTab] = useState<'instances' | 'ast' | 'parts' | 'console'>('instances')
-  const r = result.value
-  const issues = r ? r.diags.length : 0
-  const failing = r ? r.checks.filter(c => !c.pass).length : 0
-  return (
-    <div class="inspector">
-      <nav class="tabs" role="tablist">
-        <button role="tab" aria-selected={tab === 'instances'} class={tab === 'instances' ? 'on' : ''} onClick={() => setTab('instances')}>Instances</button>
-        <button role="tab" aria-selected={tab === 'ast'} class={tab === 'ast' ? 'on' : ''} onClick={() => setTab('ast')}>AST</button>
-        <button role="tab" aria-selected={tab === 'parts'} class={tab === 'parts' ? 'on' : ''} onClick={() => setTab('parts')}>Parts & checks{failing ? ` (${failing}✗)` : ''}</button>
-        <button role="tab" aria-selected={tab === 'console'} class={tab === 'console' ? 'on' : ''} onClick={() => setTab('console')}>Console{issues ? ` (${issues})` : ''}</button>
-      </nav>
-      <div class="tab-body">
-        {tab === 'instances' && <Instances />}
-        {tab === 'ast' && <AstPanel />}
-        {tab === 'parts' && <PartsPanel />}
-        {tab === 'console' && <ConsolePanel />}
-      </div>
-    </div>
-  )
-}
-
 const fmtBox = (b: [number[], number[]] | null) => (b ? b[1].map((x, i) => +(x - b[0][i]).toFixed(2)).join(' × ') : '')
 
 function Instances() {
@@ -1272,7 +1295,7 @@ function AstPanel() {
   const [showExpr, setShowExpr] = useState(false)
   const src = text.value
   const file = active.value ?? ''
-  const r = useMemo(() => parsed(src, file), [src, file])
+  const r = useMemo(() => parse(src, file), [src, file])
   const items = useMemo(() => r.stmts.filter(s => s.type !== 'empty').map(s => stmtItem(s, src, showExpr)), [r, showExpr])
   return (
     <div class="tree">
@@ -1301,7 +1324,7 @@ function Params() {
   const src = text.value
   const file = active.value ?? ''
   void result.value // an included file's edit (here or on disk) re-runs the model: re-read it then
-  const stmts = useMemo(() => parsed(src, file).stmts, [src, file])
+  const stmts = useMemo(() => parse(src, file).stmts, [src, file])
   const params = useMemo(() => extractParams(stmts, src), [stmts, src])
   // included files' parameters (zyn_node.scad's can size lives in dims.scad), each under its file name
   const included = includedParams(stmts, file, fileText)
@@ -1368,26 +1391,78 @@ function ParamRow({ p }: { p: Param }) {
   )
 }
 
+function setPartShown(name: string, show: boolean) {
+  const next = new Set(hiddenParts.value)
+  show ? next.delete(name) : next.add(name)
+  hiddenParts.value = next
+  for (const v of viewports.values()) v.setHidden(name, !show)
+}
+
+/** A model with a part.json: its declared parts (where each comes from, export target, checks), then
+ *  any evaluated part it leaves out. */
+function DeclaredParts({ file, r, checks, exportPart }: { file: string; r: EvalResult; checks: CheckOut[]; exportPart: (name: string) => void }) {
+  const declared = declaredParts(file, r)!
+  const hidden = hiddenParts.value
+  const covered = new Set(declared.flatMap(d => (d.part ? [d.part.name] : [])))
+  const rest = r.parts.filter(p => p.kind === 'printed' && !covered.has(p.name))
+  return (
+    <>
+      <div class="dim">Declared in part.json · exports as {declaredStlPath(file, '<part>').split('/').pop()}</div>
+      <table>
+        <thead><tr><th /><th>part</th><th>from</th><th>size (mm)</th><th>checks</th><th /></tr></thead>
+        <tbody>
+          {declared.map(d => {
+            const mine = d.part ? checks.filter(c => c.parts.includes(d.part!.name)) : []
+            const bad = mine.filter(c => !c.pass).length
+            return (
+              <tr key={d.name}>
+                <td>{d.part && <input type="checkbox" aria-label={`show ${d.name}`} checked={!hidden.has(d.part.name)} onChange={e => setPartShown(d.part!.name, (e.target as HTMLInputElement).checked)} />}</td>
+                <td class="mono">{d.name}{d.part && d.part.count > 1 && <span class="dim"> ×{d.part.count}</span>}</td>
+                <td class={d.status === 'missing' ? 'bad' : 'dim'}>
+                  {d.status === 'part' ? `part("${d.part!.name}")` : d.status === 'module' ? `${d.module}() alone` : d.module ? `not found: no part("${d.name}") or ${d.module}()` : `not found: no part("${d.name}")`}
+                </td>
+                <td>{d.part ? fmtBox(d.part.bbox) : <span class="dim">{d.status === 'module' ? 'made on export' : '—'}</span>}</td>
+                <td class={bad ? 'bad' : mine.length ? 'ok' : 'dim'}>{!mine.length ? '—' : bad ? `✗ ${bad}/${mine.length}` : `✓ ${mine.length}`}</td>
+                <td>{d.export === 'none' ? <span class="dim" title='"export": "none" in part.json'>not exported</span>
+                  : <button disabled={d.status === 'missing'} aria-label={`export ${d.name} STL`} title={declaredStlPath(file, d.name)} onClick={() => exportPart(d.name)}>Export STL</button>}</td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+      {rest.length > 0 && <div class="dim">Not in part.json (not exported): {rest.map(p => p.name).join(', ')}</div>}
+    </>
+  )
+}
+
 function PartsPanel() {
   const r = shown.value?.result
   const latest = result.value?.ok ? result.value : r // during an error, keep the last good checks
   const hidden = hiddenParts.value
   if (!r) return <div class="empty">No geometry yet.</div>
   const exportPart = (name: string) => act(async () => flash(`downloaded ${await exportStl(name)}`))()
+  const file = active.value
+  // a broken part.json is ignored (every part() exports as usual): say why here, not only in the top bar
+  const errs = file ? manifestErrors.value.filter(e => e.file === `${file.slice(0, file.lastIndexOf('/') + 1)}part.json`) : []
+  const problems = errs.map((e, i) => <div key={i} class="bad">{e.file}: {e.message}</div>)
+  if (file && partsByModel.value.has(file)) {
+    return (
+      <div class="parts">
+        {problems}
+        <DeclaredParts file={file} r={r} checks={latest?.checks ?? []} exportPart={exportPart} />
+        <Checks checks={latest?.checks ?? []} />
+      </div>
+    )
+  }
   return (
     <div class="parts">
+      {problems}
       <table>
         <thead><tr><th /><th>part</th><th>size (mm)</th><th>volume</th><th>bodies</th><th /></tr></thead>
         <tbody>
           {r.parts.map(p => (
             <tr key={p.name}>
-              <td><input type="checkbox" aria-label={`show ${p.name}`} checked={!hidden.has(p.name)} onChange={e => {
-                const show = (e.target as HTMLInputElement).checked
-                const next = new Set(hidden)
-                show ? next.delete(p.name) : next.add(p.name)
-                hiddenParts.value = next
-                for (const v of viewports.values()) v.setHidden(p.name, !show)
-              }} /></td>
+              <td><input type="checkbox" aria-label={`show ${p.name}`} checked={!hidden.has(p.name)} onChange={e => setPartShown(p.name, (e.target as HTMLInputElement).checked)} /></td>
               <td class="mono">{p.name}{p.count > 1 && <span class="dim"> ×{p.count}</span>}</td>
               <td>{fmtBox(p.bbox)}</td>
               <td>{(p.volume / 1000).toFixed(2)} cm³</td>
@@ -1397,14 +1472,22 @@ function PartsPanel() {
           ))}
         </tbody>
       </table>
+      <Checks checks={latest?.checks ?? []} />
+    </div>
+  )
+}
+
+function Checks({ checks }: { checks: CheckOut[] }) {
+  return (
+    <>
       <h4>Checks</h4>
-      {!latest?.checks.length && <div class="dim">No checks. Add <code>check("label", condition);</code> to the file.</div>}
-      {latest?.checks.map((c, i) => (
+      {!checks.length && <div class="dim">No checks. Add <code>check("label", condition);</code> to the file.</div>}
+      {checks.map((c, i) => (
         <div key={i} class={`check ${c.pass ? 'ok' : 'bad'}`} onClick={() => goto(c.site)}>
           {c.pass ? '✓' : '✗'} {c.label} <span class="dim">{c.detail}</span>
         </div>
       ))}
-    </div>
+    </>
   )
 }
 
@@ -1432,20 +1515,15 @@ defineArea('editor', { label: 'Code', icon: '✎', single: true, render: () => <
 defineArea('viewport', { label: '3D View', icon: '◆', render: l => <ViewPane id={l.id} />, header: l => <ViewHeader id={l.id} /> })
 defineArea('files', { label: 'Files', icon: '🗀', render: () => <FileList /> })
 defineArea('params', { label: 'Parameters', icon: '⚙', render: () => <div class="params-area"><Params /></div> })
-defineArea('inspector', { label: 'Inspector', icon: '☰', render: () => <Tabs /> })
 defineArea('instances', { label: 'Instances', icon: '⌥', render: () => <div class="tab-body"><Instances /></div> })
 defineArea('ast', { label: 'AST', icon: '⟨⟩', render: () => <div class="tab-body"><AstPanel /></div> })
 defineArea('parts', { label: 'Parts & Checks', icon: '✓', render: () => <div class="tab-body"><PartsPanel /></div> })
 defineArea('console', { label: 'Console', icon: '›_', render: () => <div class="tab-body"><ConsolePanel /></div> })
-defineArea('chat', { label: 'Chat', icon: '✦', single: true, render: () => <Chat /> })
-defineArea('voice', { label: 'Voice', icon: '◉', single: true, render: () => <VoiceArea />, header: () => <VoiceHeader /> })
+defineArea('agent', { label: 'Agent', icon: '✦', single: true, render: () => <Agent /> })
 defineArea('analysis', { label: 'Analysis', icon: '∿', render: () => <AnalysisPanel /> })
 defineArea('outliner', { label: 'Outliner', icon: '☷', render: () => <Outliner /> })
 defineArea('bom', { label: 'BOM', icon: '≡', render: () => <BomArea /> })
-defineArea('usage', { label: 'Usage', icon: '◷', render: () => <div class="tab-body"><UsageArea /></div> })
-defineArea('performance', { label: 'Performance', icon: '⏱', render: () => <div class="tab-body"><PerformanceArea /></div> })
-defineArea('spend', { label: 'LLM Spend', icon: '$', render: () => <div class="tab-body"><SpendArea /></div> })
-defineArea('server', { label: 'Server', icon: '⇄', render: () => <div class="tab-body"><ServerArea /></div> })
+defineArea('analytics', { label: 'Analytics', icon: '◷', render: () => <AnalyticsArea /> })
 defineArea('pcb', { label: 'PCB', icon: '▦', render: l => <PcbArea id={l.id} />, header: l => <PcbHeader id={l.id} /> })
 defineArea('schematic', { label: 'Schematic', icon: '⌁', render: l => <SchematicArea id={l.id} />, header: l => <SchematicHeader id={l.id} /> })
 defineArea('boardchecks', { label: 'Board Checks', icon: '☑', render: () => <BoardChecksArea /> })

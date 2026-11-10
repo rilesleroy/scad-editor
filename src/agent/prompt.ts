@@ -2,8 +2,10 @@
 // thinking both require the prefix to stay byte-identical). Live state rides on each user turn.
 import type { Stmt } from '../lang/ast'
 import { parse } from '../lang/parser'
-import { normPath } from '../lang/eval'
-import { active, dirty, disk, fileText, files, highlight, shown } from '../ui/store'
+import { norm } from '../lang/defs'
+import { active, dirty, disk, fileText, highlight, partsByModel, project, scopedFiles, shown } from '../ui/store'
+import { prefs, prefsBlock } from './prefs'
+import { inScope, type Project } from '../ui/manifest'
 
 const BASE = `You are the CAD agent inside scad-editor, a browser IDE for OpenSCAD with electronics tools. You change .scad models (and SPICE netlists); the IDE re-evaluates them instantly and the user sees the result in a live 3D view next to this chat.
 
@@ -46,10 +48,12 @@ Millimetres. Z is up; the front of a part faces −Y. Model printable parts in p
 3. Use inspect for numbers and render to see the shape. Don't render after every small edit.
 4. Stop when the checks pass and the model does what was asked. Then summarize what you changed in a few short lines.`
 
-/** Signatures (with their doc comments) of modules and functions the open file includes or uses. */
-function libraryApi(entry: string): string {
+/** Signatures (with their doc comments) of modules and functions the open file includes or uses. With a
+ *  project, files outside it are named but neither inlined nor followed (the agent can grep them). */
+function libraryApi(entry: string, scope: Project | null): string {
   const seen = new Set<string>()
   const out: string[] = []
+  const named = new Set<string>()
   const visit = (file: string) => {
     const src = disk.get(file)
     if (src === undefined || seen.has(file)) return
@@ -58,8 +62,13 @@ function libraryApi(entry: string): string {
     for (const s of stmts) {
       if (s.type !== 'include' && s.type !== 'use') continue
       const dir = file.includes('/') ? file.slice(0, file.lastIndexOf('/') + 1) : ''
-      const target = [normPath(dir + s.path), normPath(s.path)].find(p => disk.has(p))
+      const target = [norm(dir + s.path), norm(s.path)].find(p => disk.has(p))
       if (!target) continue
+      if (scope && !inScope(target, scope)) {
+        if (!named.has(target)) out.push(`## ${target} (${s.type}d by ${file}; outside project ${scope.name}: grep it by path for signatures)`)
+        named.add(target)
+        continue
+      }
       const defs = signatures(parse(disk.get(target)!, target).stmts, disk.get(target)!)
       if (defs.length) out.push(`## ${target} (${s.type}d by ${file})\n${defs.join('\n')}`)
       visit(target)
@@ -89,11 +98,23 @@ function signatures(stmts: Stmt[], src: string): string[] {
 }
 
 export function systemPrompt(): string {
-  const listed = files.value.filter(f => /\.(scad|cir|sp|kicad_pcb|kicad_sch)$/i.test(f))
-  const lib = active.value ? libraryApi(active.value) : ''
+  const p = project.value
+  const listed = scopedFiles.value.filter(f => /\.(scad|cir|sp|kicad_pcb|kicad_sch)$/i.test(f))
+  const activeInScope = p && active.value ? inScope(active.value, p) : true
+  const scoped = activeInScope ? p : null // editing a shared/out-of-project file: show its full include tree
+  const lib = active.value ? libraryApi(active.value, scoped) : ''
+  const about = p
+    ? `Active project: ${p.name} (${p.dir}/)${p.description ? ` — ${p.description}` : ''}\n` +
+      `Models: ${p.models.join(', ') || 'none'}\nLibraries: ${p.lib.join(', ') || 'none'}\n` +
+      'Only the project\'s files are listed; everything under the project folder (plus its models and libraries) is visible; files outside still resolve in include/use and can be viewed or grepped by path.\n'
+    : ''
+  const declared = [...partsByModel.value].filter(([m]) => !p || inScope(m, p))
   return [
     BASE,
-    `# Project\nFiles:\n${listed.map(f => `- ${f}${/\.kicad_/i.test(f) ? ' (KiCad, read-only)' : ''}`).join('\n')}`,
+    `# Project\n${about}Files:\n${listed.map(f => `- ${f}${/\.kicad_/i.test(f) ? ' (KiCad, read-only)' : ''}`).join('\n')}`,
+    declared.length && '# Declared parts (part.json)\nThese models list their parts in a part.json: export_stl exports only those parts (by name), as <model>-<part>.stl beside the model; a part comes from part("name"), else from evaluating its module alone.\n' +
+      declared.map(([m, ds]) => `- ${m}: ${ds.map(d => `${d.name}${d.module && d.module !== d.name ? ` (module ${d.module})` : ''}${d.export === 'none' ? ' (not exported)' : ''}`).join(', ')}`).join('\n'),
+    prefsBlock(prefs.value),
     lib && `# Library available to the open file\n${lib}`,
   ].filter(Boolean).join('\n\n')
 }

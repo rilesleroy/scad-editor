@@ -9,6 +9,7 @@ import { board, focusPcb, schFocus, schematic, schematicChoice, schematicPath, s
 import type { Vec2 } from '../lang/kicad'
 import { files, flash } from './store'
 import { track } from './usage'
+import { naturalCompare, segDist } from './util'
 import './schematic.css'
 
 type Box = [Vec2, Vec2]
@@ -39,11 +40,6 @@ const grow = (b: Box | null, p: Vec2): Box =>
 const union = (a: Box | null, b: Box) => grow(grow(a, b[0]), b[1])
 const mid = (b: Box): Vec2 => [(b[0][0] + b[1][0]) / 2, (b[0][1] + b[1][1]) / 2]
 const inside = (p: Vec2, b: Box) => p[0] >= b[0][0] && p[0] <= b[1][0] && p[1] >= b[0][1] && p[1] <= b[1][1]
-function segDist(p: Vec2, a: Vec2, b: Vec2) {
-  const dx = b[0] - a[0], dy = b[1] - a[1], l = dx * dx + dy * dy
-  const t = l ? Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l)) : 0
-  return Math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy)
-}
 
 /** SVG path of KiCad's three-point arc (start, a point on it, end); a line when they're collinear. */
 export function arcPath(a: Vec2, m: Vec2, b: Vec2): string {
@@ -517,8 +513,6 @@ function SchView({ id, path, sch, nets, issues }: { id: string; path: string; sc
 
 // --- side panel ------------------------------------------------------------------------------------
 
-const natural = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true })
-
 function Panel({ u, sch, nets, issues, showRef, showNet, pick }: {
   u: Ui; sch: Schematic; nets: Net[]; issues: ErcIssue[]; showRef: (r: string) => void; showNet: (n: string) => void; pick: (r: string) => void
 }) {
@@ -528,10 +522,10 @@ function Panel({ u, sch, nets, issues, showRef, showNet, pick }: {
   const parts = useMemo(() => {
     const seen = new Map<string, SchSymbol>()
     for (const s of sch.symbols) if (!s.power && !seen.has(s.ref)) seen.set(s.ref, s)
-    return [...seen.values()].sort((a, b) => natural(a.ref, b.ref))
+    return [...seen.values()].sort((a, b) => naturalCompare(a.ref, b.ref))
   }, [sch])
   const f = filter.trim().toLowerCase()
-  const shownNets = useMemo(() => [...nets].sort((a, b) => natural(a.name, b.name))
+  const shownNets = useMemo(() => [...nets].sort((a, b) => naturalCompare(a.name, b.name))
     .filter(n => !f || n.name.toLowerCase().includes(f) || n.pins.some(p => p.ref.toLowerCase() === f)), [nets, f])
   const errors = issues.filter(i => i.severity === 'error').length
   const row = (on: () => void) => ({ tabIndex: 0, onClick: on, onKeyDown: (e: KeyboardEvent) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); on() } } })

@@ -111,6 +111,7 @@ body.dragging canvas, body.dragging .cm-editor { pointer-events: none; }
 
 /* --- 3D view ------------------------------------------------------------------------------ */
 .viewport { position: absolute; inset: 0; background: var(--view-bg); }
+.viewport:fullscreen { width: 100%; height: 100%; }
 .viewport canvas { display: block; position: relative; z-index: 1; }
 .preview-banner { position: absolute; bottom: 8px; left: 8px; right: 8px; display: flex; gap: 10px; align-items: center; padding: 6px 10px; z-index: 2;
   background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); backdrop-filter: var(--blur); -webkit-backdrop-filter: var(--blur); }
@@ -181,6 +182,18 @@ button.link { background: none; border: none; color: var(--dim); padding: 0; tex
 .composer textarea { flex: 1; min-height: 56px; max-height: 200px; resize: vertical; padding: 6px; }
 .chat-hist { display: flex; gap: 4px; padding: 6px; border-bottom: 1px solid var(--line); }
 .chat-hist select { flex: 1; min-width: 0; }
+.agent-settings { display: flex; flex-direction: column; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--line); font-size: 12px; max-height: 46vh; overflow: auto; }
+.agent-settings .row { display: flex; align-items: center; gap: 6px; }
+.agent-settings label.row > select { flex: 1; min-width: 0; }
+.agent-settings label.row > input { flex: 1; min-width: 0; font-family: var(--mono); padding: 2px 4px; }
+.proposal { display: flex; align-items: center; gap: 6px; padding: 6px 8px; margin: 0 6px; background: var(--panel); border: 1px solid var(--accent); border-radius: var(--radius); font-size: 12px; }
+.proposal button { flex: none; }
+.prefs { display: flex; flex-direction: column; gap: 4px; border-top: 1px solid var(--line); padding-top: 6px; }
+.prefs-toggle { align-self: flex-start; text-transform: uppercase; letter-spacing: 0.05em; font-size: 11px; }
+.prefs-body { display: flex; flex-direction: column; gap: 4px; }
+.prefs-group { color: var(--dim); font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; margin-top: 4px; }
+.prefs label.row input[type=number] { width: 70px; flex: none; font-family: inherit; }
+.prefs-buttons { display: flex; gap: 6px; padding-top: 2px; }
 .undo-bar { display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-top: 1px solid var(--line); color: var(--dim); font-size: 12px; }
 .undo-bar .grow { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .meter { padding: 3px 8px; color: var(--dim); font-size: 11px; border-top: 1px solid var(--line); }
@@ -191,6 +204,18 @@ button.link { background: none; border: none; color: var(--dim); padding: 0; tex
 .voice-dot.listening { background: var(--ok); }
 .voice-dot.speaking { background: var(--accent); }
 .voice-lines { overflow: auto; min-height: 40px; display: flex; flex-direction: column; gap: 3px; font-size: 12px; line-height: 1.4; }
+.voice-bar { display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-top: 1px solid var(--line); font-size: 12px; }
+.composer button.mic { flex: none; font-size: 14px; padding: 2px 8px; }
+.thinking { display: flex; align-items: center; gap: 8px; }
+.thinking .dots { display: inline-flex; gap: 3px; }
+.thinking .dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); opacity: .35; animation: think 1.2s ease-in-out infinite; }
+.thinking .dots i:nth-child(2) { animation-delay: .15s; }
+.thinking .dots i:nth-child(3) { animation-delay: .3s; }
+.thinking .subagents { display: inline-flex; gap: 2px; font-family: var(--mono); font-size: 11px; }
+.thinking .subagents span { padding: 0 4px; border: 1px solid var(--line); border-radius: 3px; }
+.thinking .subagents span.running { color: var(--accent); }
+@keyframes think { 0%,100% { opacity: .35; transform: translateY(0); } 50% { opacity: 1; transform: translateY(-3px); } }
+@media (prefers-reduced-motion: reduce) { .thinking .dots i { animation: none; opacity: .6; } }
 .voice-line b { color: var(--dim); font-weight: 600; margin-right: 4px; }
 .voice-line.user b { color: var(--accent); }
 .plan { display: flex; flex-direction: column; gap: 6px; min-height: 0; }

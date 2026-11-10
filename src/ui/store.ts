@@ -1,12 +1,19 @@
 // App state (signals), the kernel worker bridge, and the project file API.
-import { signal } from '@preact/signals'
+import { computed, signal } from '@preact/signals'
 import type { Span } from '../lang/ast'
-import type { EvalResult, TreeNode } from '../kernel/run'
+import type { EvalResult, PartOut, TreeNode } from '../kernel/run'
 import type { EvalRequest, MeshRequest, WorkerReply } from '../kernel/worker'
 import { catalogMasses, parseCatalog, type Catalog } from '../analysis/bom'
+import { bomCsv, partsBom, shoppingList } from '../analysis/bom'
 import { extractParams, formatParam, type ParamValue } from '../lang/params'
 import { parse } from '../lang/parser'
 import { binaryStl, parseStl, zip } from './stl'
+import { strToU8, zipSync } from 'fflate'
+import { download, loadLS, saveLS } from './util'
+import {
+  declaredStlPath, definesModule, dirInScope, entryOf, inScope, isManifest, moduleSource, projectOf, readManifests,
+  type ManifestError, type PartDecl, type Project,
+} from './manifest'
 
 export const files = signal<string[]>([])
 export const dirs = signal<string[]>([])
@@ -21,7 +28,7 @@ export const busy = signal(false)
 export const toast = signal<string | null>(null)
 /** An .stl shown in the viewport instead of the model (read-only). */
 export const preview = signal<{ path: string; positions: Float32Array; size: number[] } | null>(null)
-export const autosave = signal(stored('scad.autosave', 'on') !== 'off')
+export const autosave = signal(loadLS<string>('scad.autosave', 'on') !== 'off')
 
 /** Disk contents of every text file the editor opens (.scad models, .cir/.sp SPICE netlists);
  *  the active file's buffer may differ. */
@@ -35,6 +42,40 @@ export const boards = new Map<string, string>()
 export const schematics = new Map<string, string>()
 /** Bumped whenever a board or schematic is added, changed or removed (the maps aren't signals). */
 export const docsRev = signal(0)
+
+// --- projects and parts (manifest.ts): all empty without project.json / part.json files ---------------
+
+/** Text of every project.json and part.json. */
+const manifests = new Map<string, string>()
+export const projects = signal<Project[]>([])
+/** model entry (.scad) → the parts its part.json declares */
+export const partsByModel = signal<Map<string, PartDecl[]>>(new Map())
+export const manifestErrors = signal<ManifestError[]>([])
+/** The chosen project's folder; null = the whole tree. Kept while its project.json is missing or broken. */
+export const activeProject = signal<string | null>((() => { const v = loadLS<unknown>('scad.project', null); return typeof v === 'string' && v ? v : null })())
+export const project = computed(() => projects.value.find(p => p.dir === activeProject.value) ?? null)
+/** What the file list, quick open and the agent see: the active project's folders, else everything.
+ *  Evaluation still reads every file, so includes from outside the project resolve. */
+export const scopedFiles = computed(() => { const p = project.value; return p ? files.value.filter(f => inScope(f, p)) : files.value })
+export const scopedDirs = computed(() => { const p = project.value; return p ? dirs.value.filter(d => dirInScope(d, p)) : dirs.value })
+
+function reindex() {
+  const m = readManifests(manifests, files.value, dirs.value)
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
+  if (!same(m.projects, projects.value)) projects.value = m.projects
+  if (!same([...m.parts], [...partsByModel.value])) partsByModel.value = m.parts
+  if (!same(m.errors, manifestErrors.value)) manifestErrors.value = m.errors
+}
+
+/** Pick a project (null: everything); if the open file belongs elsewhere, open the project's first model. */
+export async function setActiveProject(dir: string | null) {
+  activeProject.value = dir
+  saveLS('scad.project', JSON.stringify(dir))
+  const p = project.value
+  if (!p || (active.value && projectOf(active.value, projects.value)?.dir === p.dir)) return
+  const first = p.models.map(m => entryOf(m, files.value)).find(Boolean)
+  if (first) await open(first)
+}
 const KICAD = /\.kicad_(pcb|sch)$/i
 const kicadMap = (p: string) => (/\.kicad_pcb$/i.test(p) ? boards : schematics)
 
@@ -54,15 +95,10 @@ const detached = {
 
 /** Set by the Editor component while one is mounted. */
 export const editor = { ...detached }
-export const detachEditor = () => { Object.assign(editor, detached) }
 
 /** Set by the viewport: base64 PNG of the model from the given views. */
 export const view = {
   snapshot: (_views: string[]): string | null => null,
-}
-
-function stored(key: string, fallback: string) {
-  try { return localStorage.getItem(key) ?? fallback } catch { return fallback }
 }
 
 // --- kernel worker -----------------------------------------------------------
@@ -82,6 +118,7 @@ let openSeq = 0
 worker.onmessage = (e: MessageEvent<WorkerReply>) => {
   const m = e.data
   if (m.type === 'mesh') return meshWaiters.get(m.seq)?.(m.positions)
+  if (m.type === 'side') return sideWaiters.get(m.seq)?.(m.result)
   busy.value = m.seq !== seq
   if (m.seq >= openSeq) {
     const st = m.result.stats
@@ -127,6 +164,18 @@ export function evaluate(): number {
   const req: EvalRequest = { type: 'eval', seq: ++seq, files: { ...Object.fromEntries(boards), ...Object.fromEntries(disk), [entry]: text.value }, entry, masses: catalogMasses(catalog.value ?? new Map()) }
   worker.postMessage(req)
   return seq
+}
+
+let sideSeq = 0
+const sideWaiters = new Map<number, (r: EvalResult) => void>()
+/** Evaluate `src` as `entry` without touching what's on screen (a part.json module exported alone). */
+function evalSide(entry: string, src: string): Promise<EvalResult> {
+  const s = ++sideSeq
+  const req: EvalRequest = { type: 'eval', side: true, seq: s, files: { ...Object.fromEntries(boards), ...Object.fromEntries(disk), [entry]: src }, entry, masses: catalogMasses(catalog.value ?? new Map()) }
+  return new Promise(res => {
+    sideWaiters.set(s, r => { sideWaiters.delete(s); res(r) })
+    worker.postMessage(req)
+  })
 }
 
 /** Evaluate now and wait for the result. */
@@ -191,6 +240,12 @@ export async function refreshTree() {
   const r: { files: string[]; dirs: string[] } = await fetch('/api/files').then(x => x.json())
   files.value = r.files
   dirs.value = r.dirs
+  const found = r.files.filter(isManifest)
+  if (found.length || manifests.size) {
+    for (const f of [...manifests.keys()]) if (!found.includes(f)) manifests.delete(f)
+    await Promise.all(found.filter(f => !manifests.has(f)).map(async f => { try { manifests.set(f, await readFile(f)) } catch { manifests.delete(f) } }))
+    reindex()
+  }
   const scad = new Set(r.files.filter(f => TEXT_FILE.test(f)))
   for (const f of [...disk.keys()]) if (!scad.has(f)) disk.delete(f)
   if (preview.value && !r.files.includes(preview.value.path)) preview.value = null
@@ -276,10 +331,25 @@ async function stlFiles(only?: string): Promise<{ base: string; files: { path: s
   const r = await evalNow() // the geometry of the text as it is now, not an earlier evaluation
   if (!file || !r || active.value !== file) throw new Error('no file is open')
   if (!r.ok) throw new Error(`${file} has errors; fix them before exporting`)
+  const base = file.replace(/\.scad$/i, '')
+  const declared = declaredParts(file, r)
+  if (declared) {
+    // part.json: only its parts, as <model>-<part>.stl; every mesh is made before any file is written
+    const want = declared.filter(d => d.export === 'stl' && (!only || d.name === only))
+    if (!want.length) {
+      throw new Error(!only ? `${file}'s part.json declares no part to export`
+        : declared.some(d => d.name === only) ? `"${only}" is declared with export "none" in part.json`
+        : `part.json declares no part named "${only}" (declared: ${declared.map(d => d.name).join(', ') || 'none'})`)
+    }
+    const missing = want.find(d => d.status === 'missing')
+    if (missing) throw new Error(missingPart(file, missing)) // before any module is evaluated
+    const files: { path: string; data: ArrayBuffer }[] = []
+    for (const d of want) files.push({ path: declaredStlPath(file, d.name), data: binaryStl(await declaredMesh(file, d)) })
+    return { base, files }
+  }
   const printed = r.parts.filter(p => p.kind === 'printed')
   const parts = printed.filter(p => !only || p.name === only)
   if (!parts.length) throw new Error(only ? `no printed part named "${only}" (printed parts: ${printed.map(p => p.name).join(', ') || 'none'})` : 'nothing to export')
-  const base = file.replace(/\.scad$/i, '')
   return {
     base,
     files: parts.map(p => ({
@@ -316,6 +386,88 @@ export async function exportStl(only?: string): Promise<string> {
   return one ? name : `${name} (${files.length} STLs)`
 }
 
+/** Build and download a .zip of the project: every source file (models, PCBs, schematics, netlists,
+ *  catalog) plus the open model's exported artifacts — print-pose STLs, BOM CSV, and shopping list. */
+export async function exportProjectZip(only?: string): Promise<string> {
+  const file = active.value
+  if (!file) throw new Error('no file is open')
+  const tree = await fetch('/api/files').then(r => r.json())
+  const entries: Record<string, Uint8Array> = {}
+  // every text/source file, preserving relative paths
+  for (const p of tree.files as string[]) {
+    try {
+      const buf = await (await fetch(url(p))).arrayBuffer()
+      entries[p] = new Uint8Array(buf)
+    } catch { /* skip unreadable */ }
+  }
+  // model artifacts (only when the open file is a model with geometry)
+  const skipped: string[] = []
+  if (isModel(file)) {
+    const r = await evalNow()
+    if (r?.ok) {
+      const base = file.replace(/\.scad$/i, '')
+      const declared = declaredParts(file, r)
+      if (declared) {
+        for (const d of declared.filter(d => d.export === 'stl' && (!only || d.name === only))) {
+          try { entries[`exports/stl/${declaredStlPath(file, d.name).split('/').pop()}`] = new Uint8Array(binaryStl(await declaredMesh(file, d))) }
+          catch { skipped.push(d.name) }
+        }
+      } else {
+        const printed = r.parts.filter(p => p.kind === 'printed')
+        const parts = printed.filter(p => !only || p.name === only)
+        for (const p of parts) {
+          const name = printed.length === 1 && p.name === 'main' ? `${base}.stl` : `${base}_${p.name.replace(/[^\w.-]+/g, '_')}.stl`
+          entries[`exports/stl/${name.split('/').pop()}`] = new Uint8Array(binaryStl((p.print ?? p).positions))
+        }
+      }
+      const bom = partsBom(r.parts, catalog.value ?? undefined)
+      const csvBase = base.split('/').pop()!
+      entries[`exports/bom/${csvBase}_bom.csv`] = strToU8(bomCsv(bom))
+      entries[`exports/bom/${csvBase}_shopping.txt`] = strToU8(shoppingList(bom))
+    }
+  }
+  const zip = zipSync(entries)
+  const out = `${(file.split('/').pop() ?? 'project').replace(/\.scad$/i, '')}_project.zip`
+  download(out, new Blob([zip], { type: 'application/zip' }))
+  return skipped.length ? `${out} (left out, see Parts & Checks: ${skipped.join(', ')})` : out
+}
+
+/** A part.json part resolved against an evaluation: a printed part() of that name (or unique last name),
+ *  else its module (exported by evaluating it alone), else missing. */
+export type DeclaredPart = PartDecl & { status: 'part' | 'module' | 'missing'; part?: PartOut }
+
+/** The parts `file`'s part.json declares, resolved against `r`; null when it has no part.json. */
+export function declaredParts(file: string | null | undefined, r: EvalResult | null | undefined): DeclaredPart[] | null {
+  const decls = file ? partsByModel.value.get(file) : undefined
+  if (!file || !decls) return null
+  const printed = r?.parts.filter(p => p.kind === 'printed') ?? []
+  let src: Map<string, string> | undefined
+  return decls.map(d => {
+    const tail = printed.filter(p => p.name.split('/').pop() === d.name)
+    const part = printed.find(p => p.name === d.name) ?? (tail.length === 1 ? tail[0] : undefined)
+    if (part) return { ...d, status: 'part', part }
+    src ??= new Map([...disk, [file, fileText(file) ?? '']])
+    return { ...d, status: d.module && definesModule(src, file, d.module) ? 'module' : 'missing' }
+  })
+}
+
+const missingPart = (file: string, d: PartDecl) => `part.json declares "${d.name}", but ${file} has no part("${d.name}")${d.module ? ` and no module ${d.module}()` : ''}`
+
+/** Print-pose triangles of a declared part. */
+async function declaredMesh(file: string, d: DeclaredPart): Promise<Float32Array> {
+  if (d.part) return (d.part.print ?? d.part).positions
+  if (d.status !== 'module') throw new Error(missingPart(file, d))
+  const r = await evalSide(file, moduleSource(fileText(file) ?? '', file, d.module!, d.name))
+  const err = r.diags.find(x => x.severity === 'error')
+  if (!r.ok) throw new Error(`"${d.name}": ${d.module}() failed${err ? `: ${err.message}` : ''}`)
+  const mine = r.parts.filter(p => p.kind === 'printed' && (p.name === d.name || p.name.startsWith(d.name + '/')))
+  const chunks = mine.map(p => (p.print ?? p).positions)
+  const out = new Float32Array(chunks.reduce((n, c) => n + c.length, 0))
+  chunks.reduce((o, c) => (out.set(c, o), o + c.length), 0)
+  if (!out.length) throw new Error(`"${d.name}": ${d.module}() makes no geometry`)
+  return out
+}
+
 /** Make `p` the open file. Resolves false if it stayed on the current one (the user kept unsaved
  *  edits, or autosaving them failed). Switches synchronously when nothing needs saving. */
 export function open(p: string | null): Promise<boolean> {
@@ -330,6 +482,9 @@ export function open(p: string | null): Promise<boolean> {
     if (!confirm(`Discard unsaved changes to ${from}?`)) return Promise.resolve(stay())
   }
   active.value = p
+  // a file of another project (a link, go-to-definition) brings its project along; shared files don't
+  const owner = p && activeProject.value ? projectOf(p, projects.value) : null
+  if (owner && owner.dir !== activeProject.value) { activeProject.value = owner.dir; saveLS('scad.project', JSON.stringify(owner.dir)) }
   text.value = p ? disk.get(p) ?? '' : ''
   dirty.value = conflict.value = false
   highlight.value = []
@@ -369,7 +524,7 @@ export function scheduleSave(ms = 800) {
 
 export function setAutosave(on: boolean) {
   autosave.value = on
-  try { localStorage.setItem('scad.autosave', on ? 'on' : 'off') } catch { /* private mode */ }
+  saveLS('scad.autosave', on ? 'on' : 'off')
   scheduleSave(0)
 }
 
@@ -461,6 +616,17 @@ export function flash(msg: string) {
 
 // hot reload: any editor (Claude Code, VS Code, vim) saving a .scad re-runs the model
 async function onFileEvent({ path, kind }: { path: string; kind: string }) {
+  if (isManifest(path)) {
+    if (kind === 'unlink') { manifests.delete(path); files.value = files.value.filter(f => f !== path) }
+    else {
+      let t: string
+      try { t = await readFile(path) } catch { return }
+      if (manifests.get(path) === t) return
+      manifests.set(path, t)
+      if (!files.value.includes(path)) files.value = [...files.value, path].sort()
+    }
+    return reindex()
+  }
   // a board changed: models built around it re-evaluate
   if (KICAD.test(path)) {
     const m = kicadMap(path)
@@ -501,7 +667,7 @@ if (import.meta.hot) {
   const resync = async () => {
     await refreshTree()
     // boards and schematics too: refreshTree only loads ones it hasn't seen
-    for (const f of [...disk.keys(), ...boards.keys(), ...schematics.keys()]) void onFileEvent({ path: f, kind: 'change' })
+    for (const f of [...disk.keys(), ...boards.keys(), ...schematics.keys(), ...manifests.keys()]) void onFileEvent({ path: f, kind: 'change' })
   }
   let events: EventSource | null = null
   const connect = () => {

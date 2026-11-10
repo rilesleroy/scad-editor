@@ -3,7 +3,7 @@
 // selects it everywhere, including in 3D, where lib/pcb.scad draws each part as pcb_part(ref, watts).
 import { computed, effect, signal } from '@preact/signals'
 import type { TreeNode } from '../kernel/run'
-import { normPath } from '../lang/eval'
+import { norm } from '../lang/defs'
 import { parseBoard, type Board, type Vec2 } from '../lang/kicad'
 import { findAreas, toggleArea } from '../ui/areas'
 import { enclosurePath, enclosureSource, LIB, PCB_LIB } from '../ui/enclosure'
@@ -32,7 +32,7 @@ function boardOfModel(): string | null {
   const m = isModel(p) ? /"([^"\n]+\.kicad_pcb)"/i.exec(text.value) : null
   if (!p || !m) return null
   const dir = p.includes('/') ? p.slice(0, p.lastIndexOf('/') + 1) : ''
-  return [normPath(dir + m[1]), normPath(m[1])].find(f => boards.has(f)) ?? null
+  return [norm(dir + m[1]), norm(m[1])].find(f => boards.has(f)) ?? null
 }
 
 export const boardPath = computed(() => {

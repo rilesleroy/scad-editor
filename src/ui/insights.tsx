@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from 'preact/hooks'
 import { inputTokens, tally, type Msg } from '../agent/llm'
 import { evalLog } from './store'
 import { ago, clearUsage, exportUsage, totals, usage } from './usage'
+import { shortK } from './util'
 
 const fmtTime = (s: number) => (s < 60 ? `${Math.round(s)} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`)
 const LABELS: Record<string, string> = {
@@ -171,17 +172,16 @@ export function SpendArea() {
   const tokens = rows.reduce((s, r) => s + r.input + r.output, 0)
   const models: Record<string, number> = {}
   for (const r of rows) for (const [m, v] of Object.entries(r.models)) models[m] = (models[m] ?? 0) + v
-  const k = (n: number) => (n < 1e3 ? String(n) : n < 1e6 ? `${(n / 1e3).toFixed(1)}k` : `${(n / 1e6).toFixed(2)}M`)
   return (
     <div class="insights">
       {refresh}
       <div class="stat-row">
         <div class="stat"><b>${dollars.toFixed(2)}</b><span>estimated, priced models</span></div>
-        <div class="stat"><b>{k(tokens)}</b><span>tokens</span></div>
+        <div class="stat"><b>{shortK(tokens)}</b><span>tokens</span></div>
         <div class="stat"><b>{rows.length}</b><span>saved chats</span></div>
       </div>
       <div class="insight-grid">
-        <section><h4>Tokens by model</h4><Bars data={Object.entries(models)} fmt={k} /></section>
+        <section><h4>Tokens by model</h4><Bars data={Object.entries(models)} fmt={shortK} /></section>
         <section><h4>Cost by chat</h4><Bars data={rows.map(r => [r.title.slice(0, 40), r.dollars])} fmt={v => `$${v.toFixed(2)}`} /></section>
       </div>
       <p class="dim small">From the saved chats of this project. Costs use list prices for Claude models only (cache writes at 1.25× input); others count tokens.</p>
@@ -226,6 +226,27 @@ export function ServerArea() {
         ))}</tbody>
       </table>
       <p class="dim small">Refreshes every 3 s. LLM rows show time to first byte (ttfb) and the whole streamed reply (total).</p>
+    </div>
+  )
+}
+
+// --- analytics (consolidated) ---------------------------------------------------------
+
+/** One Analytics pane: Usage / Performance / LLM Spend as tabs (Server removed). */
+export function AnalyticsArea() {
+  const [tab, setTab] = useState<'usage' | 'performance' | 'spend'>('usage')
+  return (
+    <div class="inspector">
+      <nav class="tabs" role="tablist">
+        <button role="tab" aria-selected={tab === 'usage'} class={tab === 'usage' ? 'on' : ''} onClick={() => setTab('usage')}>Usage</button>
+        <button role="tab" aria-selected={tab === 'performance'} class={tab === 'performance' ? 'on' : ''} onClick={() => setTab('performance')}>Performance</button>
+        <button role="tab" aria-selected={tab === 'spend'} class={tab === 'spend' ? 'on' : ''} onClick={() => setTab('spend')}>LLM Spend</button>
+      </nav>
+      <div class="tab-body">
+        {tab === 'usage' && <UsageArea />}
+        {tab === 'performance' && <PerformanceArea />}
+        {tab === 'spend' && <SpendArea />}
+      </div>
     </div>
   )
 }

@@ -9,7 +9,7 @@
 //!
 //! Run from scad-editor/ (`npm run serve`). Environment: CAD_ROOT (../hardware), DIST (dist), HOST (127.0.0.1), PORT (8080),
 //! ALLOWED_HOSTS (extra Host names, comma separated), RUST_LOG, LOG_FORMAT=json,
-//! SCAD_TRACE=trace.json (Chrome/Perfetto trace of every span), <PROVIDER>_BASE_URL, *_API_KEY.
+//! <PROVIDER>_BASE_URL, *_API_KEY.
 
 mod metrics;
 
@@ -71,7 +71,8 @@ struct App {
     key_file: PathBuf,
     chat_dir: PathBuf,
     voice_file: PathBuf,
-    providers: Vec<Provider>, // LLMs, then the voice provider
+    providers: Vec<Provider>, // LLMs
+    voice: Provider,
     voice_agent: Value,
     allowed_hosts: Vec<String>,
     http: reqwest::Client,
@@ -112,7 +113,7 @@ fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let _trace_guard = init_logging();
+    init_logging();
     let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_owned());
 
     let root = std::fs::canonicalize(env("CAD_ROOT", "../hardware")).context("CAD_ROOT")?;
@@ -135,7 +136,8 @@ async fn main() -> anyhow::Result<()> {
         key_file: config.join("keys.json"),
         chat_dir,
         voice_file: config.join("voice.json"),
-        providers: table.llm.into_iter().chain([table.voice]).collect(),
+        providers: table.llm,
+        voice: table.voice,
         voice_agent,
         allowed_hosts: env("ALLOWED_HOSTS", "").split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect(),
         http: reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10)).build()?,
@@ -173,7 +175,7 @@ async fn main() -> anyhow::Result<()> {
         warn!("listening beyond localhost: there is no login, so anyone who can reach this port can edit files and spend your API keys");
     }
     // graceful shutdown waits for every response, and an LLM stream can run for minutes; a second
-    // Ctrl-C or the grace period cuts them off (returning, not exit(), so the trace still flushes)
+    // Ctrl-C or the grace period cuts them off (returning, not exit(), so responses finish cleanly)
     let mut stop = app.stopping.subscribe();
     let force = async move {
         let _ = stop.wait_for(|s| *s).await;
@@ -188,7 +190,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// Ctrl-C, or SIGTERM from a process manager (systemd, Docker, the editor's preview pane). Shutting
-/// down cleanly flushes the trace file.
+/// down cleanly lets in-flight responses finish.
 async fn shutdown(app: Shared) {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
     tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
@@ -196,25 +198,15 @@ async fn shutdown(app: Shared) {
     app.stopping.send_replace(true);
 }
 
-/// Logs to stderr (pretty, or JSON with LOG_FORMAT=json), filtered by RUST_LOG. With SCAD_TRACE set,
-/// also writes every span to a Chrome trace file (open it in https://ui.perfetto.dev); the
-/// returned guard flushes it on shutdown.
-fn init_logging() -> Option<tracing_chrome::FlushGuard> {
+/// Logs to stderr (pretty, or JSON with LOG_FORMAT=json), filtered by RUST_LOG.
+fn init_logging() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("scad_server=info,tower_http=warn"));
     let fmt = if std::env::var("LOG_FORMAT").as_deref() == Ok("json") {
         tracing_subscriber::fmt::layer().json().with_current_span(true).boxed()
     } else {
         tracing_subscriber::fmt::layer().compact().boxed()
     };
-    let (chrome, guard) = match std::env::var("SCAD_TRACE") {
-        Ok(file) => {
-            let (layer, guard) = tracing_chrome::ChromeLayerBuilder::new().file(file).include_args(true).build();
-            (Some(layer), Some(guard))
-        }
-        Err(_) => (None, None),
-    };
-    tracing_subscriber::registry().with(filter).with(fmt).with(chrome).init();
-    guard
+    tracing_subscriber::registry().with(filter).with(fmt).init();
 }
 
 // --- request middleware: origin check, span, timing ----------------------------------
@@ -273,9 +265,19 @@ async fn metrics(State(app): State<Shared>) -> Json<Value> {
 
 /// Models, their exports, the KiCad boards/schematics they're built around, and SPICE netlists.
 const PROJECT_EXTS: [&str; 6] = [".scad", ".stl", ".kicad_pcb", ".kicad_sch", ".cir", ".sp"];
+/// Optional project / part manifests (src/ui/manifest.ts), exact names.
+const MANIFESTS: [&str; 2] = ["project.json", "part.json"];
+/// The user-preference file (src/agent/prefs.ts), root only.
+const PREFS: &str = "prefs.json";
 const TYPES: &str = ".scad, .stl, .kicad_pcb, .kicad_sch, .cir or .sp";
 
 fn is_project_file(p: &str) -> bool {
+    if MANIFESTS.contains(&p.rsplit('/').next().unwrap_or(p)) {
+        return true;
+    }
+    if p == PREFS {
+        return true;
+    }
     let lower = p.to_ascii_lowercase();
     // KiCad's _autosave-<name> copies would otherwise show up as a second board or schematic
     let base = lower.rsplit('/').next().unwrap_or(&lower);
@@ -734,6 +736,12 @@ fn upstream_url(base: &str, rest: &str, query: Option<&str>) -> Option<reqwest::
     (url.origin() == root.origin() && url.path().starts_with(root.path())).then_some(url)
 }
 
+/// <NAME>_BASE_URL overrides the upstream, as it does for the providers' own SDKs.
+fn base_url(p: &Provider) -> String {
+    let base_env = format!("{}_BASE_URL", p.env.trim_end_matches("_API_KEY"));
+    std::env::var(&base_env).unwrap_or(p.base.clone())
+}
+
 async fn llm(
     State(app): State<Shared>,
     UrlPath((id, rest)): UrlPath<(String, String)>,
@@ -745,16 +753,14 @@ async fn llm(
     if !under_base(&rest) {
         return json_error(StatusCode::BAD_REQUEST, format!("invalid provider path {rest}"));
     }
-    let Some(p) = app.provider(&id).filter(|p| p.kind != "voice").cloned() else {
+    let Some(p) = app.provider(&id).cloned() else {
         return json_error(StatusCode::NOT_FOUND, format!("unknown provider {id}"));
     };
     let (key, _) = app.key_for(&id);
     if p.needs_key && key.is_none() {
         return json_error(StatusCode::UNAUTHORIZED, format!("No API key for {}. Paste one in the chat panel (Keys).", p.label));
     }
-    // <NAME>_BASE_URL overrides the upstream, as it does for the providers' own SDKs
-    let base_env = format!("{}_BASE_URL", p.env.trim_end_matches("_API_KEY"));
-    let base = std::env::var(&base_env).unwrap_or(p.base.clone());
+    let base = base_url(&p);
     let Some(url) = upstream_url(&base, &rest, uri.query()) else {
         return json_error(StatusCode::BAD_REQUEST, format!("invalid provider path {rest}"));
     };
@@ -810,12 +816,6 @@ async fn llm(
 
 // --- voice (ElevenLabs) -------------------------------------------------------------------
 
-fn voice_base(app: &App) -> String {
-    let voice = app.providers.iter().find(|p| p.kind == "voice").expect("providers.json has a voice entry");
-    let env = format!("{}_BASE_URL", voice.env.trim_end_matches("_API_KEY"));
-    std::env::var(env).unwrap_or_else(|_| voice.base.clone())
-}
-
 /// The agent config for the Voice area's settings over voice-agent.json (same rules as
 /// applyVoiceSettings in src/agent/voice-agent.ts); errors on malformed input from the page.
 fn apply_voice_settings(base: &Value, s: &Value) -> anyhow::Result<Value> {
@@ -853,9 +853,9 @@ fn config_hash(v: &Value) -> String { hex::encode(Sha1::digest(v.to_string())) }
 
 async fn voice_voices(State(app): State<Shared>) -> Response {
     let run = async {
-        let id = app.providers.iter().find(|p| p.kind == "voice").map_or("elevenlabs", |p| p.id.as_str());
+        let id = app.voice.id.as_str();
         let (Some(key), _) = app.key_for(id) else { bail!("No ElevenLabs API key. Paste one under 🔑 API keys.") };
-        let url = format!("{}/v2/voices?page_size=100&include_total_count=false&sort=name&sort_direction=asc", voice_base(&app).trim_end_matches('/'));
+        let url = format!("{}/v2/voices?page_size=100&include_total_count=false&sort=name&sort_direction=asc", base_url(&app.voice).trim_end_matches('/'));
         let r = app.http.get(url).header("xi-api-key", key).send().await?;
         let status = r.status();
         let v: Value = serde_json::from_str(&r.text().await?)?;
@@ -878,7 +878,7 @@ async fn voice_session(State(app): State<Shared>, body: Bytes) -> Response {
         Ok(a) => a,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
     };
-    match voice_signed_url(&app, &voice_base(&app), &agent).await {
+    match voice_signed_url(&app, &base_url(&app.voice), &agent).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => {
             warn!(error = %format!("{e:#}"), "voice session failed");
@@ -887,21 +887,12 @@ async fn voice_session(State(app): State<Shared>, body: Bytes) -> Response {
     }
 }
 
-struct ElevenStatus(u16);
-impl std::fmt::Debug for ElevenStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "ElevenLabs {}", self.0) }
-}
-impl std::fmt::Display for ElevenStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "ElevenLabs {}", self.0) }
-}
-impl std::error::Error for ElevenStatus {}
-
 /// Create the brainstorm agent on first use (or after it was deleted), re-sync it when
 /// voice-agent.json changes, and return a signed conversation URL for the page.
 #[instrument(skip_all)]
 async fn voice_signed_url(app: &App, base: &str, config: &Value) -> anyhow::Result<Value> {
     let hash = config_hash(config);
-    let id = app.providers.iter().find(|p| p.kind == "voice").map_or("elevenlabs", |p| p.id.as_str());
+    let id = app.voice.id.as_str();
     let (Some(key), _) = app.key_for(id) else { bail!("No ElevenLabs API key. Paste one under 🔑 API keys.") };
     let base = base.trim_end_matches('/');
     let call = |method: Method, path: String, body: Option<&Value>| {
@@ -911,17 +902,17 @@ async fn voice_signed_url(app: &App, base: &str, config: &Value) -> anyhow::Resu
         }
         async move {
             let start = Instant::now();
-            let r = req.send().await?;
+            let r = req.send().await.map_err(|e| (599, e.to_string()))?;
             let status = r.status();
-            let text = r.text().await?;
+            let text = r.text().await.map_err(|e| (599, e.to_string()))?;
             info!(%method, %path, status = status.as_u16(), ms = format_args!("{:.0}", start.elapsed().as_secs_f64() * 1000.0), "elevenlabs call");
             if !status.is_success() {
-                return Err(anyhow::Error::new(ElevenStatus(status.as_u16())).context(text.chars().take(300).collect::<String>()));
+                return Err((status.as_u16(), text.chars().take(300).collect::<String>()));
             }
-            anyhow::Ok(serde_json::from_str::<Value>(&text)?)
+            serde_json::from_str::<Value>(&text).map_err(|e| (599, e.to_string()))
         }
     };
-    let not_found = |e: &anyhow::Error| e.downcast_ref::<ElevenStatus>().is_some_and(|s| s.0 == 404);
+    let not_found = |e: &(u16, String)| e.0 == 404;
 
     let saved: Value = std::fs::read_to_string(&app.voice_file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
     let mut agent = saved["agent_id"].as_str().map(str::to_owned);
@@ -930,11 +921,11 @@ async fn voice_signed_url(app: &App, base: &str, config: &Value) -> anyhow::Resu
         match call(Method::PATCH, format!("/v1/convai/agents/{id}"), Some(config)).await {
             Ok(_) => { save(&id)?; info!(agent = %id, "voice agent updated to the current config"); }
             Err(e) if not_found(&e) => { warn!(agent = %id, "voice agent was deleted; creating a new one"); agent = None; }
-            Err(e) => return Err(e),
+            Err(e) => return Err(anyhow::anyhow!("ElevenLabs {} {}", e.0, e.1)),
         }
     }
     let create = || async {
-        let created = call(Method::POST, "/v1/convai/agents/create".into(), Some(config)).await?;
+        let created = call(Method::POST, "/v1/convai/agents/create".into(), Some(config)).await.map_err(|(s, m)| anyhow::anyhow!("ElevenLabs {s} {m}"))?;
         let id = created["agent_id"].as_str().context("ElevenLabs returned no agent_id")?.to_owned();
         save(&id)?;
         info!(agent = %id, "voice agent created");
@@ -946,12 +937,13 @@ async fn voice_signed_url(app: &App, base: &str, config: &Value) -> anyhow::Resu
         None => create().await?,
     };
     // the agent can vanish with the config unchanged (deleted in the dashboard, key for another account)
+    let conv = |r: Result<Value, (u16, String)>| r.map_err(|(s, m)| anyhow::anyhow!("ElevenLabs {s} {m}"));
     match signed(&agent).await {
         Err(e) if not_found(&e) => {
             warn!(agent = %agent, "voice agent is gone; creating a new one");
-            signed(&create().await?).await
+            conv(signed(&create().await?).await)
         }
-        r => r,
+        r => conv(r),
     }
 }
 
@@ -996,6 +988,7 @@ mod tests {
             voice_file: root.join("voice.json"),
             root,
             providers: vec![],
+            voice: Provider { id: "elevenlabs".into(), label: String::new(), kind: "voice".into(), base: String::new(), env: String::new(), needs_key: false },
             voice_agent: Value::Null,
             allowed_hosts: vec![],
             http: reqwest::Client::new(),
@@ -1166,6 +1159,12 @@ mod tests {
             assert!(is_project_file(p), "{p}");
         }
         for p in ["notes.txt", "x.kicad_pro", "psu.cir.bak", "a.csp", "sp", "_autosave-x.kicad_pcb", "b/_autosave-x.kicad_sch"] {
+            assert!(!is_project_file(p), "{p}");
+        }
+        for p in ["chair/project.json", "chair/case/part.json", "part.json"] {
+            assert!(is_project_file(p) && is_live_file(p), "{p}");
+        }
+        for p in ["package.json", "chair/Project.json", "chair/myproject.json", "part.json.bak"] {
             assert!(!is_project_file(p), "{p}");
         }
         let root = test_dir("electronics");

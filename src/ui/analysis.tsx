@@ -13,6 +13,7 @@ import { modelParts, selectedRef } from '../electronics/state'
 import type { EvalResult, TreeNode } from '../kernel/run'
 import { active, flash, highlight, shown } from './store'
 import { track } from './usage'
+import { download, loadLS, saveLS } from './util'
 
 // --- shared state ----------------------------------------------------------------------
 
@@ -20,23 +21,20 @@ import { track } from './usage'
 export type Heatmap = { colors: Map<string, Float32Array>; legend: { title: string; min: number; max: number; unit: string; stops: string[] } }
 export const heatmap = signal<Heatmap | null>(null)
 
-const load = <T,>(k: string, d: T): T => { try { const v = localStorage.getItem(k); return v ? { ...d, ...JSON.parse(v) } : d } catch { return d } }
-const keep = (k: string, v: unknown) => { try { localStorage.setItem(k, JSON.stringify(v)) } catch { /* private mode */ } }
-
 /** Material per part name, remembered per file. Unpicked: the code's (part(material = "petg"), a finish's), else a guess from the name. */
 export const materials = signal<Record<string, string>>({})
 let materialsFile: string | null = null
 export function materialOf(name: string) {
   if (materialsFile !== active.value) {
     materialsFile = active.value
-    materials.value = load(`scad.materials:${materialsFile}`, {})
+    materials.value = loadLS(`scad.materials:${materialsFile}`, {} as Record<string, string>)
   }
   const p = shown.value?.result.parts.find(p => p.name === name)
   return materials.value[name] ?? (p ? analysisMaterial(p) : guessMaterial(name))
 }
 function setMaterial(name: string, id: string) {
   materials.value = { ...materials.value, [name]: id }
-  keep(`scad.materials:${active.value}`, materials.value)
+  saveLS(`scad.materials:${active.value}`, materials.value)
 }
 
 // display colours for the 3D view's "material" shading
@@ -119,8 +117,8 @@ function paint(values: Float32Array, min: number, max: number, stops: string[]) 
 // --- the area ----------------------------------------------------------------------------------
 
 export function AnalysisPanel() {
-  const [tab, setTab] = useState<'properties' | 'printability' | 'thermal'>(() => load('scad.analysis.tab', { t: 'properties' as 'properties' | 'printability' | 'thermal' }).t)
-  const choose = (t: typeof tab) => { setTab(t); keep('scad.analysis.tab', { t }) }
+  const [tab, setTab] = useState<'properties' | 'printability' | 'thermal'>(() => loadLS('scad.analysis.tab', { t: 'properties' as 'properties' | 'printability' | 'thermal' }).t)
+  const choose = (t: typeof tab) => { setTab(t); saveLS('scad.analysis.tab', { t }) }
   const r = shown.value?.result
   return (
     <div class="analysis">
@@ -159,8 +157,8 @@ const usePrinted = () => { const all = shown.value!.result.parts; return useMemo
 
 function Properties() {
   const parts = usePrinted()
-  const [ps, setPs] = useState<PrintSettings>(() => load('scad.print', { infill: 0.2, walls: 3, layer: 0.2 }))
-  const set = (patch: Partial<PrintSettings>) => { const n = { ...ps, ...patch }; setPs(n); keep('scad.print', n) }
+  const [ps, setPs] = useState<PrintSettings>(() => loadLS('scad.print', { infill: 0.2, walls: 3, layer: 0.2 }))
+  const set = (patch: Partial<PrintSettings>) => { const n = { ...ps, ...patch }; setPs(n); saveLS('scad.print', n) }
   void materials.value // re-render on material changes
   const rows = useMemo(() => parts.filter(p => p.positions.length).map(p => {
     const mat = materialOf(p.name)
@@ -182,11 +180,7 @@ function Properties() {
       ? [head, ...lines].map(l => l.map(c => (/[",]/.test(c) ? `"${c.replace(/"/g, '""')}"` : c)).join(',')).join('\n')
       : [`| ${head.join(' | ')} |`, `|${head.map(() => '---').join('|')}|`, ...lines.map(l => `| ${l.join(' | ')} |`)].join('\n')
     if (kind === 'md') { void navigator.clipboard.writeText(text).then(() => flash('BOM copied as Markdown')); return }
-    const a = document.createElement('a')
-    a.href = URL.createObjectURL(new Blob([text], { type: 'text/csv' }))
-    a.download = `${(active.value ?? 'model').split('/').pop()!.replace(/\.scad$/, '')}_bom.csv`
-    a.click()
-    URL.revokeObjectURL(a.href)
+    download(`${(active.value ?? 'model').split('/').pop()!.replace(/\.scad$/, '')}_bom.csv`, new Blob([text], { type: 'text/csv' }))
   }
 
   return (
@@ -312,13 +306,13 @@ const CONTACT: [string, number][] = [['bonded (ideal)', 0], ['thermal paste', 25
 
 /** Heat sources, remembered per file like materials. */
 const sources = signal<Source[]>([])
-effect(() => { sources.value = load(`scad.thermal.sources:${active.value}`, { list: [] as Source[] }).list })
+effect(() => { sources.value = loadLS(`scad.thermal.sources:${active.value}`, { list: [] as Source[] }).list })
 // Board parts (lib/pcb.scad's pcb_part(ref, watts)): include/watts overrides by ref, remembered per file.
 // Unset fields follow the board, so "use board values" clears them.
 type BoardPick = { on?: boolean; watts?: number }
 const boardPicks = signal<Record<string, BoardPick>>({})
-effect(() => { boardPicks.value = load(`scad.thermal.board:${active.value}`, {}) })
-const setPicks = (v: Record<string, BoardPick>) => { boardPicks.value = v; keep(`scad.thermal.board:${active.value}`, v) }
+effect(() => { boardPicks.value = loadLS(`scad.thermal.board:${active.value}`, {} as Record<string, BoardPick>) })
+const setPicks = (v: Record<string, BoardPick>) => { boardPicks.value = v; saveLS(`scad.thermal.board:${active.value}`, v) }
 // the label shows evaluated arguments: pcb_part("U1", 0.6), or named, pcb_part(ref="U1", watts=0.6)
 const WATTS = /^pcb_part\((?:ref\s*=\s*)?"(?:[^"\\]|\\.)*"\s*,\s*(?:watts\s*=\s*)?([-+]?[\d.]+(?:e[-+]?\d+)?)/i
 /** The watts a pcb_part instance was drawn with (0 when absent or not a positive number). */
@@ -402,9 +396,9 @@ function instances(t: TreeNode | null | undefined) {
 
 function Thermal() {
   const r = shown.value!.result
-  const [setup, setSetup] = useState<ThermalSetup>(() => load('scad.thermal', { ambient: 25, h: 10, contact: 0, cells: 600_000, ghosts: true }))
-  const set = (patch: Partial<ThermalSetup>) => { const n = { ...setup, ...patch }; setSetup(n); keep('scad.thermal', n) }
-  const setSources = (list: Source[]) => { sources.value = list; keep(`scad.thermal.sources:${active.value}`, { list }) }
+  const [setup, setSetup] = useState<ThermalSetup>(() => loadLS('scad.thermal', { ambient: 25, h: 10, contact: 0, cells: 600_000, ghosts: true }))
+  const set = (patch: Partial<ThermalSetup>) => { const n = { ...setup, ...patch }; setSetup(n); saveLS('scad.thermal', n) }
+  const setSources = (list: Source[]) => { sources.value = list; saveLS(`scad.thermal.sources:${active.value}`, { list }) }
   const [running, setRunning] = useState(false)
   const [error, setError] = useState<string | null>(null)
   void materials.value
