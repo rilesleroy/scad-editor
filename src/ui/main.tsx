@@ -1,5 +1,5 @@
 import { effect, signal, type Signal } from '@preact/signals'
-import { render } from 'preact'
+import { render, type ComponentChildren } from 'preact'
 import { createPortal } from 'preact/compat'
 import { Color } from 'three'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks'
@@ -13,12 +13,12 @@ import { Agent, KeysDialog, keysOpen } from './chat'
 import { startCall } from './voice'
 import { rank } from './fuzzy'
 import {
-  active, autosave, busy, clearPreview, conflict, createFile, createFolder, dirty, disk, duplicate, editor, exportProjectZip, exportStl, flash,
-  catalog, highlight, instancesAt, loadProject, partInstances, meshFor, move, open, preview, previewStl, remove, result, save, scheduleEval,
+  active, autosave, busy, clearPreview, conflict, createFile, createFolder, dirty, dirs, disk, duplicate, editor, exportProjectZip, exportStl, files, flash,
+  catalog, highlight, instancesAt, loadProject, partInstances, meshFor, move, open, preview, previewStl, project, projectLibs, projectTree, refreshTree, remove, result, save, scheduleEval,
   scheduleSave, setAutosave, setIncludedParam, shown, takeDisk, text, toast, view, TEXT_FILE, isModel, fileText,
   activeProject, declaredParts, manifestErrors, partsByModel, projects, scopedDirs, scopedFiles, setActiveProject,
 } from './store'
-import { declaredStlPath, isManifest } from './manifest'
+import { declaredStlPath, isManifest, type ModelGroup, type Project } from './manifest'
 import { LOOKS, OVERLAYS, Viewport, type ColorMode, type Display, type Gizmo, type Look, type Measure, type Navigation, type Overlays, type Pose, type Section, type View } from './viewport'
 import { openEnclosure, showBoard, showSchematic } from '../electronics/state'
 import { spiceCommentTokens, spiceLanguage } from '../electronics/spice-mode'
@@ -205,10 +205,9 @@ function TopBar() {
   )
 }
 
-/** Only with a project.json somewhere: picks which project the file list, quick open and agent see. */
+/** With a project.json somewhere: picks which project the file list, quick open and agent see. */
 function ProjectPicker() {
   const list = projects.value, errs = manifestErrors.value
-  if (!list.length && !errs.length) return null
   const cur = list.some(p => p.dir === activeProject.value) ? activeProject.value! : ''
   return (
     <>
@@ -221,6 +220,7 @@ function ProjectPicker() {
           </select>
         </label>
       )}
+      <button title="create a project: a folder with project.json and its own model" onClick={newProject}>+ Project</button>
       {errs.length > 0 && (
         <button class="bad" title={errs.map(e => `${e.file}: ${e.message}`).join('\n')} onClick={() => flash(`${errs[0].file}: ${errs[0].message}${errs.length > 1 ? ` (+${errs.length - 1} more)` : ''}`)}>
           ⚠ {errs.length} manifest problem{errs.length === 1 ? '' : 's'}
@@ -448,7 +448,45 @@ function Shortcuts({ close }: { close: () => void }) {
 /** Run a file operation, reporting failures as a toast. */
 const act = (f: () => Promise<unknown>, done?: string) => () => { f().then(() => { if (done) flash(done) }).catch(e => flash((e as Error).message)) }
 const parentOf = (p: string) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '')
+const baseName = (p: string) => p.slice(p.lastIndexOf('/') + 1)
 const join = (dir: string, name: string) => (dir ? `${dir}/${name}` : name)
+
+/** A project name as a folder name: Chair Macropad → chair_macropad. */
+const slugOf = (name: string) => name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')
+/** The manifest a new project gets; parseProject works its model folders out from the files. */
+const projectJson = (name: string) => `${JSON.stringify({ name }, null, 2)}\n`
+
+/** Ask for a name, then create <slug>/project.json and its <slug>/<slug>.scad and switch to it. */
+function newProject() {
+  const name = prompt('New project name:', 'my_project')?.trim()
+  if (!name) return
+  const slug = slugOf(name)
+  if (!slug) return flash('a project name needs a letter or digit')
+  if (dirs.value.includes(slug)) return flash(`${slug}/ already exists — choose another name, or use "Make this a project" on its folder`)
+  act(async () => {
+    await createFile(join(slug, 'project.json'), projectJson(name))
+    await createFile(join(slug, `${slug}.scad`))
+    await refreshTree()
+    await setActiveProject(slug)
+  }, `created project ${slug}`)()
+}
+
+/** The active file's top-level folder, when it has no project.json yet (project.json only works there). */
+function makeProjectDir(): string | null {
+  const file = active.value
+  const dir = file ? parentOf(file) : ''
+  if (!dir || dir.includes('/')) return null
+  return files.value.includes(join(dir, 'project.json')) ? null : dir
+}
+
+/** Turn the active file's folder into a project, leaving the open file open. */
+async function makeFolderProject(dir: string) {
+  const was = active.value
+  await createFile(join(dir, 'project.json'), projectJson(baseName(dir)))
+  await refreshTree()
+  if (was) await open(was)
+  await setActiveProject(dir)
+}
 
 function newFile(dir: string, suggest = 'untitled.scad') {
   let name = prompt(`New file in ${dir || 'the project root'} (.scad model, or .cir circuit):`, suggest)?.trim()
@@ -497,9 +535,8 @@ const draggable = (path: string) => ({
 })
 
 function FileList() {
-  const all = scopedFiles.value
-  const folders = ['', ...scopedDirs.value]
-  const depth = (p: string) => (p ? p.split('/').length : 0)
+  const p = project.value
+  const make = makeProjectDir()
   return (
     <div class="files">
       <h3 {...dropTarget('')}>
@@ -510,6 +547,104 @@ function FileList() {
           <button title="quick open (⌘P)" onClick={() => { palette.value = 'files' }}>⌘P</button>
         </span>
       </h3>
+      {make && (
+        <div class="makeproj">
+          <button title={`write ${join(make, 'project.json')}, making the folder a project`} onClick={act(() => makeFolderProject(make))}>Make this a project</button>
+        </div>
+      )}
+      {p ? <ProjectFiles project={p} /> : <FlatFiles />}
+    </div>
+  )
+}
+
+/** Project-first tree: a header, then one collapsible node per model folder, libraries, other files. */
+function ProjectFiles({ project: p }: { project: Project }) {
+  const tree = projectTree.value
+  const libs = projectLibs.value
+  const scope = new Set(scopedFiles.value)
+  const other = files.value.filter(f => !scope.has(f))
+  const name = p.name || p.dir
+  return (
+    <>
+      <div class="project-head tree-row" title={p.dir}>
+        <span class="grow">{name}</span>
+        {name !== p.dir && <span class="dim">{p.dir}</span>}
+      </div>
+      {tree.map(g => <ProjectModel key={g.dir} group={g} />)}
+      {!tree.length && <div class="dim files-empty">no model folders with files yet</div>}
+      <ProjectSection label="Libraries" hint="shared library folders of this project" count={libs.length}>
+        {libs.map(l => (
+          <div key={l.dir}>
+            <div class="group-head" title={l.dir}>{l.label}</div>
+            {l.files.map(f => <FileNode key={f} file={f} depth={2} />)}
+          </div>
+        ))}
+      </ProjectSection>
+      <ProjectSection label="Other files" hint="files outside this project" count={other.length}>
+        {other.map(f => <FileNode key={f} file={f} depth={1} label={f} />)}
+      </ProjectSection>
+    </>
+  )
+}
+
+/** A collapsible section of the project tree, collapsed by default. */
+function ProjectSection({ label, hint, count, children }: { label: string; hint: string; count: number; children: ComponentChildren }) {
+  if (!count) return null
+  return (
+    <details class="files-section">
+      <summary class="dir tree-row" title={hint}>
+        <span class="grow">{label}</span>
+        <span class="dim">{count}</span>
+      </summary>
+      {children}
+    </details>
+  )
+}
+
+/** One model folder: its label, then its model files and group rows (Electronics, Docs, Media, Other). */
+function ProjectModel({ group }: { group: ModelGroup }) {
+  const count = group.groups.reduce((n, g) => n + g.files.length, 0)
+  return (
+    <details class="project-node" open>
+      <summary class="tree-row" title={group.dir}>
+        <span class="disclose" aria-hidden="true">▸</span>
+        <span class="grow">{group.label}/</span>
+        <span class="dim">{count}</span>
+      </summary>
+      {group.groups.map(g => (
+        <div key={g.key}>
+          {g.key !== 'model' && <div class="group-head" title={g.label}>{g.label}</div>}
+          {g.files.map(f => <FileNode key={f} file={f} depth={1} />)}
+        </div>
+      ))}
+    </details>
+  )
+}
+
+/** A file row: click (or Enter/Space) opens it; the open one is highlighted. */
+function FileNode({ file, depth, label = baseName(file) }: { file: string; depth: number; label?: string }) {
+  const on = file === (preview.value?.path ?? active.value)
+  const lower = file.toLowerCase()
+  const stl = lower.endsWith('.stl')
+  const kicad = /\.kicad_(pcb|sch)$/.test(lower)
+  const manifest = isManifest(file)
+  return (
+    <div class={`file-row tree-row ${on ? 'on' : ''} ${stl ? 'stl' : ''} ${kicad || manifest ? 'kicad' : ''}`}
+      style={{ paddingLeft: 18 + depth * 12 }}
+      onClick={() => showFile(file)} title={stl ? `${file} (click to preview)` : kicad ? `${file} (KiCad, read-only: click to view)` : manifest ? `${file} (manifest: edit it in a text editor)` : file}
+      {...pressable(() => showFile(file))}>
+      <span class="grow">{label}</span>
+    </div>
+  )
+}
+
+/** The whole tree as a flat, folder-by-folder list: the fallback when no project is active. */
+function FlatFiles() {
+  const all = scopedFiles.value
+  const folders = ['', ...scopedDirs.value]
+  const depth = (p: string) => (p ? p.split('/').length : 0)
+  return (
+    <>
       {folders.map(dir => {
         const inside = all.filter(f => parentOf(f) === dir)
         return (
@@ -544,7 +679,7 @@ function FileList() {
           </div>
         )
       })}
-    </div>
+    </>
   )
 }
 

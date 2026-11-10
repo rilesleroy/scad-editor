@@ -7,11 +7,20 @@ const sources: { fire: (type: string, data?: unknown) => void }[] = []
 let store: typeof import('../src/ui/store')
 const workers: { onmessage: ((e: { data: unknown }) => void) | null }[] = []
 const posted: { seq: number }[] = []
+const downloads: { name: string }[] = []
 
 beforeAll(async () => {
   vi.stubGlobal('Worker', class { onmessage = null; constructor() { workers.push(this) } postMessage(m: { seq: number }) { posted.push(m) } })
   vi.stubGlobal('addEventListener', () => {})
-  vi.stubGlobal('document', { hidden: false })
+  vi.stubGlobal('document', {
+    hidden: false,
+    // exportStl downloads through an <a>: record what was clicked instead of touching the DOM
+    createElement(tag: string) {
+      if (tag !== 'a') throw new Error(`unexpected createElement(${tag})`)
+      const a = { href: '', download: '', click() { downloads.push({ name: a.download }) } }
+      return a
+    },
+  })
   vi.stubGlobal('location', { hash: '' })
   vi.stubGlobal('history', { replaceState() {} })
   vi.stubGlobal('EventSource', class {
@@ -64,21 +73,31 @@ test('.SCAD is a model whatever its case', async () => {
   expect(puts.at(-1)).toEqual({ path: 'Part.SCAD', body: '// Part\n$fn = 48;\n\npart("Part") cube([20, 20, 10]);\n' })
 })
 
-test('export_stl writes printed parts only: a vitamin is bought, never exported', async () => {
+test('exported STLs are downloads: printed parts only; a vitamin is bought, never exported', async () => {
   fsys.set('v.scad', 'cube(1); vitamin("M3 nut") cube(1);')
   await store.refreshTree()
   await store.open('v.scad')
   const part = (name: string, kind: string) => ({ name, kind, count: 1, transforms: [], color: undefined, positions: new Float32Array(9), tri: new Int32Array(1), bbox: null, volume: 0, bodies: 1 })
   const result = { ok: true, diags: [], echo: [], tree: null, parts: [part('M3 nut', 'vitamin'), part('main', 'printed')], ghosts: [], checks: [], stats: { evalMs: 0, geomMs: 0, nodes: 0, hits: 0, misses: 0, tris: 0 } }
-  // writeStl evaluates first: answer as the worker would
+  // stlFiles evaluates first: answer as the worker would
   const exported = (only?: string) => {
-    const p = store.writeStl(only)
+    const p = store.stlFiles(only)
     workers[0].onmessage!({ data: { type: 'eval', seq: posted.at(-1)!.seq, result } })
     return p
   }
-  expect(await exported()).toEqual(['v.stl']) // the one printed part is still the file's own STL
-  expect(fsys.has('v.stl')).toBe(true)
+  const out = await exported()
+  expect(out.base).toBe('v')
+  expect(out.files.map(f => f.path)).toEqual(['v.stl']) // the one printed part is still the file's own STL
+  expect(out.files[0].data.byteLength).toBeGreaterThan(84)
+  expect(fsys.has('v.stl')).toBe(false) // an export is never written to the project
   await expect(exported('M3 nut')).rejects.toThrow(/no printed part named "M3 nut"/)
+
+  // the download wrapper names the file after the .stl and leaves the project untouched
+  const download = store.exportStl()
+  workers[0].onmessage!({ data: { type: 'eval', seq: posted.at(-1)!.seq, result } })
+  expect(await download).toBe('v.stl')
+  expect(downloads.at(-1)?.name).toBe('v.stl')
+  expect(fsys.has('v.stl')).toBe(false)
 })
 
 test('a Parameters edit to an included file is written there, in order, latest value only', async () => {
@@ -123,6 +142,8 @@ test('no manifests: no projects or declared parts, and the scoped file list is t
   expect(store.manifestErrors.value).toEqual([])
   expect(store.scopedFiles.value).toBe(store.files.value)
   expect(store.scopedDirs.value).toBe(store.dirs.value)
+  expect(store.projectTree.value).toEqual([]) // no project: no tree and no libraries
+  expect(store.projectLibs.value).toEqual([])
   expect(store.declaredParts('m.scad', null)).toBeNull()
 })
 
@@ -140,6 +161,12 @@ test('project.json scopes the file list; a file of another project brings it alo
   expect(store.active.value).toBe('chair/seat/seat.scad') // the open file was outside: the project's first model
   expect(store.scopedFiles.value).toEqual(['chair/project.json', 'chair/seat/seat.scad', 'chair_mp/chair_mp.scad', 'shared/s.scad'])
   expect(store.scopedDirs.value).toEqual(['chair', 'chair/seat', 'chair_mp', 'shared'])
+  // the sidebar tree: one node per model folder with its non-empty groups; libraries are listed apart
+  expect(store.projectTree.value.map((g: { dir: string; label: string; entry: string | null; groups: { key: string; files: string[] }[] }) => [g.dir, g.label, g.entry, g.groups.map(x => [x.key, x.files])])).toEqual([
+    ['chair/seat', 'seat', 'chair/seat/seat.scad', [['model', ['chair/seat/seat.scad']]]],
+    ['chair_mp', 'chair_mp', 'chair_mp/chair_mp.scad', [['model', ['chair_mp/chair_mp.scad']]]],
+  ])
+  expect(store.projectLibs.value).toEqual([{ dir: 'shared', label: 'shared', files: ['shared/s.scad'] }])
   await store.open('desk/top/top.scad')
   expect(store.activeProject.value).toBe('desk')
   await store.open('shared/s.scad')
@@ -152,7 +179,7 @@ test('project.json scopes the file list; a file of another project brings it alo
   expect(store.projects.value).toEqual([])
 })
 
-test('part.json: Export STL writes only declared parts as <model>-<part>.stl; a module part is evaluated alone, off screen', async () => {
+test('part.json: exported STLs are only declared parts, named <model>-<part>.stl; a module part is evaluated alone, off screen', async () => {
   fsys.set('box/box.scad', 'module lid() cube(1);\npart("case") cube(2);\npart("extra") cube(3);\n')
   fsys.set('box/part.json', JSON.stringify({ parts: [{ name: 'case' }, { name: 'lid' }, { name: 'ref', export: 'none' }, { name: 'ghost' }] }))
   await store.refreshTree()
@@ -162,7 +189,7 @@ test('part.json: Export STL writes only declared parts as <model>-<part>.stl; a 
   expect(store.declaredParts('box/box.scad', shown as never)!.map(d => [d.name, d.status])).toEqual([['case', 'part'], ['lid', 'module'], ['ref', 'missing'], ['ghost', 'missing']])
 
   const before = posted.length
-  const p = store.writeStl('lid')
+  const p = store.stlFiles('lid')
   answer('result', posted.at(-1)!.seq, shown.parts)
   await settle()
   const side = posted.at(-1) as unknown as { side: boolean; seq: number; entry: string; files: Record<string, string> }
@@ -172,29 +199,44 @@ test('part.json: Export STL writes only declared parts as <model>-<part>.stl; a 
   expect(side.files['box/box.scad']).toBe('module lid() cube(1);\n' + ' '.repeat(21) + '\n' + ' '.repeat(22) + '\n\npart("lid") lid();\n')
   const shownBefore = store.shown.value
   answer('side', side.seq, [printed('lid')])
-  expect(await p).toEqual(['box/box-lid.stl'])
+  const one = await p
+  expect(one.base).toBe('box/box')
+  expect(one.files.map(f => f.path)).toEqual(['box/box-lid.stl'])
+  expect(one.files[0].data.byteLength).toBeGreaterThan(84)
   expect(store.shown.value).toBe(shownBefore) // the side evaluation never replaced the model on screen
-  expect(fsys.has('box/box-lid.stl')).toBe(true)
+  expect(fsys.has('box/box-lid.stl')).toBe(false) // downloaded, never written to the project
 
-  const ex = (only?: string) => { const q = store.writeStl(only); answer('result', posted.at(-1)!.seq, shown.parts); return q }
+  const ex = (only?: string) => { const q = store.stlFiles(only); answer('result', posted.at(-1)!.seq, shown.parts); return q }
   await expect(ex('ref')).rejects.toThrow(/"ref" is declared with export "none"/)
   await expect(ex('nope')).rejects.toThrow(/declares no part named "nope" \(declared: case, lid, ref, ghost\)/)
   await expect(ex('ghost')).rejects.toThrow(/has no part\("ghost"\) and no module ghost\(\)/)
-  await expect(ex()).rejects.toThrow(/ghost/) // all or nothing: one missing part fails the export before any file is written
+  const n = posted.length
+  await expect(ex()).rejects.toThrow(/ghost/) // all or nothing: one missing part fails the export before any mesh is made
+  expect(posted.length).toBe(n + 1) // only the evaluation: no module was run, so no part was built
   expect(fsys.has('box/box-case.stl')).toBe(false)
 
   fsys.set('box/part.json', JSON.stringify({ parts: [{ name: 'case' }] }))
   sources.at(-1)!.fire('scad:file', { path: 'box/part.json', kind: 'change' })
   await settle()
   expect(store.partsByModel.value.get('box/box.scad')!.map(d => d.name)).toEqual(['case'])
-  expect(await ex()).toEqual(['box/box-case.stl'])
+  const caseOnly = await ex()
+  expect(caseOnly.files.map(f => f.path)).toEqual(['box/box-case.stl'])
   expect(fsys.has('box/box_extra.stl') || fsys.has('box/box_case.stl')).toBe(false)
 
   fsys.delete('box/part.json')
   sources.at(-1)!.fire('scad:file', { path: 'box/part.json', kind: 'unlink' })
   await settle()
   expect(store.partsByModel.value.size).toBe(0)
-  expect(await ex()).toEqual(['box/box_case.stl', 'box/box_extra.stl']) // back to every part(), named as before
+  const all = await ex()
+  expect(all.files.map(f => f.path)).toEqual(['box/box_case.stl', 'box/box_extra.stl']) // back to every part(), named as before
+  expect(fsys.has('box/box_case.stl')).toBe(false)
+
+  // several parts download as one zip named after the model; the project stays untouched
+  const zipped = store.exportStl()
+  answer('result', posted.at(-1)!.seq, shown.parts)
+  expect(await zipped).toBe('box.zip (2 STLs)')
+  expect(downloads.at(-1)?.name).toBe('box.zip')
+  expect(fsys.has('box/box_case.stl') || fsys.has('box/box_extra.stl')).toBe(false)
 })
 
 test('a broken manifest is reported, never thrown', async () => {

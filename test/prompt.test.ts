@@ -50,10 +50,16 @@ test('a project narrows the file list and the library to its folders; files outs
   st.scope = f => f.startsWith('chair/')
   st.parts.value = new Map([['chair/seat/seat.scad', [{ name: 'seat', module: 'seat', export: 'stl' }, { name: 'jig', module: 'make_jig', export: 'none' }]], ['desk/desk.scad', [{ name: 'top', export: 'stl' }]]])
   const s = systemPrompt()
-  expect(section(s, '# Project')).toBe('# Project\nActive project: Chair (chair/) — a chair\nModels: chair/seat\nLibraries: chair/lib\n' +
+  expect(section(s, '# Project')).toBe('# Project\nActive project: Chair (chair/) — a chair\n' +
+    'A project is a folder with a project.json. Its model .scad files, KiCad boards and schematics, docs and images live together inside that folder (models may be subfolders); ' +
+    'a board or schematic belongs to the model whose folder holds it, unless project.json overrides that. Exports are downloads: nothing is written into the project.\n' +
+    'Models: chair/seat\nLibraries: chair/lib\n' +
     "Only the project's files are listed; everything under the project folder (plus its models and libraries) is visible; files outside still resolve in include/use and can be viewed or grepped by path.\n" +
     'Files:\n- chair/lib/shapes.scad\n- chair/seat/seat.scad')
+  expect(section(s, '# Declared parts')).toContain('downloading each as <model>-<part>.stl')
   expect(section(s, '# Declared parts')).toMatch(/\n- chair\/seat\/seat\.scad: seat, jig \(module make_jig\) \(not exported\)$/)
+  expect(s).not.toContain('beside the model')
+  expect(s).not.toMatch(/export_stl: write STL files/)
   expect(s).not.toContain('desk/desk.scad')
   expect(section(s, '# Library')).toBe('# Library available to the open file\n' + [
     '## chair/lib/shapes.scad (included by chair/seat/seat.scad)\nmodule seat(w = 40)  // a seat',

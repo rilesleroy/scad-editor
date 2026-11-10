@@ -8,7 +8,7 @@ import { boardRules, bom, connectivity, DEFAULT_RULES, drc, traceCapacity, type 
 import { erc, netlist, parseSchematic } from '../electronics/schematic'
 import { simulate, type SimResult } from '../electronics/sim'
 import { parseNetlist, type Problem } from '../electronics/spice'
-import { active, applyFile, boards, CATALOG, dirty, disk, evalNow, fileText, files, isModel, open, readFile, result, schematics, scopedFiles, shown, view, writeStl } from '../ui/store'
+import { active, applyFile, boards, CATALOG, dirty, disk, evalNow, exportStl, fileText, files, isModel, open, readFile, result, schematics, scopedFiles, shown, view } from '../ui/store'
 import { bomText, parseCatalog, partsBom } from '../analysis/bom'
 
 import { EDIT, type ToolSpec } from './llm'
@@ -69,7 +69,7 @@ export const TOOLS: ToolSpec[] = [
   },
   {
     name: 'export_stl',
-    description: 'Write binary STL files for the parts of the open file, next to it (<file>_<part>.stl, or <file>.stl for a single unnamed part). Only works when the file evaluates without errors.',
+    description: 'Download binary STL files for the parts of the open file (a single .stl, or a .zip when there are several). Nothing is written into the project; the browser downloads them. Only works when the file evaluates without errors.',
     schema: {
       type: 'object',
       properties: {
@@ -589,8 +589,8 @@ export async function runTool(name: string, input: Record<string, any>): Promise
     }
     if (name === 'export_stl') {
       await ensure(input.path)
-      const written = await writeStl(typeof input.part === 'string' && input.part ? input.part : undefined)
-      return { text: `wrote ${written.join(', ')}` }
+      const downloaded = await exportStl(typeof input.part === 'string' && input.part ? input.part : undefined)
+      return { text: `downloaded ${downloaded}` }
     }
     if (name === 'inspect') {
       const r = await ensure(input.path)

@@ -9,6 +9,7 @@ const st = vi.hoisted(() => ({
   opened: [] as string[],
   boards: new Map<string, string>(),
   parts: [] as unknown[],
+  exports: [] as (string | undefined)[],
   scope: ((_f: string) => true) as (f: string) => boolean,
 }))
 vi.mock('../src/ui/store', () => ({
@@ -26,6 +27,8 @@ vi.mock('../src/ui/store', () => ({
   open: (p: string) => { st.opened.push(p); if (!st.dirty.value) st.active.value = p },
   // like the real evalNow(): only a .scad is evaluated
   evalNow: async () => (/\.scad$/.test(st.active.value ?? '') ? { ok: true, diags: [], parts: st.parts, checks: [], echo: [], stats: { evalMs: 0, geomMs: 0, nodes: 0 } } : null),
+  // like the real exportStl(): a download; a single part is named when one is asked for
+  exportStl: async (only?: string) => { st.exports.push(only); return only ? `chair_case_${only}.stl` : 'chair_case.stl' },
 }))
 vi.mock('../src/agent/prompt', () => ({ systemPrompt: () => 'SYS', ideContext: () => '' }))
 
@@ -33,7 +36,7 @@ import { EDIT } from '../src/agent/llm'
 import { runTool } from '../src/agent/tools'
 
 beforeEach(() => {
-  st.files.clear(); st.boards.clear(); st.opened.length = 0; st.parts = []; st.scope = () => true
+  st.files.clear(); st.boards.clear(); st.opened.length = 0; st.parts = []; st.exports.length = 0; st.scope = () => true
   st.active.value = null; st.dirty.value = false
 })
 
@@ -108,6 +111,19 @@ describe('bom', () => {
   })
 })
 
+describe('export_stl', () => {
+  test('downloads the STLs and says what was downloaded; nothing is written into the project', async () => {
+    st.files.set('chair/case.scad', 'cube(2);')
+    st.active.value = 'chair/case.scad'
+    const onDisk = [...st.files.entries()]
+    expect(await runTool('export_stl', {})).toEqual({ text: 'downloaded chair_case.stl' })
+    expect(st.exports).toEqual([undefined])
+    expect([...st.files.entries()]).toEqual(onDisk)
+    expect((await runTool('export_stl', { part: 'lid' })).text).toBe('downloaded chair_case_lid.stl')
+    expect(st.exports).toEqual([undefined, 'lid'])
+    expect([...st.files.entries()]).toEqual(onDisk)
+  })
+})
 
 describe('project scope', () => {
   test('grep and the file listing default to the active project; a path reaches outside it', async () => {

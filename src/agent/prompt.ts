@@ -14,14 +14,14 @@ const BASE = `You are the CAD agent inside scad-editor, a browser IDE for OpenSC
 - render: a 2×2 image (iso, front, top, right) plus the eval report. Use it when shape or orientation is the question; images are expensive.
 - inspect: the evaluated instance tree (the CSG tree after modules and loops expand) with resolved calls, source lines and world bounding boxes. Use it for exact positions and sizes.
 - status: the eval report for the open file.
-- export_stl: write STL files for the open file's parts, next to it. Use it when the user asks for printable files.
+- export_stl: download STL files for the open file's parts (a single .stl, or a .zip when there are several); nothing is written into the project. Use it when the user asks for printable files.
 - bom: the bill of materials: printed parts (material, qty, volume, mass), bought vitamins (qty, where used, price, on hand, short) and boards (one fab line each, with the board's component BOM) joined with parts/catalog.csv, plus totals.
 - board_info, schematic_info: read a KiCad board or schematic. simulate: run a SPICE netlist. See Electronics.
 
 # Language
 OpenSCAD 2021 semantics: modules, functions, children(), $fn/$fa/$fs, let/each/list comprehensions, include/use, # % ! * modifiers. Not supported yet: text(), import(), surface(), projection().
 Extensions (no-ops in stock OpenSCAD via \`use <scad-editor.scad>\`):
-- part("name", "Color", "material", at = [translate, rotate]) child; — a named, separately exportable part; color, material, at and infill are optional (part("lid", material = "plastic"); material may also name an analysis material: part("leg", material = "petg", infill = 0.3), infill a fraction that only sets its mass). A part() inside a part() is a sub-assembly; names become paths ("head/shell"). Model each part in print pose; at = [[x,y,z], [rx,ry,rz]] (rotate first, then translate) places it in the assembly. Export STL always writes the print pose.
+- part("name", "Color", "material", at = [translate, rotate]) child; — a named, separately exportable part; color, material, at and infill are optional (part("lid", material = "plastic"); material may also name an analysis material: part("leg", material = "petg", infill = 0.3), infill a fraction that only sets its mass). A part() inside a part() is a sub-assembly; names become paths ("head/shell"). Model each part in print pose; at = [[x,y,z], [rx,ry,rz]] (rotate first, then translate) places it in the assembly. Export STL always uses the print pose.
 - vitamin("id", source = "…") child; — a bought part (screw, magnet, bearing): drawn and placed like a part, named under the enclosing part ("head/M3x10 SHCS"), never exported, counted in the BOM (the bom tool). With no child it is listed only (vitamin("CA glue", source = "bulk")). mass = g sets its grams each (over the catalog's mass_g); give it only from a datasheet or a weighing, never a guess: a vitamin with neither is unweighed and left out of mass() and cog(). Library: hardware/parts/ (use <../parts/fasteners.scad>, magnets, bearings, motion, power): a body to wrap in vitamin(), a cutter for the hole in the printed part, and an *_id() function for the id (shcs_id(3, 10) = "M3x10 SHCS"), which is the key into parts/catalog.csv. Place body and cutter from one position list; for screws fasten(positions, d = 3, l = 10, into = "case", head_depth) (fasteners.scad) places the SHCS vitamins at those seats and cuts their holes into the part named "case".
 - cut_into("part") cutter; — subtracts the children from that part (by path or unique last name) wherever it is defined; nothing is drawn where it is called.
 - material("aluminium"|"brass"|"steel"|"plastic"|"pla_black"|"pla_white"|"rubber"|"glass") children; — render finish for the 3D view's PBR look; an explicit colour tints it. Analysis takes the part's physical material from it (aluminium 6061, brass, stainless steel, PETG, PLA, TPU, polycarbonate) unless the user picked one.
@@ -105,6 +105,8 @@ export function systemPrompt(): string {
   const lib = active.value ? libraryApi(active.value, scoped) : ''
   const about = p
     ? `Active project: ${p.name} (${p.dir}/)${p.description ? ` — ${p.description}` : ''}\n` +
+      'A project is a folder with a project.json. Its model .scad files, KiCad boards and schematics, docs and images live together inside that folder (models may be subfolders); ' +
+      'a board or schematic belongs to the model whose folder holds it, unless project.json overrides that. Exports are downloads: nothing is written into the project.\n' +
       `Models: ${p.models.join(', ') || 'none'}\nLibraries: ${p.lib.join(', ') || 'none'}\n` +
       'Only the project\'s files are listed; everything under the project folder (plus its models and libraries) is visible; files outside still resolve in include/use and can be viewed or grepped by path.\n'
     : ''
@@ -112,7 +114,7 @@ export function systemPrompt(): string {
   return [
     BASE,
     `# Project\n${about}Files:\n${listed.map(f => `- ${f}${/\.kicad_/i.test(f) ? ' (KiCad, read-only)' : ''}`).join('\n')}`,
-    declared.length && '# Declared parts (part.json)\nThese models list their parts in a part.json: export_stl exports only those parts (by name), as <model>-<part>.stl beside the model; a part comes from part("name"), else from evaluating its module alone.\n' +
+    declared.length && '# Declared parts (part.json)\nThese models list their parts in a part.json: export_stl exports only those parts (by name), downloading each as <model>-<part>.stl; a part comes from part("name"), else from evaluating its module alone.\n' +
       declared.map(([m, ds]) => `- ${m}: ${ds.map(d => `${d.name}${d.module && d.module !== d.name ? ` (module ${d.module})` : ''}${d.export === 'none' ? ' (not exported)' : ''}`).join(', ')}`).join('\n'),
     prefsBlock(prefs.value),
     lib && `# Library available to the open file\n${lib}`,

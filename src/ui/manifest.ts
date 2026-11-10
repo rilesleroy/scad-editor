@@ -1,6 +1,6 @@
-// Optional organisation manifests. <project>/project.json (a top-level folder) groups model folders
-// and libraries into a project; <model>/part.json declares a model's exportable parts. Both are
-// opt-in: with neither, every folder is a plain model folder and nothing here changes behaviour.
+// Optional organisation manifests. <project>/project.json (a top-level folder) groups model folders,
+// libraries and electronics files into a project; <model>/part.json declares a model's exportable parts.
+// Both are opt-in: with neither, every folder is a plain model folder and nothing here changes behaviour.
 import { norm } from '../lang/defs'
 import { parse } from '../lang/parser'
 
@@ -13,7 +13,13 @@ export type Project = {
   models: string[]
   /** library folders, root-relative */
   lib: string[]
+  /** explicit electronics files, root-relative; overrides the same-folder association */
+  electronics?: string[]
 }
+/** A sidebar group of one folder's files: `key` is stable, `label` is what the user reads. */
+export type FileGroup = { key: 'model' | 'electronics' | 'docs' | 'media' | 'other'; label: string; files: string[] }
+/** One model folder in the project tree: its entry model and its non-empty file groups. */
+export type ModelGroup = { dir: string; label: string; entry: string | null; groups: FileGroup[] }
 /** One part.json entry. module: the module that builds it, when no part() of that name exists. */
 export type PartDecl = { name: string; module?: string; export: 'stl' | 'none' }
 export type ManifestError = { file: string; message: string }
@@ -25,6 +31,10 @@ export type Manifests = {
 }
 
 export const isManifest = (p: string) => /(?:^|\/)(?:project|part)\.json$/.test(p)
+/** Electronics design files: KiCad board, schematic and project files, SPICE netlists. */
+export const isElectronics = (p: string) => /\.(kicad_pcb|kicad_sch|kicad_pro|cir|sp)$/i.test(p)
+/** Text documents. */
+export const isDoc = (p: string) => /\.(md|txt)$/i.test(p)
 const IDENT = /^\$?[A-Za-z_]\w*$/
 const dirOf = (p: string) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '')
 const baseOf = (p: string) => p.slice(p.lastIndexOf('/') + 1)
@@ -74,11 +84,67 @@ export function parseProject(file: string, text: string, files: string[], dirs: 
     }
     return out
   }
+  const fileList = (k: string): string[] | undefined => {
+    const v = j[k]
+    if (v === undefined) return undefined
+    if (!Array.isArray(v) || v.some(x => typeof x !== 'string')) throw new Error(`"${k}" must be a list of file paths`)
+    const out: string[] = []
+    for (const x of v as string[]) {
+      const p = resolve(dir, x)
+      if (p === null || p === '') warn(`${k}: "${x}" is outside the project root`)
+      else if (!files.includes(p)) warn(`${k}: "${x}" is not a file`)
+      else if (!out.includes(p)) out.push(p)
+    }
+    return out
+  }
   const lib = folders('lib') ?? []
-  // no list: every subfolder holding a model, except the libraries
-  const models = (folders('models') ?? dirs.filter(d => dirOf(d) === dir && !lib.includes(d) && entryOf(d, files)))
+  // no list: the folder itself is the model when it holds an entry, else every subfolder holding one
+  const models = (folders('models') ?? (entryOf(dir, files) ? [dir] : dirs.filter(d => dirOf(d) === dir && !lib.includes(d) && entryOf(d, files))))
     .filter(m => { const ok = !!entryOf(m, files); if (!ok) warn(`models: ${m} has no ${baseOf(m)}.scad`); return ok })
-  return { dir, name: str('name', dir), description: str('description', ''), models, lib }
+  const electronics = fileList('electronics')
+  const project: Project = { dir, name: str('name', dir), description: str('description', ''), models, lib }
+  if (electronics) project.electronics = electronics
+  return project
+}
+
+const GROUPING: { key: FileGroup['key']; label: string; match: (f: string) => boolean }[] = [
+  { key: 'model', label: 'Model', match: f => /\.scad$/i.test(f) },
+  { key: 'electronics', label: 'Electronics', match: isElectronics },
+  { key: 'docs', label: 'Docs', match: isDoc },
+  { key: 'media', label: 'Media', match: f => /\.(png|jpe?g|gif|webp|svg)$/i.test(f) },
+]
+
+/** A folder's direct files, grouped in display order; empty groups dropped. `forced` files are
+ *  electronics whatever their extension (a project.json override wins over the folder convention). */
+function fileGroups(files: string[], forced: string[] = []): FileGroup[] {
+  const isForced = (f: string) => forced.includes(f)
+  const rest = files.filter(f => !isForced(f))
+  const groups: FileGroup[] = GROUPING.map(g => ({
+    key: g.key,
+    label: g.label,
+    files: g.key === 'electronics' ? files.filter(f => isForced(f) || g.match(f)) : rest.filter(g.match),
+  }))
+  groups.push({ key: 'other', label: 'Other', files: rest.filter(f => !GROUPING.some(g => g.match(f))) })
+  return groups.filter(g => g.files.length > 0)
+}
+
+/** One entry per project model folder that holds any files. */
+export function modelGroups(p: Project, files: string[]): ModelGroup[] {
+  const forced = p.electronics ?? []
+  const first = p.models[0]
+  return p.models.map(dir => {
+    const own = files.filter(f => dirOf(f) === dir)
+    // an override may point outside every model folder: it still belongs to the project's electronics
+    const extra = dir === first ? forced.filter(f => !own.includes(f)) : []
+    return { dir, label: baseOf(dir), entry: entryOf(dir, files), groups: fileGroups([...own, ...extra].sort(), forced) }
+  }).filter(g => g.groups.length > 0)
+}
+
+/** One entry per project library folder that holds any files. */
+export function libGroups(p: Project, files: string[]): { dir: string; label: string; files: string[] }[] {
+  return p.lib
+    .map(dir => ({ dir, label: baseOf(dir), files: files.filter(f => dirOf(f) === dir).sort() }))
+    .filter(g => g.files.length > 0)
 }
 
 export function parseParts(text: string): PartDecl[] {

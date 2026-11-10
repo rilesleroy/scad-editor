@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest'
 import {
-  declaredStlPath, definesModule, dirInScope, entryOf, inScope, isManifest, moduleSource, parseParts, parseProject, projectOf, readManifests,
+  declaredStlPath, definesModule, dirInScope, entryOf, inScope, isDoc, isElectronics, isManifest, libGroups, modelGroups,
+  moduleSource, parseParts, parseProject, projectOf, readManifests, type Project,
 } from '../src/ui/manifest'
 import { parse } from '../src/lang/parser'
 import { run } from './util'
@@ -25,6 +26,15 @@ describe('manifest names', () => {
   })
 })
 
+describe('file kinds', () => {
+  test('electronics: KiCad board, schematic and project files, SPICE netlists; docs: markdown and text', () => {
+    for (const p of ['b/x.kicad_pcb', 'b/X.KiCad_Sch', 'b/x.kicad_pro', 'b/x.cir', 'b/x.sp']) expect(isElectronics(p)).toBe(true)
+    for (const p of ['b/x.scad', 'b/x.kicad_pcbs', 'b/x.spice', 'b/x.json']) expect(isElectronics(p)).toBe(false)
+    for (const p of ['notes.md', 'a/NOTES.TXT']) expect(isDoc(p)).toBe(true)
+    for (const p of ['notes.markdown', 'notes.txt.bak', 'x.mdx']) expect(isDoc(p)).toBe(false)
+  })
+})
+
 describe('project.json', () => {
   test('folders resolve from the project folder; missing ones and escapes are reported and dropped', () => {
     const warns: string[] = []
@@ -39,11 +49,88 @@ describe('project.json', () => {
     })
   })
 
+  test('default models: the project folder itself when it holds an entry', () => {
+    const files = ['chair_macropad/project.json', 'chair_macropad/chair_macropad.scad', 'chair_macropad/keycaps.scad', 'chair_macropad/case/case.scad']
+    const dirs = ['chair_macropad', 'chair_macropad/case']
+    expect(parseProject('chair_macropad/project.json', '{}', files, dirs)).toEqual({
+      dir: 'chair_macropad', name: 'chair_macropad', description: '', models: ['chair_macropad'], lib: [],
+    })
+    // an explicit list still wins; with several .scad files and none named after the folder there is no entry
+    expect(parseProject('chair_macropad/project.json', '{"models": ["case"]}', files, dirs).models).toEqual(['chair_macropad/case'])
+    const noEntry = ['chair_macropad/project.json', 'chair_macropad/keycaps.scad', 'chair_macropad/knob.scad', 'chair_macropad/case/case.scad']
+    expect(parseProject('chair_macropad/project.json', '{}', noEntry, dirs).models).toEqual(['chair_macropad/case'])
+  })
+
+  test('electronics: project-root-relative files; a bad path warns, is dropped, and the project stays', () => {
+    const files = [...FILES, 'chair/board/chair.kicad_pcb', 'chair/board/chair.kicad_sch']
+    const dirs = [...DIRS, 'chair/board']
+    const warns: string[] = []
+    const p = parseProject('chair/project.json', JSON.stringify({
+      models: ['seat'],
+      electronics: ['board/chair.kicad_pcb', 'board/chair.kicad_sch', 'board', 'board/missing.kicad_pcb', '../../x.kicad_pcb', 'board/chair.kicad_pcb'],
+    }), files, dirs, w => warns.push(w))
+    expect(p).toMatchObject({ dir: 'chair', models: ['chair/seat'], electronics: ['chair/board/chair.kicad_pcb', 'chair/board/chair.kicad_sch'] })
+    expect(warns).toEqual([
+      'electronics: "board" is not a file',
+      'electronics: "board/missing.kicad_pcb" is not a file',
+      'electronics: "../../x.kicad_pcb" is outside the project root',
+    ])
+    expect(parseProject('chair/project.json', '{}', FILES, DIRS).electronics).toBeUndefined()
+  })
+
   test('wrong types are errors', () => {
     expect(() => parseProject('chair/project.json', '{', FILES, DIRS)).toThrow(/not valid JSON/)
     expect(() => parseProject('chair/project.json', '[]', FILES, DIRS)).toThrow(/JSON object/)
     expect(() => parseProject('chair/project.json', '{"name": 3}', FILES, DIRS)).toThrow(/"name" must be a string/)
     expect(() => parseProject('chair/project.json', '{"models": "seat"}', FILES, DIRS)).toThrow(/"models" must be a list/)
+    expect(() => parseProject('chair/project.json', '{"electronics": "board.kicad_pcb"}', FILES, DIRS)).toThrow(/"electronics" must be a list/)
+  })
+})
+
+describe('project tree', () => {
+  test('modelGroups: one entry per model folder holding files, direct children only, groups in order and empty ones dropped', () => {
+    const p: Project = { dir: 'box', name: 'Box', description: '', models: ['box', 'box/lid', 'box/empty'], lib: ['box/lib'] }
+    const files = [
+      'box/project.json', 'box/box.scad', 'box/board.kicad_pcb', 'box/notes.md', 'box/photo.PNG', 'box/firmware.bin',
+      'box/stl/part.stl', 'box/lib/helper.scad',
+      'box/lid/lid.scad', 'box/lid/lid.kicad_sch',
+    ]
+    expect(modelGroups(p, files)).toEqual([
+      {
+        dir: 'box', label: 'box', entry: 'box/box.scad', groups: [
+          { key: 'model', label: 'Model', files: ['box/box.scad'] },
+          { key: 'electronics', label: 'Electronics', files: ['box/board.kicad_pcb'] },
+          { key: 'docs', label: 'Docs', files: ['box/notes.md'] },
+          { key: 'media', label: 'Media', files: ['box/photo.PNG'] },
+          { key: 'other', label: 'Other', files: ['box/firmware.bin', 'box/project.json'] },
+        ],
+      },
+      {
+        dir: 'box/lid', label: 'lid', entry: 'box/lid/lid.scad', groups: [
+          { key: 'model', label: 'Model', files: ['box/lid/lid.scad'] },
+          { key: 'electronics', label: 'Electronics', files: ['box/lid/lid.kicad_sch'] },
+        ],
+      },
+    ])
+  })
+
+  test('modelGroups: a project.json electronics override wins over the folder convention', () => {
+    const p: Project = { dir: 'box', name: 'Box', description: '', models: ['box'], lib: [], electronics: ['box/firmware.bin', 'shared/board.kicad_pcb'] }
+    const files = ['box/box.scad', 'box/firmware.bin', 'box/notes.md', 'shared/board.kicad_pcb']
+    expect(modelGroups(p, files)[0].groups).toEqual([
+      { key: 'model', label: 'Model', files: ['box/box.scad'] },
+      { key: 'electronics', label: 'Electronics', files: ['box/firmware.bin', 'shared/board.kicad_pcb'] },
+      { key: 'docs', label: 'Docs', files: ['box/notes.md'] },
+    ])
+  })
+
+  test('libGroups: each library folder with its sorted direct files; empty folders dropped', () => {
+    const p: Project = { dir: 'box', name: 'Box', description: '', models: ['box'], lib: ['box/lib', 'shared', 'box/none'] }
+    const files = ['box/lib/b.scad', 'box/lib/a.scad', 'box/lib/deep/c.scad', 'shared/spice.sp', 'box/box.scad']
+    expect(libGroups(p, files)).toEqual([
+      { dir: 'box/lib', label: 'lib', files: ['box/lib/a.scad', 'box/lib/b.scad'] },
+      { dir: 'shared', label: 'shared', files: ['shared/spice.sp'] },
+    ])
   })
 })
 

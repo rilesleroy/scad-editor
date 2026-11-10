@@ -11,8 +11,9 @@ import { binaryStl, parseStl, zip } from './stl'
 import { strToU8, zipSync } from 'fflate'
 import { download, loadLS, saveLS } from './util'
 import {
-  declaredStlPath, definesModule, dirInScope, entryOf, inScope, isManifest, moduleSource, projectOf, readManifests,
-  type ManifestError, type PartDecl, type Project,
+  declaredStlPath, definesModule, dirInScope, entryOf, inScope, isManifest, libGroups, modelGroups, moduleSource,
+  projectOf, readManifests,
+  type ManifestError, type ModelGroup, type PartDecl, type Project,
 } from './manifest'
 
 export const files = signal<string[]>([])
@@ -58,6 +59,13 @@ export const project = computed(() => projects.value.find(p => p.dir === activeP
  *  Evaluation still reads every file, so includes from outside the project resolve. */
 export const scopedFiles = computed(() => { const p = project.value; return p ? files.value.filter(f => inScope(f, p)) : files.value })
 export const scopedDirs = computed(() => { const p = project.value; return p ? dirs.value.filter(d => dirInScope(d, p)) : dirs.value })
+/** The sidebar tree: one entry per project model folder with its non-empty file groups; empty without a project. */
+export const projectTree = computed<ModelGroup[]>(() => { const p = project.value; return p ? modelGroups(p, scopedFiles.value) : [] })
+/** The sidebar's Libraries section: the project's library folders and their files; empty without a project. */
+export const projectLibs = computed<{ dir: string; label: string; files: string[] }[]>(() => {
+  const p = project.value
+  return p ? libGroups(p, scopedFiles.value) : []
+})
 
 function reindex() {
   const m = readManifests(manifests, files.value, dirs.value)
@@ -322,10 +330,10 @@ export async function remove(p: string) {
   }
 }
 
-/** STL files for the open file's printed parts, in print pose, at paths next to it: <name>.stl for a
+/** STL files for the open file's printed parts, in print pose, named after it: <name>.stl for a
  *  single unnamed part, else <name>_<part path>.stl. Vitamins are bought, never exported. Uses only a
- *  successful, current evaluation. */
-async function stlFiles(only?: string): Promise<{ base: string; files: { path: string; data: ArrayBuffer }[] }> {
+ *  successful, current evaluation. Paths are download names: nothing is written to the project. */
+export async function stlFiles(only?: string): Promise<{ base: string; files: { path: string; data: ArrayBuffer }[] }> {
   const file = active.value
   if (file && !isModel(file)) throw new Error(`${file} is a netlist, not a model: nothing to export`)
   const r = await evalNow() // the geometry of the text as it is now, not an earlier evaluation
@@ -357,15 +365,6 @@ async function stlFiles(only?: string): Promise<{ base: string; files: { path: s
       data: binaryStl((p.print ?? p).positions), // always the print pose
     })),
   }
-}
-
-/** Write the open file's STLs next to it in the project (the agent's export_stl). */
-export async function writeStl(only?: string): Promise<string[]> {
-  const { files } = await stlFiles(only)
-  for (const f of files) await writeFile(f.path, new Blob([f.data]))
-  await refreshTree()
-  if (preview.value && files.some(f => f.path === preview.value!.path)) await previewStl(preview.value.path) // show the new mesh
-  return files.map(f => f.path)
 }
 
 /** Download the open file's STLs: one part as its .stl, several as <name>.zip. Nothing is

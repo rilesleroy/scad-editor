@@ -95,6 +95,24 @@ body.dragging canvas, body.dragging .cm-editor { pointer-events: none; }
 .file-row.on { background: var(--active); color: var(--text); } /* accent on --active is ~2:1 in Daylight/Blender */
 .file-row.stl { color: var(--dim); }
 .file-row.kicad { color: var(--dim); font-style: italic; }
+
+/* project-first file tree (Files area with a project.json active) */
+.project-head { margin: 8px 10px 2px; font-size: 12px; font-weight: 600; }
+.project-head .dim { font-weight: normal; font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-node { margin: 0 4px; }
+.project-node > summary { list-style: none; cursor: pointer; padding: 4px 6px; color: var(--dim); font-size: 11px; border-radius: calc(var(--radius) - 2px); }
+.project-node > summary::-webkit-details-marker { display: none; }
+.project-node > summary:hover { background: var(--hover); color: var(--text); }
+.disclose { width: 11px; flex: none; text-align: center; transition: transform 120ms ease; }
+.project-node[open] > summary .disclose { transform: rotate(90deg); }
+.group-head { padding: 4px 10px 1px 30px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--dim); }
+.files-section { margin-top: 6px; }
+.files-section > summary { list-style: none; cursor: pointer; border-radius: calc(var(--radius) - 2px); margin: 0 4px; }
+.files-section > summary::-webkit-details-marker { display: none; }
+.files-section > summary:hover { background: var(--hover); color: var(--text); }
+.makeproj { padding: 2px 10px 4px; }
+.makeproj button { font-size: 11px; }
+.files-empty { padding: 4px 12px; }
 .param { padding: 4px 10px; }
 .pname { font-family: var(--mono); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pctl { display: flex; gap: 6px; align-items: center; margin-top: 2px; }
