@@ -128,6 +128,24 @@ across saved chats, and the Rust server's request metrics.
   view's **PBR** look and the **Shading** workspace's **Materials** area; Analysis starts from it.
 - For stock OpenSCAD, put `lib/scad-editor.scad` on the library path and `use <scad-editor.scad>`.
 
+### Projects and declared parts (optional)
+
+Without manifests every folder is a plain model folder, as above. Two optional JSON files add structure
+(edit them in any text editor; they reload on save, and problems show as **⚠ manifest problems** in the top bar):
+
+- `<project>/project.json` in a top-level folder groups models and libraries:
+  `{ "name": "chair", "description": "", "models": ["seat", "../chair_macropad"], "lib": ["lib/"] }`.
+  Folders are relative to the project folder and may sit outside it, so existing model folders can join a
+  project without moving. `models` defaults to every subfolder holding `<folder>/<folder>.scad`. A **project
+  picker** appears in the top bar: picking a project narrows the file list, quick open and the agent (its file
+  list, `grep` and `edit_file` listings, and the library signatures it is shown) to the project's folders.
+  Includes from elsewhere (e.g. `parts/`) still resolve, and the agent can still read or grep them by path.
+- `<model>/part.json` beside `<model>.scad` declares the model's parts:
+  `{ "parts": [{ "name": "case", "module": "case", "export": "stl" }, { "name": "jig", "export": "none" }] }`.
+  A part is its `part("case")`, or else its module (default: the part's name) evaluated on its own. Parts &
+  Checks then lists the declared parts with where each comes from, its checks and its export target, and
+  Export STL writes only those, as `<model>-<part>.stl`.
+
 ## Rust server
 
 `server-rs/` is a standalone server with the same API, for running without Node or hosting on a box:

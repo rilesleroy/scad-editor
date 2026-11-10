@@ -15,6 +15,7 @@ vi.mock('../src/ui/store', () => ({
   active: st.active, result: st.result, fileText: (p: string) => st.files.get(p),
   boards: st.boards, schematics: st.schematics, dirty: { value: false }, open: () => {},
   files: { get value() { return [...st.files.keys(), ...st.boards.keys(), ...st.schematics.keys()].sort() } },
+  scopedFiles: { get value() { return [...st.files.keys(), ...st.boards.keys(), ...st.schematics.keys()].sort() } },
   applyFile: async (p: string, next: string) => { st.files.set(p, next) },
   beginJournal: () => {}, endJournal: () => new Map(), revert: async () => {}, holdFileEvents: () => () => {},
   evalNow: () => st.evalNow?.() ?? Promise.resolve(st.result.value),

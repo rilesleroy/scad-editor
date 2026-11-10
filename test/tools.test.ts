@@ -9,6 +9,7 @@ const st = vi.hoisted(() => ({
   opened: [] as string[],
   boards: new Map<string, string>(),
   parts: [] as unknown[],
+  scope: ((_f: string) => true) as (f: string) => boolean,
 }))
 vi.mock('../src/ui/store', () => ({
   isModel: (p: string | null | undefined) => !!p && /\.scad$/i.test(p),
@@ -18,6 +19,8 @@ vi.mock('../src/ui/store', () => ({
   readFile: async (p: string) => { const t = st.files.get(p); if (t === undefined) throw new Error(`no such file: ${p}`); return t },
   boards: st.boards, schematics: new Map(),
   files: { get value() { return [...st.files.keys(), ...st.boards.keys()].sort() } },
+  // the active project's files: everything unless a test narrows it
+  scopedFiles: { get value() { return [...st.files.keys(), ...st.boards.keys()].sort().filter(st.scope) } },
   applyFile: async (p: string, next: string) => { st.files.set(p, next) },
   // like the real open(): switches synchronously unless the user has unsaved edits
   open: (p: string) => { st.opened.push(p); if (!st.dirty.value) st.active.value = p },
@@ -30,7 +33,7 @@ import { EDIT } from '../src/agent/llm'
 import { runTool } from '../src/agent/tools'
 
 beforeEach(() => {
-  st.files.clear(); st.boards.clear(); st.opened.length = 0; st.parts = []
+  st.files.clear(); st.boards.clear(); st.opened.length = 0; st.parts = []; st.scope = () => true
   st.active.value = null; st.dirty.value = false
 })
 
@@ -105,3 +108,16 @@ describe('bom', () => {
   })
 })
 
+
+describe('project scope', () => {
+  test('grep and the file listing default to the active project; a path reaches outside it', async () => {
+    st.files.set('chair/seat.scad', 'module foo() cube(1);').set('parts/screw.scad', 'module foo() cylinder(1);')
+    st.scope = f => f.startsWith('chair/')
+    expect((await runTool('grep', { pattern: 'module foo' })).text).toBe('chair/seat.scad:1: module foo() cube(1);')
+    expect((await runTool('grep', { pattern: 'module foo', path: 'parts' })).text).toBe('parts/screw.scad:1: module foo() cylinder(1);')
+    expect((await runTool(EDIT, { command: 'view', path: '' })).text).toBe('chair/seat.scad')
+    expect((await runTool(EDIT, { command: 'view', path: 'parts' })).text).toBe('parts/screw.scad')
+    // still readable by path: scope narrows what is listed, not what can be opened
+    expect((await runTool(EDIT, { command: 'view', path: 'parts/screw.scad' })).text).toContain('module foo() cylinder(1);')
+  })
+})

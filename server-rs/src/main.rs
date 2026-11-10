@@ -265,9 +265,19 @@ async fn metrics(State(app): State<Shared>) -> Json<Value> {
 
 /// Models, their exports, the KiCad boards/schematics they're built around, and SPICE netlists.
 const PROJECT_EXTS: [&str; 6] = [".scad", ".stl", ".kicad_pcb", ".kicad_sch", ".cir", ".sp"];
+/// Optional project / part manifests (src/ui/manifest.ts), exact names.
+const MANIFESTS: [&str; 2] = ["project.json", "part.json"];
+/// The user-preference file (src/agent/prefs.ts), root only.
+const PREFS: &str = "prefs.json";
 const TYPES: &str = ".scad, .stl, .kicad_pcb, .kicad_sch, .cir or .sp";
 
 fn is_project_file(p: &str) -> bool {
+    if MANIFESTS.contains(&p.rsplit('/').next().unwrap_or(p)) {
+        return true;
+    }
+    if p == PREFS {
+        return true;
+    }
     let lower = p.to_ascii_lowercase();
     // KiCad's _autosave-<name> copies would otherwise show up as a second board or schematic
     let base = lower.rsplit('/').next().unwrap_or(&lower);
@@ -1149,6 +1159,12 @@ mod tests {
             assert!(is_project_file(p), "{p}");
         }
         for p in ["notes.txt", "x.kicad_pro", "psu.cir.bak", "a.csp", "sp", "_autosave-x.kicad_pcb", "b/_autosave-x.kicad_sch"] {
+            assert!(!is_project_file(p), "{p}");
+        }
+        for p in ["chair/project.json", "chair/case/part.json", "part.json"] {
+            assert!(is_project_file(p) && is_live_file(p), "{p}");
+        }
+        for p in ["package.json", "chair/Project.json", "chair/myproject.json", "part.json.bak"] {
             assert!(!is_project_file(p), "{p}");
         }
         let root = test_dir("electronics");

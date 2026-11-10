@@ -75,7 +75,7 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
       if (e.name.startsWith('.') || SKIP_DIRS.has(e.name)) continue
       const p = path.join(dir, e.name)
       if (e.isDirectory()) { out.dirs.push(rel(p)); list(p, out) }
-      else if (PROJECT_FILE.test(e.name)) out.files.push(rel(p))
+      else if (projectFile(e.name)) out.files.push(rel(p))
     }
     return out
   }
@@ -84,6 +84,10 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
   const PROJECT_FILE = /^(?!.*(?:^|[/\\])_autosave-[^/\\]*$).*\.(scad|stl|kicad_pcb|kicad_sch|cir|sp)$/i
   // everything but exports: an open page re-reads these when they change on disk
   const LIVE_FILE = /^(?!.*(?:^|[/\\])_autosave-[^/\\]*$).*\.(scad|kicad_pcb|kicad_sch|cir|sp)$/i
+  // optional project / part manifests (src/ui/manifest.ts): listed, written and watched like models
+  const MANIFEST = /(?:^|[/\\])(?:project|part)\.json$/
+  const PREFS = /^prefs[.]json$/
+  const projectFile = (p: string) => PROJECT_FILE.test(p) || MANIFEST.test(p) || PREFS.test(p)
   const TYPES = '.scad, .stl, .kicad_pcb, .kicad_sch, .cir or .sp'
   // names the UI may create: no dot-files, no separators beyond '/', nothing odd
   const validName = (p: string) => p.split('/').every(seg => /^[\w][\w .()+-]*$/.test(seg))
@@ -223,7 +227,7 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
     configureServer(server) {
       server.watcher.add(ROOT)
       const notify = (kind: string) => (file: string) => {
-        if (inside(file) && LIVE_FILE.test(file)) server.ws.send({ type: 'custom', event: 'scad:file', data: { path: rel(file), kind } })
+        if (inside(file) && (LIVE_FILE.test(file) || MANIFEST.test(file) || PREFS.test(file))) server.ws.send({ type: 'custom', event: 'scad:file', data: { path: rel(file), kind } })
       }
       server.watcher.on('change', notify('change')).on('add', notify('add')).on('unlink', notify('unlink'))
       // anything appearing or disappearing (files, folders, STLs) refreshes the file tree
@@ -260,7 +264,7 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
             const a = safeEntry(from), b = safe(to)
             if (!validName(to)) throw new Error(`invalid name: ${to}`)
             const isDir = fs.lstatSync(a).isDirectory()
-            if (!isDir && !PROJECT_FILE.test(to)) throw new Error(`files must stay ${TYPES}`)
+            if (!isDir && !projectFile(to)) throw new Error(`files must stay ${TYPES}`)
             // the same entry under another case is a case-only rename on a case-insensitive disk;
             // lstat, so a link renamed onto its own target can't replace the file with the link
             const lb = fs.lstatSync(b, { throwIfNoEntry: false })
@@ -340,13 +344,13 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
                 fs.rmSync(path.join(entry, '.DS_Store'), { force: true })
                 fs.rmdirSync(entry)
               } else {
-                if (!PROJECT_FILE.test(p)) throw new Error(`only ${TYPES} files can be deleted`)
+                if (!projectFile(p)) throw new Error(`only ${TYPES} files can be deleted`)
                 fs.unlinkSync(entry) // a link goes, its target stays
               }
               return res.end('ok')
             }
             if (req.method === 'PUT') {
-              if (!PROJECT_FILE.test(p)) throw new Error(`only ${TYPES} files can be written`)
+              if (!projectFile(p)) throw new Error(`only ${TYPES} files can be written`)
               const exists = fs.existsSync(abs)
               if (exists && url.searchParams.has('create')) throw new Error(`${p} already exists`)
               if (!exists && !validName(p)) throw new Error(`invalid file name: ${p}`) // existing files may keep odd names

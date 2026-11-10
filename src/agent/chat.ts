@@ -1,10 +1,11 @@
 // Chat state and the agent loop: send → model → tool calls → results → model … until it stops.
 // History is append-only (Claude rejects edited history once thinking blocks are in it).
 import { signal } from '@preact/signals'
-import { KEEP_RESULTS, callModel, listModels, type AssistantMsg, type Msg, type Result } from './llm'
+import { EDIT, KEEP_RESULTS, callModel, listModels, type AssistantMsg, type Call, type Msg, type Result } from './llm'
 import { ideContext, systemPrompt } from './prompt'
 import { provider, type KeyStatus } from './providers'
 import { TOOLS, resetReports, runTool, type ToolOutput } from './tools'
+import { stopDelegation } from './harness'
 import { beginJournal, endJournal, holdFileEvents, revert } from '../ui/store'
 
 const MAX_STEPS = 30
@@ -36,6 +37,65 @@ let pendingNote = '' // told to the model with the next message (e.g. that the u
 let sinceFull = 0 // tool results since eval reports last started over in full
 /** Make the next eval report of each file a full one. */
 const fullReports = () => { resetReports(); sinceFull = 0 }
+
+// --- proposed-change gate ---------------------------------------------------
+// Risky edit batches pause for user approval; quick fixes run without asking.
+export type Proposal = { id: number; summary: string; calls: Call[] }
+export const proposal = signal<Proposal | null>(null)
+
+let proposalSeq = 0
+let resolveGate: ((ok: boolean) => void) | null = null
+let gatePending = false
+
+/** Resolve a pending gate as declined (from stop() or a competing flow). */
+const cancelGate = () => {
+  if (resolveGate) {
+    const r = resolveGate
+    resolveGate = null
+    r(false)
+  }
+  proposal.value = null
+}
+
+/** The UI answers the current proposal; only the matching id is accepted. */
+export function answerProposal(id: number, ok: boolean) {
+  if (proposal.value?.id !== id) return
+  proposal.value = null
+  if (resolveGate) {
+    const r = resolveGate
+    resolveGate = null
+    r(ok)
+  }
+}
+
+/**
+ * A change is risky if it creates a file, touches >=2 distinct files, or
+ * carries a single str_replace/insert larger than 500 chars. Only edit_file
+ * calls are considered; summary is a short line for the approval prompt.
+ */
+export function isRisky(calls: Call[]): { risky: boolean; summary: string } {
+  const edits = calls.filter(c => c.name === EDIT && c.input && typeof c.input === 'object')
+  const paths = new Set<string>()
+  let creates = 0
+  let biggest = 0
+  for (const c of edits) {
+    const input = c.input as Record<string, unknown>
+    const p = String(input.path ?? '')
+    if (p) paths.add(p)
+    if (input.command === 'create') creates++
+    const len = input.command === 'str_replace' ? String(input.new_str ?? '').length
+      : input.command === 'insert' ? String(input.insert_text ?? '').length
+      : 0
+    if (len > biggest) biggest = len
+  }
+  const risky = creates > 0 || paths.size >= 2 || biggest > 500
+  if (!risky) return { risky, summary: 'quick fix' }
+  const parts: string[] = []
+  if (creates) parts.push(`${creates} file create${creates > 1 ? 's' : ''}`)
+  if (paths.size >= 2) parts.push(`${paths.size} files`)
+  if (biggest > 500) parts.push('a >500 char edit')
+  return { risky, summary: `Proposed change: ${parts.join(', ')}` }
+}
 
 // no silent pick from the model list: its first entry may not do chat or tools
 export const model = () => chosenModels.value[providerId.value] || provider(providerId.value)?.defaultModel || ''
@@ -151,7 +211,7 @@ export async function undoLast() {
   pendingNote = `[The user undid your last edits: ${[...j.keys()].join(', ')} ${j.size > 1 ? 'are' : 'is'} back to how ${j.size > 1 ? 'they were' : 'it was'} before those edits.]\n\n`
 }
 
-export function stop() { abort?.abort() }
+export function stop() { abort?.abort(); stopDelegation(); cancelGate() }
 
 export async function send(text: string) {
   const prompt = text.trim()
@@ -191,6 +251,22 @@ export async function send(text: string) {
       // a full one older than that: start over in full before the full one would drop out of view
       if (sinceFull + turn.calls.length > KEEP_RESULTS) fullReports()
       sinceFull += turn.calls.length
+      // ---- proposed-change gate: risky batches pause for approval ----
+      const risk = isRisky(turn.calls)
+      if (risk.risky && !gatePending) {
+        const id = ++proposalSeq
+        proposal.value = { id, summary: risk.summary, calls: turn.calls }
+        gatePending = true
+        const ok = await new Promise<boolean>(res => { resolveGate = res })
+        resolveGate = null
+        gatePending = false
+        if (!ok) {
+          // every call gets a declined result so the history stays valid
+          append({ role: 'tool', results: turn.calls.map(c => ({ id: c.id, name: c.name, text: 'not applied: you declined this change', isError: true })) })
+          if (aborted.aborted) break
+          continue
+        }
+      }
       for (const c of turn.calls) {
         if (aborted.aborted) results.push({ id: c.id, name: c.name, text: 'not run: the user pressed stop', isError: true })
         else if (turn.stop === 'max_tokens' || turn.stop === 'length') results.push({ id: c.id, name: c.name, text: 'not run: the reply was cut off at the output limit, so the arguments may be incomplete', isError: true })

@@ -1,16 +1,18 @@
 import { effect, signal } from '@preact/signals'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import {
-  chatError, chatId, chats, deleteChat, keys, lastEdit, loadChat, messages, model, modelList, modelListError,
-  newChat, providerId, refreshChats, refreshKeys, refreshModels, running, saveKey, send, setModel, setProvider, stop,
+  answerProposal, chatError, chatId, chats, deleteChat, keys, lastEdit, loadChat, messages, model, modelList, modelListError,
+  newChat, proposal, providerId, refreshChats, refreshKeys, refreshModels, running, saveKey, send, setModel, setProvider, stop,
   streaming, undoLast, working,
 } from '../agent/chat'
+import { DEFAULT_PREFS, loadPrefs, prefs, savePrefs, type Prefs } from '../agent/prefs'
 import { inputTokens, tally, type Call, type Msg, type Result } from '../agent/llm'
 import { KEYED, PROVIDERS, provider, type Provider } from '../agent/providers'
+import { subAgents } from '../agent/harness'
 import { voiceError } from '../agent/voice'
 import { condensing, plan, stopVoice, voiceStatus } from '../agent/voice'
 import { startCall, VoiceSettings } from './voice'
-import { flash } from './store'
+import { flash, project, projects } from './store'
 import { track } from './usage'
 import { shortK } from './util'
 
@@ -18,6 +20,7 @@ export function Agent() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [draft, setDraft] = useState('')
   useEffect(() => { refreshKeys().then(refreshModels).catch(() => {}); refreshChats().catch(() => {}) }, [])
+  useEffect(() => { if (prefs.value === null) loadPrefs() }, [])
   // a finished voice call hands its condensed plan to the composer so it joins the same thread
   effect(() => {
     if (plan.value !== null && voiceStatus.value === 'off') {
@@ -60,13 +63,26 @@ export function Agent() {
             ? <KeyPanel p={p} rejected={keyRejected} compact />
             : <div class="row"><button class="link" onClick={() => { keysOpen.value = true }}>API keys…</button></div>}
           {modelListError.value && <div class="chat-note bad">couldn't list models: {modelListError.value}</div>}
+          {projects.value.length > 0 && (
+            <div class="row dim" title="pick the project in the top bar; a new conversation sees its files">
+              project: {project.value ? `${project.value.name} (${project.value.dir}/)` : 'all files'}
+            </div>
+          )}
           <VoiceSettings open={false} />
+          <Preferences />
         </div>
       )}
       <Messages />
       <Footer />
       {talking && <VoiceBar />}
       {condensing.value && <div class="chat-note dim">condensing the conversation into a plan…</div>}
+      {proposal.value && (
+        <div class="proposal">
+          <span class="grow">{proposal.value.summary}</span>
+          <button onClick={() => answerProposal(proposal.value!.id, true)}>Approve</button>
+          <button onClick={() => answerProposal(proposal.value!.id, false)}>Deny</button>
+        </div>
+      )}
       <Composer disabled={needsKey} draft={draft} setDraft={setDraft} micActive={talking} />
     </div>
   )
@@ -179,6 +195,61 @@ export function KeyPanel({ p, rejected, compact }: { p: Provider; rejected: bool
   )
 }
 
+function Preferences() {
+  const [open, setOpen] = useState(false)
+  const [draft, setDraft] = useState<Prefs>(() => prefs.value ? { ...prefs.value } : { ...DEFAULT_PREFS })
+  // adopt freshly loaded prefs (e.g. first load or after save) into the draft
+  useEffect(() => { if (prefs.value) setDraft({ ...prefs.value }) }, [prefs.value])
+  const update = <K extends keyof Prefs>(section: K, patch: Partial<Prefs[K]>) =>
+    setDraft(d => ({ ...d, [section]: { ...d[section], ...patch } }))
+  const save = () => { savePrefs(draft); loadPrefs() }
+  return (
+    <div class="prefs">
+      <button class="prefs-toggle link" onClick={() => setOpen(!open)} aria-expanded={open}>
+        {open ? '▾' : '▸'} Preferences
+      </button>
+      {open && (
+        <div class="prefs-body">
+          <div class="prefs-group">naming</div>
+          <label class="row">part prefix
+            <input type="text" value={draft.naming.partPrefix} onInput={e => update('naming', { partPrefix: (e.target as HTMLInputElement).value })} />
+          </label>
+          <label class="row">model suffix
+            <input type="text" value={draft.naming.modelSuffix} onInput={e => update('naming', { modelSuffix: (e.target as HTMLInputElement).value })} />
+          </label>
+          <label class="row">variable case
+            <select value={draft.naming.variableCase} onChange={e => update('naming', { variableCase: (e.target as HTMLSelectElement).value as Prefs['naming']['variableCase'] })}>
+              <option value="snake_case">snake_case</option>
+              <option value="camelCase">camelCase</option>
+            </select>
+          </label>
+          <div class="prefs-group">materials</div>
+          <label class="row">default material
+            <input type="text" value={draft.materials.defaultMaterial} onInput={e => update('materials', { defaultMaterial: (e.target as HTMLInputElement).value })} />
+          </label>
+          <label class="row">infill %
+            <input type="number" value={draft.materials.infillPct} onInput={e => update('materials', { infillPct: Number((e.target as HTMLInputElement).value) })} />
+          </label>
+          <label class="row">tolerance mm
+            <input type="number" step="0.01" value={draft.materials.toleranceMm} onInput={e => update('materials', { toleranceMm: Number((e.target as HTMLInputElement).value) })} />
+          </label>
+          <div class="prefs-group">export</div>
+          <label class="row">default format
+            <select value={draft.export.defaultFormat} onChange={e => update('export', { defaultFormat: (e.target as HTMLSelectElement).value as Prefs['export']['defaultFormat'] })}>
+              <option value="stl">stl</option>
+              <option value="3mf">3mf</option>
+            </select>
+          </label>
+          <div class="prefs-buttons">
+            <button onClick={save}>Save preferences</button>
+            <button onClick={() => setDraft({ ...DEFAULT_PREFS })}>Reset</button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 function Messages() {
   const box = useRef<HTMLDivElement>(null)
   const pinned = useRef(true) // follow new output only while the user is at the bottom
@@ -241,10 +312,17 @@ function ToolCard({ call, result }: { call: Call; result?: Result }) {
 }
 
 function Thinking({ what }: { what: string }) {
+  const subs = subAgents.value
   return (
     <div class="thinking msg assistant">
       <span class="dots" aria-hidden="true"><i /><i /><i /></span>
-      <span class="dim">{what ? `working — ${what}…` : 'thinking…'}</span>
+      <span class="dim">
+        {subs.length ? `delegating to ${subs.length} agents (${subs.filter(s => s.phase === 'running').length} working)…`
+          : what ? `working — ${what}…` : 'thinking…'}
+      </span>
+      {subs.some(s => s.phase === 'running') && (
+        <span class="dim subagents">{subs.map(s => <span key={s.label} class={s.phase}>{s.label}</span>)}</span>
+      )}
     </div>
   )
 }

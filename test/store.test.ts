@@ -22,7 +22,10 @@ beforeAll(async () => {
   })
   vi.stubGlobal('fetch', async (u: string, init?: RequestInit) => {
     const url = new URL(u, 'http://x')
-    if (url.pathname === '/api/files') return Response.json({ files: [...fsys.keys()].sort(), dirs: [] })
+    if (url.pathname === '/api/files') {
+      const dirs = new Set([...fsys.keys()].flatMap(f => f.split('/').slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join('/'))))
+      return Response.json({ files: [...fsys.keys()].sort(), dirs: [...dirs].sort() })
+    }
     const p = url.searchParams.get('path')!
     if (init?.method === 'PUT') { const body = String(init.body); puts.push({ path: p, body }); fsys.set(p, body); return new Response('') }
     return fsys.has(p) ? new Response(fsys.get(p)) : new Response('no such file', { status: 404 })
@@ -105,4 +108,101 @@ test('partInstances("main") finds the geometry outside every part(), as the BOM 
   const ids = store.partInstances(r.tree, 'main')
   expect(ids.map(id => r.nodes.get(id)!.op)).toEqual(['cube', 'sphere'])
   expect(store.partInstances(r.tree, 'a')).toHaveLength(1)
+})
+
+// --- project.json / part.json --------------------------------------------------------
+
+const evalResult = (parts: unknown[]) => ({ ok: true, diags: [], echo: [], tree: null, parts, ghosts: [], checks: [], stats: { evalMs: 0, geomMs: 0, nodes: 0, hits: 0, misses: 0, tris: 0 } })
+const printed = (name: string, kind = 'printed') => ({ name, kind, count: 1, transforms: [], color: undefined, positions: new Float32Array(9).fill(name.length), tri: new Int32Array(1), bbox: null, volume: 0, bodies: 1 })
+const answer = (type: string, seq: number, parts: unknown[]) => workers[0].onmessage!({ data: { type, seq, result: evalResult(parts) } })
+
+test('no manifests: no projects or declared parts, and the scoped file list is the file list itself', async () => {
+  await store.refreshTree()
+  expect(store.projects.value).toEqual([])
+  expect(store.partsByModel.value.size).toBe(0)
+  expect(store.manifestErrors.value).toEqual([])
+  expect(store.scopedFiles.value).toBe(store.files.value)
+  expect(store.scopedDirs.value).toBe(store.dirs.value)
+  expect(store.declaredParts('m.scad', null)).toBeNull()
+})
+
+test('project.json scopes the file list; a file of another project brings it along, a shared one does not', async () => {
+  fsys.set('chair/project.json', '{"name": "Chair", "models": ["seat", "../chair_mp"], "lib": ["../shared"]}')
+  fsys.set('chair/seat/seat.scad', 'cube(1);')
+  fsys.set('chair_mp/chair_mp.scad', 'cube(2);')
+  fsys.set('desk/project.json', '{}')
+  fsys.set('desk/top/top.scad', 'cube(3);')
+  fsys.set('shared/s.scad', 'module s() cube(1);')
+  await store.refreshTree()
+  expect(store.projects.value.map(p => [p.dir, p.name, p.models])).toEqual([['chair', 'Chair', ['chair/seat', 'chair_mp']], ['desk', 'desk', ['desk/top']]])
+  await store.open('m.scad')
+  await store.setActiveProject('chair')
+  expect(store.active.value).toBe('chair/seat/seat.scad') // the open file was outside: the project's first model
+  expect(store.scopedFiles.value).toEqual(['chair/project.json', 'chair/seat/seat.scad', 'chair_mp/chair_mp.scad', 'shared/s.scad'])
+  expect(store.scopedDirs.value).toEqual(['chair', 'chair/seat', 'chair_mp', 'shared'])
+  await store.open('desk/top/top.scad')
+  expect(store.activeProject.value).toBe('desk')
+  await store.open('shared/s.scad')
+  expect(store.activeProject.value).toBe('desk')
+  await store.setActiveProject(null)
+  expect(store.scopedFiles.value).toBe(store.files.value)
+  expect(store.active.value).toBe('shared/s.scad')
+  for (const f of [...fsys.keys()]) if (/^(chair|desk|shared|chair_mp)\//.test(f)) fsys.delete(f)
+  await store.refreshTree()
+  expect(store.projects.value).toEqual([])
+})
+
+test('part.json: Export STL writes only declared parts as <model>-<part>.stl; a module part is evaluated alone, off screen', async () => {
+  fsys.set('box/box.scad', 'module lid() cube(1);\npart("case") cube(2);\npart("extra") cube(3);\n')
+  fsys.set('box/part.json', JSON.stringify({ parts: [{ name: 'case' }, { name: 'lid' }, { name: 'ref', export: 'none' }, { name: 'ghost' }] }))
+  await store.refreshTree()
+  expect(store.partsByModel.value.get('box/box.scad')!.map(d => d.name)).toEqual(['case', 'lid', 'ref', 'ghost'])
+  await store.open('box/box.scad')
+  const shown = evalResult([printed('case'), printed('extra'), printed('M3', 'vitamin')])
+  expect(store.declaredParts('box/box.scad', shown as never)!.map(d => [d.name, d.status])).toEqual([['case', 'part'], ['lid', 'module'], ['ref', 'missing'], ['ghost', 'missing']])
+
+  const before = posted.length
+  const p = store.exportStl('lid')
+  answer('result', posted.at(-1)!.seq, shown.parts)
+  await settle()
+  const side = posted.at(-1) as unknown as { side: boolean; seq: number; entry: string; files: Record<string, string> }
+  expect(posted.length).toBe(before + 2)
+  expect(side.side).toBe(true)
+  expect(side.entry).toBe('box/box.scad')
+  expect(side.files['box/box.scad']).toBe('module lid() cube(1);\n' + ' '.repeat(21) + '\n' + ' '.repeat(22) + '\n\npart("lid") lid();\n')
+  const shownBefore = store.shown.value
+  answer('side', side.seq, [printed('lid')])
+  expect(await p).toEqual(['box/box-lid.stl'])
+  expect(store.shown.value).toBe(shownBefore) // the side evaluation never replaced the model on screen
+  expect(fsys.has('box/box-lid.stl')).toBe(true)
+
+  const ex = (only?: string) => { const q = store.exportStl(only); answer('result', posted.at(-1)!.seq, shown.parts); return q }
+  await expect(ex('ref')).rejects.toThrow(/"ref" is declared with export "none"/)
+  await expect(ex('nope')).rejects.toThrow(/declares no part named "nope" \(declared: case, lid, ref, ghost\)/)
+  await expect(ex('ghost')).rejects.toThrow(/has no part\("ghost"\) and no module ghost\(\)/)
+  await expect(ex()).rejects.toThrow(/ghost/) // all or nothing: one missing part fails the export before any file is written
+  expect(fsys.has('box/box-case.stl')).toBe(false)
+
+  fsys.set('box/part.json', JSON.stringify({ parts: [{ name: 'case' }] }))
+  sources.at(-1)!.fire('scad:file', { path: 'box/part.json', kind: 'change' })
+  await settle()
+  expect(store.partsByModel.value.get('box/box.scad')!.map(d => d.name)).toEqual(['case'])
+  expect(await ex()).toEqual(['box/box-case.stl'])
+  expect(fsys.has('box/box_extra.stl') || fsys.has('box/box_case.stl')).toBe(false)
+
+  fsys.delete('box/part.json')
+  sources.at(-1)!.fire('scad:file', { path: 'box/part.json', kind: 'unlink' })
+  await settle()
+  expect(store.partsByModel.value.size).toBe(0)
+  expect(await ex()).toEqual(['box/box_case.stl', 'box/box_extra.stl']) // back to every part(), named as before
+})
+
+test('a broken manifest is reported, never thrown', async () => {
+  fsys.set('box/part.json', '{"parts": [{"name": 1}]}')
+  await store.refreshTree()
+  expect(store.manifestErrors.value).toEqual([{ file: 'box/part.json', message: 'parts[0]: "name" must be a non-empty string' }])
+  expect(store.partsByModel.value.size).toBe(0)
+  fsys.delete('box/part.json')
+  await store.refreshTree()
+  expect(store.manifestErrors.value).toEqual([])
 })

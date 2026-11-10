@@ -8,7 +8,7 @@ import { boardRules, bom, connectivity, DEFAULT_RULES, drc, traceCapacity, type 
 import { erc, netlist, parseSchematic } from '../electronics/schematic'
 import { simulate, type SimResult } from '../electronics/sim'
 import { parseNetlist, type Problem } from '../electronics/spice'
-import { active, applyFile, boards, CATALOG, dirty, disk, evalNow, exportStl, fileText, files, isModel, open, readFile, result, schematics, shown, view } from '../ui/store'
+import { active, applyFile, boards, CATALOG, dirty, disk, evalNow, exportStl, fileText, files, isModel, open, readFile, result, schematics, scopedFiles, shown, view } from '../ui/store'
 import { bomText, parseCatalog, partsBom } from '../analysis/bom'
 
 import { EDIT, type ToolSpec } from './llm'
@@ -157,6 +157,22 @@ export const TOOLS: ToolSpec[] = [
       required: ['pattern'],
     },
   },
+  {
+    name: 'delegate',
+    description:
+      'Split a task among N parallel sub-agents. Use it when the task has independent parts that can be worked on ' +
+      'in separate files at the same time (e.g. different models, or different sections of a project). Each sub-agent ' +
+      'gets its own conversation and a disjoint set of files it may edit. Returns each agent\'s summary and which files it changed.',
+    schema: {
+      type: 'object',
+      properties: {
+        task: { type: 'string', description: 'what the sub-agents should do, broken into independent parts' },
+        agents: { type: 'integer', description: 'how many sub-agents to spawn (1–6; default 2)' },
+        scope: { type: 'array', items: { type: 'string' }, description: 'files/folders to split among the agents (default: the active project\'s files)' },
+      },
+      required: ['task'],
+    },
+  },
 ]
 
 // --- helpers -------------------------------------------------------------------
@@ -248,8 +264,9 @@ async function ensure(path: unknown): Promise<EvalResult | null> {
 const NETLIST = /\.(cir|sp)$/i
 const KICAD = /\.kicad_(pcb|sch)$/i
 
+/** Design files under `prefix`; with no prefix, the active project's (scopedFiles). */
 function listing(prefix: string) {
-  const all = files.value.filter(f => (isModel(f) || NETLIST.test(f) || KICAD.test(f)) && (!prefix || f.startsWith(prefix + '/')))
+  const all = (prefix ? files.value : scopedFiles.value).filter(f => (isModel(f) || NETLIST.test(f) || KICAD.test(f)) && (!prefix || f.startsWith(prefix + '/')))
   return all.length ? all.map(f => (KICAD.test(f) ? `${f} (KiCad, read-only)` : f)).join('\n') : `no design files under "${prefix}"`
 }
 
@@ -603,6 +620,10 @@ export async function runTool(name: string, input: Record<string, any>): Promise
       if (!image) return { text: `nothing to render\n\n${report(r ?? result.value)}`, isError: true }
       return { text: `views: ${views.join(', ')}\n\n${report(r ?? result.value, true)}`, image }
     }
+    if (name === 'delegate') {
+      const { delegate } = await import('./harness')
+      return { text: await delegate(String(input.task ?? ''), Number(input.agents) || 2, Array.isArray(input.scope) ? input.scope.map(String) : undefined) }
+    }
     if (name === 'grep') {
       const rx = input.regex === true
       let re: RegExp | null = null
@@ -614,7 +635,8 @@ export async function runTool(name: string, input: Record<string, any>): Promise
       const hit = (text: string) => rx ? re!.test(text) : text.includes(needle)
       const max = 200
       const hits: string[] = []
-      for (const f of files.value) {
+      // no path: the active project (scopedFiles); a path reaches anywhere, e.g. shared parts/
+      for (const f of only ? files.value : scopedFiles.value) {
         if (hits.length >= max) break
         if (only && f !== only && !f.startsWith(only + '/')) continue
         const src = fileText(f)

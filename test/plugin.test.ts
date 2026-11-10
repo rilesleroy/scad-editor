@@ -133,6 +133,16 @@ describe('paths', () => {
     expect(await call('DELETE', '/file?path=main.kicad_sch')).toMatchObject({ status: 200 })
     expect(fs.readdirSync(root).sort()).toEqual(['notes.txt', 'sim'])
   })
+  test('project.json and part.json are listed, written and watched like models; other JSON is not', async () => {
+    expect(await call('PUT', '/file?path=chair/project.json&create=1', '{}')).toMatchObject({ status: 200 })
+    expect(await call('PUT', '/file?path=chair/seat/part.json&create=1', '{"parts": []}')).toMatchObject({ status: 200 })
+    expect(await call('PUT', '/file?path=package.json&create=1', '{}')).toMatchObject({ status: 400 })
+    fs.writeFileSync(path.join(root, 'chair/notes.json'), '{}')
+    expect(JSON.parse((await call('GET', '/files')).body).files).toEqual(['chair/project.json', 'chair/seat/part.json'])
+    expect(await call('GET', '/file?path=chair/seat/part.json')).toEqual({ status: 200, body: '{"parts": []}' })
+    for (const h of watch.change) { h(path.join(root, 'chair/project.json')); h(path.join(root, 'chair/notes.json')) }
+    expect(sent).toEqual([{ type: 'custom', event: 'scad:file', data: { path: 'chair/project.json', kind: 'change' } }])
+  })
   test("KiCad's _autosave- copies aren't listed", async () => {
     fs.writeFileSync(path.join(root, 'board.kicad_pcb'), '(kicad_pcb)')
     fs.writeFileSync(path.join(root, '_autosave-board.kicad_pcb'), '(kicad_pcb)')
