@@ -14,7 +14,7 @@ beforeAll(async () => {
   vi.stubGlobal('addEventListener', () => {})
   vi.stubGlobal('document', {
     hidden: false,
-    // exportStl downloads through an <a>: record what was clicked instead of touching the DOM
+    // the project zip downloads through an <a>: record what was clicked instead of touching the DOM
     createElement(tag: string) {
       if (tag !== 'a') throw new Error(`unexpected createElement(${tag})`)
       const a = { href: '', download: '', click() { downloads.push({ name: a.download }) } }
@@ -91,13 +91,6 @@ test('exported STLs are downloads: printed parts only; a vitamin is bought, neve
   expect(out.files[0].data.byteLength).toBeGreaterThan(84)
   expect(fsys.has('v.stl')).toBe(false) // an export is never written to the project
   await expect(exported('M3 nut')).rejects.toThrow(/no printed part named "M3 nut"/)
-
-  // the download wrapper names the file after the .stl and leaves the project untouched
-  const download = store.exportStl()
-  workers[0].onmessage!({ data: { type: 'eval', seq: posted.at(-1)!.seq, result } })
-  expect(await download).toBe('v.stl')
-  expect(downloads.at(-1)?.name).toBe('v.stl')
-  expect(fsys.has('v.stl')).toBe(false)
 })
 
 test('a Parameters edit to an included file is written there, in order, latest value only', async () => {
@@ -230,13 +223,6 @@ test('part.json: exported STLs are only declared parts, named <model>-<part>.stl
   const all = await ex()
   expect(all.files.map(f => f.path)).toEqual(['box/box_case.stl', 'box/box_extra.stl']) // back to every part(), named as before
   expect(fsys.has('box/box_case.stl')).toBe(false)
-
-  // several parts download as one zip named after the model; the project stays untouched
-  const zipped = store.exportStl()
-  answer('result', posted.at(-1)!.seq, shown.parts)
-  expect(await zipped).toBe('box.zip (2 STLs)')
-  expect(downloads.at(-1)?.name).toBe('box.zip')
-  expect(fsys.has('box/box_case.stl') || fsys.has('box/box_extra.stl')).toBe(false)
 })
 
 test('a broken manifest is reported, never thrown', async () => {

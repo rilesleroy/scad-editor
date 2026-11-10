@@ -120,9 +120,9 @@ boards and schematics (`board_info`, `schematic_info`) and write and simulate ne
 The **Analytics** workspace shows where your time goes (workspaces, areas, 3D-view modes, actions, daily
 activity; recorded only in this browser, only while you're active), evaluation performance, LLM spend
 across saved chats, and the Rust server's request metrics.
-- **Export STL** downloads every part as a binary STL: one part as `<model>.stl`, several as `<model>.zip`
-  of `<model>_<part>.stl`. The parts table exports a single part. The agent's `export_stl` tool still
-  writes into the project. Click an `.stl` in the file tree to preview it. The tree also creates, duplicates, renames/moves and deletes files and folders.
+- **Export Project Zip** downloads every source file plus the open model's print-pose STLs, BOM CSV and
+  shopping list, under `exports/`. STLs are made only for that zip: nothing is ever written into the
+  project. Click an `.stl` already on disk to preview it. The tree also creates, duplicates, renames/moves and deletes files and folders.
 - `part("name", color, material) …;` declares an exportable part. `check("label", condition);` runs after
   geometry is built and may use `bbox()`, `size()`, `volume()`, `bodies()`, `gap()`, `overlap()`.
 - `material("brass") …` (aluminium, brass, plastic, pla_black, pla_white, rubber, glass) gives geometry a render finish for the 3D
@@ -145,7 +145,7 @@ Without manifests every folder is a plain model folder, as above. Two optional J
   `{ "parts": [{ "name": "case", "module": "case", "export": "stl" }, { "name": "jig", "export": "none" }] }`.
   A part is its `part("case")`, or else its module (default: the part's name) evaluated on its own. Parts &
   Checks then lists the declared parts with where each comes from, its checks and its export target, and
-  Export STL writes only those, as `<model>-<part>.stl`.
+  the project zip contains only those, as `exports/stl/<model>-<part>.stl`.
 
 ## Rust server
 

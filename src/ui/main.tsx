@@ -13,7 +13,7 @@ import { Agent, KeysDialog, keysOpen } from './chat'
 import { startCall } from './voice'
 import { rank } from './fuzzy'
 import {
-  active, autosave, busy, clearPreview, conflict, createFile, createFolder, dirty, dirs, disk, duplicate, editor, exportProjectZip, exportStl, files, flash,
+  active, autosave, busy, clearPreview, conflict, createFile, createFolder, dirty, dirs, disk, duplicate, editor, exportProjectZip, files, flash,
   catalog, highlight, instancesAt, loadProject, partInstances, meshFor, move, open, preview, previewStl, project, projectLibs, projectTree, refreshTree, remove, result, save, scheduleEval,
   scheduleSave, setAutosave, setIncludedParam, shown, takeDisk, text, toast, view, TEXT_FILE, isModel, fileText,
   activeProject, declaredParts, manifestErrors, partsByModel, projects, scopedDirs, scopedFiles, setActiveProject,
@@ -191,9 +191,7 @@ function TopBar() {
       <label class="check-label" title="save automatically a moment after you stop typing, and when switching files">
         <input type="checkbox" checked={autosave.value} onChange={e => setAutosave((e.target as HTMLInputElement).checked)} /> autosave
       </label>
-      <button disabled={!result.value?.ok} title="download every part as an STL (a .zip when there are several)"
-        onClick={act(async () => { track('export:stl'); flash(`downloaded ${await exportStl()}`) })}>Export STL</button>
-      <button disabled={!result.value?.ok} title="download the project as a zip (all source files + STLs, BOM, shopping list)"
+      <button disabled={!result.value?.ok} title="download the project as a zip (all source files, print-pose STLs, BOM, shopping list)"
         onClick={act(async () => { track('export:zip'); const z = await exportProjectZip(); flash(`downloaded ${z}`) })}>Export Project Zip</button>
       <span class="grow" />
       <ThemePicker />
@@ -322,7 +320,7 @@ function commands(): Command[] {
     { label: 'Agent: start a voice call', run: () => { if (!findAreas('agent').length) toggleArea('agent'); startCall() } },
     { label: 'Toggle analysis area', run: () => toggleArea('analysis', 0.7) },
     { label: 'File: save', hint: '⌘S', run: () => { save().catch(e => flash(e.message)) } },
-    { label: 'File: export STL', run: act(async () => flash(`downloaded ${await exportStl()}`)) },
+    { label: 'File: export project zip', run: act(async () => flash(`downloaded ${await exportProjectZip()}`)) },
     { label: 'File: new file…', run: () => newFile('') },
     { label: 'File: new folder…', run: () => newFolder('') },
     { label: `File: ${autosave.value ? 'turn off' : 'turn on'} autosave`, run: () => setAutosave(!autosave.value) },
@@ -1209,7 +1207,7 @@ function ViewHeader({ id }: { id: string }) {
         ))}
       </span>
       <span class="seg" role="group" aria-label="pose">
-        {([['assembled', 'Assembled', 'parts placed by at='], ['print', 'Print', 'print layout: every part in print pose, spread over the bed (what Export STL writes)'], ['exploded', 'Exploded', 'parts pushed out from the assembly centre']] as [Pose, string, string][]).map(([p, l, t]) => (
+        {([['assembled', 'Assembled', 'parts placed by at='], ['print', 'Print', 'print layout: every part in print pose, spread over the bed (what the project zip packs)'], ['exploded', 'Exploded', 'parts pushed out from the assembly centre']] as [Pose, string, string][]).map(([p, l, t]) => (
           <button key={p} class={st.pose === p ? 'on' : ''} aria-pressed={st.pose === p} disabled={pv} title={t} onClick={() => { set({ pose: p }); track(`view:pose ${p}`) }}>{l}</button>
         ))}
       </span>
@@ -1535,7 +1533,7 @@ function setPartShown(name: string, show: boolean) {
 
 /** A model with a part.json: its declared parts (where each comes from, export target, checks), then
  *  any evaluated part it leaves out. */
-function DeclaredParts({ file, r, checks, exportPart }: { file: string; r: EvalResult; checks: CheckOut[]; exportPart: (name: string) => void }) {
+function DeclaredParts({ file, r, checks }: { file: string; r: EvalResult; checks: CheckOut[] }) {
   const declared = declaredParts(file, r)!
   const hidden = hiddenParts.value
   const covered = new Set(declared.flatMap(d => (d.part ? [d.part.name] : [])))
@@ -1544,7 +1542,7 @@ function DeclaredParts({ file, r, checks, exportPart }: { file: string; r: EvalR
     <>
       <div class="dim">Declared in part.json · exports as {declaredStlPath(file, '<part>').split('/').pop()}</div>
       <table>
-        <thead><tr><th /><th>part</th><th>from</th><th>size (mm)</th><th>checks</th><th /></tr></thead>
+        <thead><tr><th /><th>part</th><th>from</th><th>size (mm)</th><th>checks</th></tr></thead>
         <tbody>
           {declared.map(d => {
             const mine = d.part ? checks.filter(c => c.parts.includes(d.part!.name)) : []
@@ -1558,8 +1556,7 @@ function DeclaredParts({ file, r, checks, exportPart }: { file: string; r: EvalR
                 </td>
                 <td>{d.part ? fmtBox(d.part.bbox) : <span class="dim">{d.status === 'module' ? 'made on export' : '—'}</span>}</td>
                 <td class={bad ? 'bad' : mine.length ? 'ok' : 'dim'}>{!mine.length ? '—' : bad ? `✗ ${bad}/${mine.length}` : `✓ ${mine.length}`}</td>
-                <td>{d.export === 'none' ? <span class="dim" title='"export": "none" in part.json'>not exported</span>
-                  : <button disabled={d.status === 'missing'} aria-label={`export ${d.name} STL`} title={declaredStlPath(file, d.name)} onClick={() => exportPart(d.name)}>Export STL</button>}</td>
+                <td class="dim">{d.export === 'none' ? <span title='"export": "none" in part.json'>not exported</span> : 'in the project zip'}</td>
               </tr>
             )
           })}
@@ -1575,7 +1572,6 @@ function PartsPanel() {
   const latest = result.value?.ok ? result.value : r // during an error, keep the last good checks
   const hidden = hiddenParts.value
   if (!r) return <div class="empty">No geometry yet.</div>
-  const exportPart = (name: string) => act(async () => flash(`downloaded ${await exportStl(name)}`))()
   const file = active.value
   // a broken part.json is ignored (every part() exports as usual): say why here, not only in the top bar
   const errs = file ? manifestErrors.value.filter(e => e.file === `${file.slice(0, file.lastIndexOf('/') + 1)}part.json`) : []
@@ -1584,7 +1580,7 @@ function PartsPanel() {
     return (
       <div class="parts">
         {problems}
-        <DeclaredParts file={file} r={r} checks={latest?.checks ?? []} exportPart={exportPart} />
+        <DeclaredParts file={file} r={r} checks={latest?.checks ?? []} />
         <Checks checks={latest?.checks ?? []} />
       </div>
     )
@@ -1602,7 +1598,7 @@ function PartsPanel() {
               <td>{fmtBox(p.bbox)}</td>
               <td>{(p.volume / 1000).toFixed(2)} cm³</td>
               <td class={p.bodies > 1 ? 'bad' : ''}>{p.bodies}</td>
-              <td>{p.kind === 'printed' ? <button aria-label={`export ${p.name} STL`} onClick={() => exportPart(p.name)}>Export STL</button> : <span class="dim" title="bought: listed in the BOM, never exported">{p.kind}</span>}</td>
+              <td class="dim">{p.kind}</td>
             </tr>
           ))}
         </tbody>

@@ -27,8 +27,8 @@ vi.mock('../src/ui/store', () => ({
   open: (p: string) => { st.opened.push(p); if (!st.dirty.value) st.active.value = p },
   // like the real evalNow(): only a .scad is evaluated
   evalNow: async () => (/\.scad$/.test(st.active.value ?? '') ? { ok: true, diags: [], parts: st.parts, checks: [], echo: [], stats: { evalMs: 0, geomMs: 0, nodes: 0 } } : null),
-  // like the real exportStl(): a download; a single part is named when one is asked for
-  exportStl: async (only?: string) => { st.exports.push(only); return only ? `chair_case_${only}.stl` : 'chair_case.stl' },
+  // like the real exportProjectZip(): a download; the tool only reports what was downloaded
+  exportProjectZip: async () => { st.exports.push('zip'); return 'chair_case_project.zip' },
 }))
 vi.mock('../src/agent/prompt', () => ({ systemPrompt: () => 'SYS', ideContext: () => '' }))
 
@@ -111,16 +111,13 @@ describe('bom', () => {
   })
 })
 
-describe('export_stl', () => {
-  test('downloads the STLs and says what was downloaded; nothing is written into the project', async () => {
+describe('export_project', () => {
+  test('downloads the project zip and says what was downloaded; nothing is written into the project', async () => {
     st.files.set('chair/case.scad', 'cube(2);')
     st.active.value = 'chair/case.scad'
     const onDisk = [...st.files.entries()]
-    expect(await runTool('export_stl', {})).toEqual({ text: 'downloaded chair_case.stl' })
-    expect(st.exports).toEqual([undefined])
-    expect([...st.files.entries()]).toEqual(onDisk)
-    expect((await runTool('export_stl', { part: 'lid' })).text).toBe('downloaded chair_case_lid.stl')
-    expect(st.exports).toEqual([undefined, 'lid'])
+    expect(await runTool('export_project', {})).toEqual({ text: 'downloaded chair_case_project.zip' })
+    expect(st.exports).toEqual(['zip'])
     expect([...st.files.entries()]).toEqual(onDisk)
   })
 })

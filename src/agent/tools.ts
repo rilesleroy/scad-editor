@@ -8,7 +8,7 @@ import { boardRules, bom, connectivity, DEFAULT_RULES, drc, traceCapacity, type 
 import { erc, netlist, parseSchematic } from '../electronics/schematic'
 import { simulate, type SimResult } from '../electronics/sim'
 import { parseNetlist, type Problem } from '../electronics/spice'
-import { active, applyFile, boards, CATALOG, dirty, disk, evalNow, exportStl, fileText, files, isModel, open, readFile, result, schematics, scopedFiles, shown, view } from '../ui/store'
+import { active, applyFile, boards, CATALOG, dirty, disk, evalNow, exportProjectZip, fileText, files, isModel, open, readFile, result, schematics, scopedFiles, shown, view } from '../ui/store'
 import { bomText, parseCatalog, partsBom } from '../analysis/bom'
 
 import { EDIT, type ToolSpec } from './llm'
@@ -68,13 +68,12 @@ export const TOOLS: ToolSpec[] = [
     },
   },
   {
-    name: 'export_stl',
-    description: 'Download binary STL files for the parts of the open file (a single .stl, or a .zip when there are several). Nothing is written into the project; the browser downloads them. Only works when the file evaluates without errors.',
+    name: 'export_project',
+    description: 'Download the project as a .zip: every source file (models, PCBs, schematics, netlists, catalog) plus the open model\'s print-pose STLs, BOM CSV and shopping list, under exports/. STLs are only ever made for this zip; nothing is written into the project. Only works when the file evaluates without errors.',
     schema: {
       type: 'object',
       properties: {
-        part: { type: 'string', description: 'export only this part (default: every part)' },
-        path: { type: 'string', description: 'file to export; switches the editor to it (default: the open file)' },
+        path: { type: 'string', description: 'model to export; switches the editor to it (default: the open file)' },
       },
     },
   },
@@ -587,10 +586,9 @@ export async function runTool(name: string, input: Record<string, any>): Promise
       const catalog = await readFile(CATALOG).then(parseCatalog, () => new Map())
       return { text: `${bomText(partsBom(r.parts, catalog))}${catalog.size ? '' : `\n(no ${CATALOG}: prices and stock unknown)`}` }
     }
-    if (name === 'export_stl') {
+    if (name === 'export_project') {
       await ensure(input.path)
-      const downloaded = await exportStl(typeof input.part === 'string' && input.part ? input.part : undefined)
-      return { text: `downloaded ${downloaded}` }
+      return { text: `downloaded ${await exportProjectZip()}` }
     }
     if (name === 'inspect') {
       const r = await ensure(input.path)

@@ -7,7 +7,7 @@ import { catalogMasses, parseCatalog, type Catalog } from '../analysis/bom'
 import { bomCsv, partsBom, shoppingList } from '../analysis/bom'
 import { extractParams, formatParam, type ParamValue } from '../lang/params'
 import { parse } from '../lang/parser'
-import { binaryStl, parseStl, zip } from './stl'
+import { binaryStl, parseStl } from './stl'
 import { strToU8, zipSync } from 'fflate'
 import { download, loadLS, saveLS } from './util'
 import {
@@ -367,24 +367,6 @@ export async function stlFiles(only?: string): Promise<{ base: string; files: { 
   }
 }
 
-/** Download the open file's STLs: one part as its .stl, several as <name>.zip. Nothing is
- *  written to the project. Returns what was downloaded, for the status line. */
-export async function exportStl(only?: string): Promise<string> {
-  const { base, files } = await stlFiles(only)
-  const leaf = (p: string) => p.slice(p.lastIndexOf('/') + 1)
-  const one = files.length === 1
-  const name = one ? leaf(files[0].path) : `${leaf(base)}.zip`
-  const blob = one
-    ? new Blob([files[0].data], { type: 'model/stl' })
-    : await zip(files.map(f => ({ name: leaf(f.path), data: new Uint8Array(f.data) })))
-  const a = document.createElement('a')
-  a.href = URL.createObjectURL(blob)
-  a.download = name
-  a.click()
-  setTimeout(() => URL.revokeObjectURL(a.href), 60_000)
-  return one ? name : `${name} (${files.length} STLs)`
-}
-
 /** Build and download a .zip of the project: every source file (models, PCBs, schematics, netlists,
  *  catalog) plus the open model's exported artifacts — print-pose STLs, BOM CSV, and shopping list. */
 export async function exportProjectZip(only?: string): Promise<string> {
@@ -400,25 +382,15 @@ export async function exportProjectZip(only?: string): Promise<string> {
     } catch { /* skip unreadable */ }
   }
   // model artifacts (only when the open file is a model with geometry)
-  const skipped: string[] = []
+  let note = ''
   if (isModel(file)) {
     const r = await evalNow()
     if (r?.ok) {
       const base = file.replace(/\.scad$/i, '')
-      const declared = declaredParts(file, r)
-      if (declared) {
-        for (const d of declared.filter(d => d.export === 'stl' && (!only || d.name === only))) {
-          try { entries[`exports/stl/${declaredStlPath(file, d.name).split('/').pop()}`] = new Uint8Array(binaryStl(await declaredMesh(file, d))) }
-          catch { skipped.push(d.name) }
-        }
-      } else {
-        const printed = r.parts.filter(p => p.kind === 'printed')
-        const parts = printed.filter(p => !only || p.name === only)
-        for (const p of parts) {
-          const name = printed.length === 1 && p.name === 'main' ? `${base}.stl` : `${base}_${p.name.replace(/[^\w.-]+/g, '_')}.stl`
-          entries[`exports/stl/${name.split('/').pop()}`] = new Uint8Array(binaryStl((p.print ?? p).positions))
-        }
-      }
+      // STLs are made here and nowhere else: the zip is the only way printable files leave the editor
+      try {
+        for (const f of (await stlFiles(only)).files) entries[`exports/stl/${f.path.split('/').pop()}`] = new Uint8Array(f.data)
+      } catch (e) { note = ` (no STLs: ${(e as Error).message})` }
       const bom = partsBom(r.parts, catalog.value ?? undefined)
       const csvBase = base.split('/').pop()!
       entries[`exports/bom/${csvBase}_bom.csv`] = strToU8(bomCsv(bom))
@@ -428,7 +400,7 @@ export async function exportProjectZip(only?: string): Promise<string> {
   const zip = zipSync(entries)
   const out = `${(file.split('/').pop() ?? 'project').replace(/\.scad$/i, '')}_project.zip`
   download(out, new Blob([zip], { type: 'application/zip' }))
-  return skipped.length ? `${out} (left out, see Parts & Checks: ${skipped.join(', ')})` : out
+  return `${out}${note}`
 }
 
 /** A part.json part resolved against an evaluation: a printed part() of that name (or unique last name),

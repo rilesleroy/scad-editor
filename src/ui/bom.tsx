@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useState } from 'preact/hooks'
 import { bomCsv, partsBom, shoppingList, usedIn } from '../analysis/bom'
 import { MATERIALS } from '../analysis/materials'
-import { active, CATALOG, catalog, exportStl, flash, highlight, loadCatalog, partInstances, shown } from './store'
+import { active, CATALOG, catalog, flash, highlight, loadCatalog, partInstances, shown } from './store'
 import { track } from './usage'
 import { download } from './util'
 
@@ -28,7 +28,6 @@ export function BomArea() {
         <button onClick={run('csv', () => download(`${base}_bom.csv`, new Blob([bomCsv(b)], { type: 'text/csv' })))}>CSV</button>
         <button title="shortages (or the whole quantity when on hand is unknown), by supplier"
           onClick={run('shopping', () => { const s = shoppingList(b); if (!s) return flash('nothing to buy'); download(`${base}_shopping.txt`, new Blob([s], { type: 'text/plain' })) })}>Shopping list</button>
-        <button title="print-pose STLs of every printed part" onClick={run('stl', async () => flash(`downloaded ${await exportStl()}`))}>Export STLs</button>
         <span class="grow" />
         <button class="icon" title={`re-read ${CATALOG}`} aria-label="reload catalog" onClick={run('reload', loadCatalog)}>↻</button>
       </div>

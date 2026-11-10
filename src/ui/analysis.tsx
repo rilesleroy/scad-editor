@@ -363,7 +363,7 @@ export function boardPartOf(n: TreeNode, parts: Map<string, TreeNode[]>) {
 const thermal = signal<{ result: ThermalJobResult; names: string[]; mats: string[]; parts: number; ambient: number; board: BoardRun[] } | null>(null)
 // a new model (an edit, another file) invalidates maps and results computed on the old one,
 // even with no Analysis area open: the map is painted on every 3D view
-// identical geometry (Export STL and agent tools re-evaluate unchanged text) keeps them
+// identical geometry (the project zip and agent tools re-evaluate unchanged text) keeps them
 let lastGeometry: EvalResult | null = null
 effect(() => {
   const r = shown.value?.result ?? null

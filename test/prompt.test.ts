@@ -56,10 +56,10 @@ test('a project narrows the file list and the library to its folders; files outs
     'Models: chair/seat\nLibraries: chair/lib\n' +
     "Only the project's files are listed; everything under the project folder (plus its models and libraries) is visible; files outside still resolve in include/use and can be viewed or grepped by path.\n" +
     'Files:\n- chair/lib/shapes.scad\n- chair/seat/seat.scad')
-  expect(section(s, '# Declared parts')).toContain('downloading each as <model>-<part>.stl')
+  expect(section(s, '# Declared parts')).toContain('each as exports/stl/<model>-<part>.stl')
   expect(section(s, '# Declared parts')).toMatch(/\n- chair\/seat\/seat\.scad: seat, jig \(module make_jig\) \(not exported\)$/)
   expect(s).not.toContain('beside the model')
-  expect(s).not.toMatch(/export_stl: write STL files/)
+  expect(s).not.toMatch(/export_stl/)
   expect(s).not.toContain('desk/desk.scad')
   expect(section(s, '# Library')).toBe('# Library available to the open file\n' + [
     '## chair/lib/shapes.scad (included by chair/seat/seat.scad)\nmodule seat(w = 40)  // a seat',

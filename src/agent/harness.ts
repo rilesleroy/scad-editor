@@ -90,7 +90,7 @@ async function subAgent(cfg: {
 }
 
 // Sub-agents get a reduced tool set: edit, grep and the read-only inspectors. The
-// view-heavy tools (render/inspect) and export_stl are left to the orchestrating agent.
+// view-heavy tools (render/inspect) and export_project are left to the orchestrating agent.
 const TOOLS_SUBSET = TOOLS.filter(t => ['edit_file', 'grep', 'bom', 'board_info', 'schematic_info', 'simulate', 'status'].includes(t.name))
 
 let delegationAbort: AbortController | null = null
