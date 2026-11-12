@@ -87,6 +87,11 @@ function lex(src: string, file: string): Tok[] {
 
 const STOP = new Set([';', ',', ')', ']', '}', ':'])
 const MODIFIERS = '*!#%'
+// what a misplaced modifier hit, for the error message
+const MODIFIED: Record<string, string> = {
+  block: 'a block', empty: 'an empty statement', assign: 'an assignment', module_def: 'a module definition',
+  function_def: 'a function definition', include: 'an include', use: 'a use',
+}
 
 class Parser {
   i = 0
@@ -144,10 +149,18 @@ class Parser {
     if (this.is(';')) { this.next(); return { type: 'empty', span: this.span(s) } }
     if (this.is('{')) return this.block()
     if (t.t === 'op' && MODIFIERS.includes(t.v)) {
+      // OpenSCAD's grammar has a modifier only on a module instantiation (a call or an if), so it
+      // never reaches a `{ }` block or a `;`. Silently dropping it here would draw what the model
+      // hides: `*{ cube(10); }` looks commented out but still rendered.
+      const bad = this.peek(1)
+      if (bad.t === 'eof' || (bad.t === 'op' && (bad.v === '{' || bad.v === ';'))) {
+        const what = bad.t === 'eof' ? 'the end of the file' : `'${bad.v}'`
+        throw new ParseError(`a '${t.v}' modifier must come before a module call or if(), not ${what}`, { file: this.file, start: bad.s, end: bad.e })
+      }
       this.next()
       const st = this.statement()
-      if (st.type === 'call' || st.type === 'if') st.modifier = t.v + st.modifier
-      return st
+      if (st.type === 'call' || st.type === 'if') { st.modifier = t.v + st.modifier; return st }
+      throw new ParseError(`a '${t.v}' modifier must come before a module call or if(), not ${MODIFIED[st.type]}`, st.span)
     }
     if (t.t !== 'id') this.fail('expected a statement')
     if (t.v === 'module') return this.moduleDef()
@@ -406,4 +419,24 @@ export function parse(src: string, file: string): ParseResult {
   const p = new Parser(toks, file)
   const stmts = p.list(null)
   return { stmts, errors: p.errors }
+}
+
+// One entry per file name, validated against the text it was made from: the editor re-evaluates the
+// whole project on every keystroke, and re-lexing a 2.4 MB model costs ~150 ms. A file's text is its
+// identity here, so an edit replaces the entry (and an unchanged include is never re-parsed).
+const cache = new Map<string, { src: string; out: ParseResult }>()
+const CACHE_FILES = 64
+
+/** parse(), memoised by file name and validated against `src`. Statements are immutable, so the
+ *  result can be shared by every evaluator and by go-to-definition (lang/defs.ts). */
+export function parseCached(src: string, file: string): ParseResult {
+  const hit = cache.get(file)
+  if (hit) {
+    if (hit.src === src) return hit.out
+    cache.delete(file)
+  }
+  const out = parse(src, file)
+  if (cache.size >= CACHE_FILES) cache.delete(cache.keys().next().value!)
+  cache.set(file, { src, out })
+  return out
 }

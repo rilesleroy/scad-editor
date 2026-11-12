@@ -7,6 +7,7 @@ import { catalogMasses, parseCatalog, type Catalog } from '../analysis/bom'
 import { bomCsv, partsBom, shoppingList } from '../analysis/bom'
 import { extractParams, formatParam, type ParamValue } from '../lang/params'
 import { parse } from '../lang/parser'
+import { loadPrefs } from '../agent/prefs'
 import { binaryStl, parseStl } from './stl'
 import { strToU8, zipSync } from 'fflate'
 import { download, loadLS, saveLS } from './util'
@@ -75,14 +76,21 @@ function reindex() {
   if (!same(m.errors, manifestErrors.value)) manifestErrors.value = m.errors
 }
 
-/** Pick a project (null: everything); if the open file belongs elsewhere, open the project's first model. */
+/** Pick a project (null: everything); if the open file belongs elsewhere, open the project's first model.
+ *  If that file cannot be opened (unsaved edits kept), the previous project stays selected. */
 export async function setActiveProject(dir: string | null) {
+  const was = activeProject.value
   activeProject.value = dir
   saveLS('scad.project', JSON.stringify(dir))
   const p = project.value
   if (!p || (active.value && projectOf(active.value, projects.value)?.dir === p.dir)) return
   const first = p.models.map(m => entryOf(m, files.value)).find(Boolean)
-  if (first) await open(first)
+  if (first && !(await open(first))) {
+    // the switch never happened: the open file still belongs to the previous project
+    activeProject.value = was
+    saveLS('scad.project', JSON.stringify(was))
+    flash(`could not open ${first}; staying on ${active.value ?? 'the current file'}`)
+  }
 }
 const KICAD = /\.kicad_(pcb|sch)$/i
 const kicadMap = (p: string) => (/\.kicad_pcb$/i.test(p) ? boards : schematics)
@@ -111,7 +119,15 @@ export const view = {
 
 // --- kernel worker -----------------------------------------------------------
 
-const worker = new Worker(new URL('../kernel/worker.ts', import.meta.url), { type: 'module' })
+// Created on first use: a page or a test that only imports the store needs no kernel worker.
+let worker: Worker | null = null
+function kernel(): Worker {
+  if (!worker) {
+    worker = new Worker(new URL('../kernel/worker.ts', import.meta.url), { type: 'module' })
+    worker.onmessage = onReply
+  }
+  return worker
+}
 let seq = 0
 let meshSeq = 0
 const meshWaiters = new Map<number, (p: Float32Array | null) => void>()
@@ -123,8 +139,31 @@ export const evalLog = signal<EvalRecord[]>([])
 /** Replies below this seq belong to a file that is no longer open. */
 let openSeq = 0
 
-worker.onmessage = (e: MessageEvent<WorkerReply>) => {
+/** Disconnected-body counts for the parts on screen: the kernel counts them on demand, since
+ *  decomposing every part on every evaluation is what made a many-body model slow to rebuild. */
+export const bodies = signal<Record<string, number | null>>({})
+const bodyReqs = new Map<number, number>() // request seq → the evaluation it counts
+let bodiesReq = 0
+
+/** Ask the worker to count this result's parts; the panel shows '—' until each answer lands. */
+function requestBodies(evalSeq: number, r: EvalResult) {
+  const names = r.parts.map(p => p.name)
+  bodies.value = Object.fromEntries(names.map(n => [n, null]))
+  if (!names.length) return
+  const seq = ++bodiesReq
+  bodyReqs.set(seq, evalSeq)
+  kernel().postMessage({ type: 'bodies', seq, evalSeq, names })
+}
+
+function onReply(e: MessageEvent<WorkerReply>) {
   const m = e.data
+  if (m.type === 'bodies') {
+    const evalSeq = bodyReqs.get(m.seq)
+    bodyReqs.delete(m.seq)
+    // a reply for a superseded evaluation would put stale part names in the panel
+    if (evalSeq !== undefined && evalSeq === shown.value?.seq) bodies.value = { ...bodies.value, ...m.bodies }
+    return
+  }
   if (m.type === 'mesh') return meshWaiters.get(m.seq)?.(m.positions)
   if (m.type === 'side') return sideWaiters.get(m.seq)?.(m.result)
   busy.value = m.seq !== seq
@@ -135,6 +174,7 @@ worker.onmessage = (e: MessageEvent<WorkerReply>) => {
     if (m.result.ok) {
       highlight.value = remapSelection(shown.value?.result.tree, m.result.tree, highlight.value)
       shown.value = { result: m.result, seq: m.seq }
+      requestBodies(m.seq, m.result)
     }
   }
   // the worker coalesces edits, so a reply answers every request up to its seq
@@ -170,7 +210,7 @@ export function evaluate(): number {
   if (!isModel(entry)) return seq // a netlist: the Circuit area runs it
   busy.value = true
   const req: EvalRequest = { type: 'eval', seq: ++seq, files: { ...Object.fromEntries(boards), ...Object.fromEntries(disk), [entry]: text.value }, entry, masses: catalogMasses(catalog.value ?? new Map()) }
-  worker.postMessage(req)
+  kernel().postMessage(req)
   return seq
 }
 
@@ -182,7 +222,7 @@ function evalSide(entry: string, src: string): Promise<EvalResult> {
   const req: EvalRequest = { type: 'eval', side: true, seq: s, files: { ...Object.fromEntries(boards), ...Object.fromEntries(disk), [entry]: src }, entry, masses: catalogMasses(catalog.value ?? new Map()) }
   return new Promise(res => {
     sideWaiters.set(s, r => { sideWaiters.delete(s); res(r) })
-    worker.postMessage(req)
+    kernel().postMessage(req)
   })
 }
 
@@ -205,7 +245,7 @@ export function meshFor(ids: number[]): Promise<Float32Array | null> {
   const req: MeshRequest = { type: 'mesh', seq: s, evalSeq: shown.value?.seq ?? -1, ids }
   return new Promise(res => {
     meshWaiters.set(s, p => { meshWaiters.delete(s); res(p) })
-    worker.postMessage(req)
+    kernel().postMessage(req)
   })
 }
 
@@ -232,8 +272,13 @@ export async function readFile(p: string) {
 /** Text being written by this page, so the watcher's echo of our own write isn't taken for an outside edit. */
 const writing = new Map<string, string>()
 
-/** `create`: refuse to overwrite an existing file. */
+/** App-owned JSON (project/part manifests, user prefs) is text the app writes too, though not a TEXT_FILE. */
+const WRITABLE_TEXT = (p: string) => TEXT_FILE.test(p) || /(?:^|\/)(?:project|part|prefs)\.json$/i.test(p)
+const notText = (p: string) => `${p} is not a text file (.scad, .cir, .sp); refusing to write it`
+
+/** `create`: refuse to overwrite an existing file. A string body is text: never write it over a binary. */
 export async function writeFile(p: string, body: string | Blob, create = false) {
+  if (typeof body === 'string' && !WRITABLE_TEXT(p)) throw new Error(notText(p))
   if (typeof body === 'string') writing.set(p, body)
   try {
     const r = await fetch(url(p) + (create ? '&create=1' : ''), { method: 'PUT', body })
@@ -243,9 +288,14 @@ export async function writeFile(p: string, body: string | Blob, create = false) 
   }
 }
 
+/** The newest refreshTree call; responses that come back after a later call are dropped. */
+let treeSeq = 0
+
 /** Re-read the file tree; load new text files, forget deleted ones. */
 export async function refreshTree() {
+  const s = ++treeSeq // a slow answer must not overwrite a newer tree
   const r: { files: string[]; dirs: string[] } = await fetch('/api/files').then(x => x.json())
+  if (s !== treeSeq) return // a newer refresh is in flight or landed first: this answer is stale
   files.value = r.files
   dirs.value = r.dirs
   const found = r.files.filter(isManifest)
@@ -271,7 +321,10 @@ export async function loadProject() {
   await refreshTree()
   void loadCatalog()
   const want = decodeURIComponent(location.hash.slice(1))
-  open(disk.has(want) ? want : files.value.find(isModel) ?? null)
+  // the restored project's first model beats whatever model sorts first in the tree
+  const p = project.value
+  const first = p?.models.map(m => entryOf(m, files.value)).find(Boolean)
+  open(disk.has(want) ? want : first ?? files.value.find(isModel) ?? null)
 }
 
 async function api(path: string, method: string) {
@@ -332,11 +385,12 @@ export async function remove(p: string) {
 
 /** STL files for the open file's printed parts, in print pose, named after it: <name>.stl for a
  *  single unnamed part, else <name>_<part path>.stl. Vitamins are bought, never exported. Uses only a
- *  successful, current evaluation. Paths are download names: nothing is written to the project. */
-export async function stlFiles(only?: string): Promise<{ base: string; files: { path: string; data: ArrayBuffer }[] }> {
+ *  successful, current evaluation. Paths are download names: nothing is written to the project.
+ *  `r`: an evaluation the caller already made of the open file, so artifacts share one run. */
+export async function stlFiles(only?: string, r?: EvalResult | null): Promise<{ base: string; files: { path: string; data: ArrayBuffer }[] }> {
   const file = active.value
   if (file && !isModel(file)) throw new Error(`${file} is a netlist, not a model: nothing to export`)
-  const r = await evalNow() // the geometry of the text as it is now, not an earlier evaluation
+  r ??= await evalNow() // the geometry of the text as it is now, not an earlier evaluation
   if (!file || !r || active.value !== file) throw new Error('no file is open')
   if (!r.ok) throw new Error(`${file} has errors; fix them before exporting`)
   const base = file.replace(/\.scad$/i, '')
@@ -368,19 +422,18 @@ export async function stlFiles(only?: string): Promise<{ base: string; files: { 
 }
 
 /** Build and download a .zip of the project: every source file (models, PCBs, schematics, netlists,
- *  catalog) plus the open model's exported artifacts — print-pose STLs, BOM CSV, and shopping list. */
+ *  catalog) plus the open model's exported artifacts — print-pose STLs, BOM CSV, and shopping list.
+ *  With a project selected, only its files are zipped and the archive is named after its folder. */
 export async function exportProjectZip(only?: string): Promise<string> {
   const file = active.value
   if (!file) throw new Error('no file is open')
-  const tree = await fetch('/api/files').then(r => r.json())
+  const p = project.value
+  const tree: { files: string[] } = await fetch('/api/files').then(r => r.json())
   const entries: Record<string, Uint8Array> = {}
-  // every text/source file, preserving relative paths
-  for (const p of tree.files as string[]) {
-    try {
-      const buf = await (await fetch(url(p))).arrayBuffer()
-      entries[p] = new Uint8Array(buf)
-    } catch { /* skip unreadable */ }
-  }
+  // every text/source file of the active project, else of the tree, preserving relative paths
+  const scope = p ? scopedFiles.value : tree.files
+  const reads = await Promise.allSettled(scope.map(async path => ({ path, data: new Uint8Array(await (await fetch(url(path))).arrayBuffer()) })))
+  for (const read of reads) if (read.status === 'fulfilled') entries[read.value.path] = read.value.data
   // model artifacts (only when the open file is a model with geometry)
   let note = ''
   if (isModel(file)) {
@@ -389,7 +442,8 @@ export async function exportProjectZip(only?: string): Promise<string> {
       const base = file.replace(/\.scad$/i, '')
       // STLs are made here and nowhere else: the zip is the only way printable files leave the editor
       try {
-        for (const f of (await stlFiles(only)).files) entries[`exports/stl/${f.path.split('/').pop()}`] = new Uint8Array(f.data)
+        // the same evaluation feeds both the BOM and the STLs: one run, one consistent snapshot
+        for (const f of (await stlFiles(only, r)).files) entries[`exports/stl/${f.path.split('/').pop()}`] = new Uint8Array(f.data)
       } catch (e) { note = ` (no STLs: ${(e as Error).message})` }
       const bom = partsBom(r.parts, catalog.value ?? undefined)
       const csvBase = base.split('/').pop()!
@@ -398,7 +452,8 @@ export async function exportProjectZip(only?: string): Promise<string> {
     }
   }
   const zip = zipSync(entries)
-  const out = `${(file.split('/').pop() ?? 'project').replace(/\.scad$/i, '')}_project.zip`
+  const name = p ? p.dir.split('/').pop() ?? p.dir : (file.split('/').pop() ?? 'project').replace(/\.scad$/i, '')
+  const out = `${name}_project.zip`
   download(out, new Blob([zip], { type: 'application/zip' }))
   return `${out}${note}`
 }
@@ -467,7 +522,9 @@ export function open(p: string | null): Promise<boolean> {
   return Promise.resolve(true)
 }
 
-addEventListener('hashchange', () => {
+// Browser wiring only: importing the store in a Node test must not touch window globals.
+const inBrowser = typeof window !== 'undefined' || typeof addEventListener === 'function'
+if (inBrowser) addEventListener('hashchange', () => {
   const p = decodeURIComponent(location.hash.slice(1))
   if (disk.has(p)) open(p)
 })
@@ -475,6 +532,7 @@ addEventListener('hashchange', () => {
 export async function save() {
   const p = active.value
   if (!p) return
+  if (!TEXT_FILE.test(p)) throw new Error(notText(p))
   const t = text.value
   await writeFile(p, t)
   disk.set(p, t)
@@ -499,7 +557,7 @@ export function setAutosave(on: boolean) {
   scheduleSave(0)
 }
 
-addEventListener('beforeunload', e => { if (dirty.value) e.preventDefault() })
+if (inBrowser) addEventListener('beforeunload', e => { if (dirty.value) e.preventDefault() })
 
 let previewSeq = 0 // the newest choice wins, however long an earlier STL takes to load
 
@@ -543,6 +601,7 @@ export async function revert(j: Map<string, string | null>) {
 }
 
 export async function applyFile(p: string, next: string, edit?: { span: Span; text: string }) {
+  if (!TEXT_FILE.test(p)) throw new Error(notText(p))
   if (p === active.value && conflict.value) throw new Error(`${p} changed on disk while the editor had unsaved edits; ask the user to choose "Load disk version" or "Keep mine" first`)
   const before = fileText(p)
   if (p === active.value) {
@@ -551,10 +610,18 @@ export async function applyFile(p: string, next: string, edit?: { span: Span; te
     else editor.setDoc(next, true)
     text.value = next
   }
+  // journal the pre-image before awaiting the write: a write that lands after the journal closes is still undoable.
   // a file we hold no copy of is only ever created, never overwritten: its old text couldn't be undone
   // (e.g. "Foo.scad" naming an existing foo.scad on a case-insensitive disk)
-  await writeFile(p, next, before === undefined)
-  if (journal && !journal.has(p)) journal.set(p, before ?? null) // only writes that happened can be undone
+  const j = journal
+  const fresh = !!j && !j.has(p)
+  if (j && fresh) j.set(p, before ?? null)
+  try {
+    await writeFile(p, next, before === undefined)
+  } catch (e) {
+    if (j && fresh) j.delete(p) // nothing was written, so there is nothing to undo
+    throw e
+  }
   disk.set(p, next)
   if (!files.value.includes(p)) files.value = [...files.value, p].sort()
   if (p === active.value) dirty.value = text.value !== next // stays set if the user typed during the save
@@ -587,6 +654,9 @@ export function flash(msg: string) {
 
 // hot reload: any editor (Claude Code, VS Code, vim) saving a .scad re-runs the model
 async function onFileEvent({ path, kind }: { path: string; kind: string }) {
+  // prefs.json lives at the project root (the servers only emit it there): the settings panel
+  // and the prompt read it, so a change on disk reloads them instead of marking a model stale
+  if (path === 'prefs.json') return loadPrefs()
   if (isManifest(path)) {
     if (kind === 'unlink') { manifests.delete(path); files.value = files.value.filter(f => f !== path) }
     else {
@@ -633,7 +703,7 @@ async function onFileEvent({ path, kind }: { path: string; kind: string }) {
 if (import.meta.hot) {
   import.meta.hot.on('scad:file', onFileEvent)
   import.meta.hot.on('scad:tree', () => { void refreshTree() })
-} else {
+} else if (inBrowser) {
   // after a reconnect (server restart) or when the server dropped events, re-read everything we hold
   const resync = async () => {
     await refreshTree()

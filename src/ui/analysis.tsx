@@ -2,10 +2,10 @@
 // and wall-thickness maps, and a steady-state thermal simulation. Heavy work runs in the
 // analysis worker; colour maps are painted onto every 3D view through `heatmap`.
 import { effect, signal } from '@preact/signals'
-import { useMemo, useState } from 'preact/hooks'
+import { useLayoutEffect, useMemo, useState } from 'preact/hooks'
 import { MATERIALS, guessMaterial, printable } from '../analysis/materials'
 import { analysisMaterial } from '../analysis/bom'
-import { massProperties, overhangs, sectionArea, surfaceArea, type Vec3 } from '../analysis/mesh'
+import { massProperties, sectionArea, surfaceArea, triArea, triNormal, type Vec3 } from '../analysis/mesh'
 import { printEstimate } from '../analysis/print'
 import { boxTemps } from '../analysis/thermal'
 import type { AnalysisReply, AnalysisRequest, ThermalJobResult, ThicknessJobResult } from '../analysis/worker'
@@ -18,7 +18,12 @@ import { download, loadLS, saveLS } from './util'
 // --- shared state ----------------------------------------------------------------------
 
 /** A colour map painted over the model: per-part vertex colours plus what the legend shows. */
-export type Heatmap = { colors: Map<string, Float32Array>; legend: { title: string; min: number; max: number; unit: string; stops: string[] } }
+export type Heatmap = {
+  /** what it was computed from, so invalidating a result can clear the map it painted */
+  kind: 'thermal' | 'thickness' | 'overhang'
+  colors: Map<string, Float32Array>
+  legend: { title: string; min: number; max: number; unit: string; stops: string[] }
+}
 export const heatmap = signal<Heatmap | null>(null)
 
 /** Material per part name, remembered per file. Unpicked: the code's (part(material = "petg"), a finish's), else a guess from the name. */
@@ -160,13 +165,16 @@ function Properties() {
   const [ps, setPs] = useState<PrintSettings>(() => loadLS('scad.print', { infill: 0.2, walls: 3, layer: 0.2 }))
   const set = (patch: Partial<PrintSettings>) => { const n = { ...ps, ...patch }; setPs(n); saveLS('scad.print', n) }
   void materials.value // re-render on material changes
-  const rows = useMemo(() => parts.filter(p => p.positions.length).map(p => {
+  // exact integrals and surface area: only the mesh and its materials, not the print settings
+  const solids = useMemo(() => parts.filter(p => p.positions.length).map(p => {
     const mat = materialOf(p.name)
-    const mp = massProperties(p.positions, MATERIALS[mat]?.density ?? 1)
-    const area = surfaceArea(p.positions)
-    const est = printable(mat) ? printEstimate(mp.volume, area, { densityGPerCm3: MATERIALS[mat].density, infill: ps.infill, walls: ps.walls, layer: ps.layer }) : null
-    return { name: p.name, mat, mp, area, est }
-  }), [parts, materials.value, ps])
+    return { name: p.name, mat, mp: massProperties(p.positions, MATERIALS[mat]?.density ?? 1), area: surfaceArea(p.positions) }
+  }), [parts, materials.value])
+  // slicer-free estimates on top: cheap, so an infill step re-runs only this
+  const rows = useMemo(() => solids.map(s => ({
+    ...s,
+    est: printable(s.mat) ? printEstimate(s.mp.volume, s.area, { densityGPerCm3: MATERIALS[s.mat].density, infill: ps.infill, walls: ps.walls, layer: ps.layer }) : null,
+  })), [solids, ps])
   const mass = rows.reduce((s, r) => s + r.mp.mass, 0)
   const com = rows.reduce((c, r) => c.map((x, i) => x + r.mp.centre[i] * r.mp.mass) as Vec3, [0, 0, 0] as Vec3).map(x => x / (mass || 1)) as Vec3
   const printed = rows.filter(r => r.est)
@@ -222,6 +230,76 @@ function Properties() {
 
 // --- printability --------------------------------------------------------------------------------
 
+/**
+ * A part's triangles that can overhang, sorted by n·up and prefix-summed by area. The slider then
+ * only binary-searches for the angle's area and walks the marked triangles for the mask, instead
+ * of rescanning every triangle (and every normal) per notch.
+ */
+export type OverhangIndex = {
+  /** print-pose positions the mask indexes */
+  positions: Float32Array
+  /** triangle ids, ascending by n·up; faces resting on the build plate are left out (they never overhang) */
+  order: Uint32Array
+  /** n·up for each entry of `order` */
+  nup: Float32Array
+  /** cum[k]: area of order[0..k), mm² */
+  cum: Float64Array
+}
+
+/** Per-part share of the overhang work: normals, plate test and sort, once per mesh. */
+export function overhangIndex(positions: Float32Array, up: Vec3 = [0, 0, 1]): OverhangIndex {
+  const ul = Math.hypot(...up) || 1
+  const u = up.map(x => x / ul) as Vec3
+  const n = Math.floor(positions.length / 9)
+  let lo = Infinity, hi = -Infinity
+  for (let i = 0; i < positions.length; i += 3) {
+    const h = positions[i] * u[0] + positions[i + 1] * u[1] + positions[i + 2] * u[2]
+    if (h < lo) lo = h
+    if (h > hi) hi = h
+  }
+  const eps = 1e-3 * Math.max(hi - lo, 1e-9)
+  const nup = new Float32Array(n), area = new Float64Array(n), keep: number[] = []
+  const nrm = [0, 0, 0]
+  for (let t = 0; t < n; t++) {
+    const o = 9 * t
+    let onPlate = true
+    for (let k = 0; k < 9 && onPlate; k += 3) {
+      onPlate = Math.abs(positions[o + k] * u[0] + positions[o + k + 1] * u[1] + positions[o + k + 2] * u[2] - lo) <= eps
+    }
+    if (onPlate) continue
+    triNormal(positions, o, nrm)
+    nup[t] = nrm[0] * u[0] + nrm[1] * u[1] + nrm[2] * u[2]
+    area[t] = triArea(positions, o)
+    keep.push(t)
+  }
+  keep.sort((a, b) => nup[a] - nup[b])
+  const order = Uint32Array.from(keep), sorted = new Float32Array(keep.length), cum = new Float64Array(keep.length + 1)
+  for (let k = 0; k < keep.length; k++) { sorted[k] = nup[order[k]]; cum[k + 1] = cum[k] + area[order[k]] }
+  return { positions, order, nup: sorted, cum }
+}
+
+/** A face at overhang angle α (0 = wall, 90 = ceiling) has n·up = −sin α: the overhang threshold. */
+const overhangLimit = (angle: number) => -Math.sin((angle * Math.PI) / 180)
+
+/** Entries of a sorted n·up array below the threshold: one binary search, O(log n). */
+function overhangCut(ix: OverhangIndex, angle: number) {
+  const x = overhangLimit(angle)
+  let lo = 0, hi = ix.nup.length
+  while (lo < hi) { const m = (lo + hi) >> 1; if (ix.nup[m] < x) lo = m + 1; else hi = m }
+  return lo
+}
+
+/** Overhanging area at an angle, mm²: a prefix-sum lookup after the search. */
+export const overhangArea = (ix: OverhangIndex, angle: number) => ix.cum[overhangCut(ix, angle)]
+
+/** Per-triangle mask at an angle (1 = needs support), for painting the map. */
+export function overhangMask(ix: OverhangIndex, angle: number) {
+  const mask = new Uint8Array(ix.positions.length / 9)
+  const cut = overhangCut(ix, angle)
+  for (let k = 0; k < cut; k++) mask[ix.order[k]] = 1
+  return mask
+}
+
 function Printability() {
   const parts = usePrinted()
   const [angle, setAngle] = useState(45)
@@ -232,19 +310,22 @@ function Printability() {
   const thick = measured && sameBodies(measured.of, parts) ? measured : null
   // a wall thinner than a voxel has no measurable thickness, only an upper bound
   const mm = (x: number) => (thick && x < thick.cell ? `< ${f2(thick.cell)}` : f2(x))
-  // overhangs are a printability check: measured in print pose
-  const over = useMemo(() => parts.map(p => ({ name: p.name, ...overhangs((p.print ?? p).positions, angle) })), [parts, angle])
+  // overhangs are a printability check: measured in print pose. One scan per mesh, then per angle
+  // only a binary search in the sorted n·up list: dragging the slider is O(log n), not O(tris).
+  const indexes = useMemo(() => parts.map(p => overhangIndex((p.print ?? p).positions)), [parts])
+  const over = useMemo(() => indexes.map((ix, i) => ({ name: parts[i].name, area: overhangArea(ix, angle) })), [indexes, parts, angle])
 
   const showOverhangs = () => {
     track('analysis:overhangs')
     const colors = new Map<string, Float32Array>()
     const bad = ramp(['#d7263d', '#d7263d']), ok = ramp(['#9aa3ad', '#9aa3ad'])
     for (const [i, p] of parts.entries()) {
+      const mask = overhangMask(indexes[i], angle)
       const col = new Float32Array(p.positions.length)
-      for (let t = 0; t < p.positions.length / 9; t++) for (let k = 0; k < 3; k++) (over[i].mask[t] ? bad : ok)(0, col, 9 * t + 3 * k)
+      for (let t = 0; t < p.positions.length / 9; t++) for (let k = 0; k < 3; k++) (mask[t] ? bad : ok)(0, col, 9 * t + 3 * k)
       colors.set(p.name, col)
     }
-    heatmap.value = { colors, legend: { title: `overhang > ${angle}°`, min: 0, max: 1, unit: '', stops: ['#9aa3ad', '#d7263d'] } }
+    heatmap.value = { kind: 'overhang', colors, legend: { title: `overhang > ${angle}°`, min: 0, max: 1, unit: '', stops: ['#9aa3ad', '#d7263d'] } }
   }
 
   const runThickness = async () => {
@@ -257,7 +338,7 @@ function Printability() {
       setThick({ ...res, of: parts })
       const colors = new Map<string, Float32Array>()
       res.parts.forEach((t, i) => colors.set(parts[i].name, paint(t.thickness, 0, thin * 3, THICK)))
-      heatmap.value = { colors, legend: { title: 'wall thickness', min: 0, max: thin * 3, unit: 'mm', stops: THICK } }
+      heatmap.value = { kind: 'thickness', colors, legend: { title: 'wall thickness', min: 0, max: thin * 3, unit: 'mm', stops: THICK } }
     } catch (e) { if ((e as Error).name !== 'AbortError') flash(`thickness failed: ${(e as Error).message}`) }
     finally { setBusyT(false) }
   }
@@ -360,7 +441,22 @@ export function boardPartOf(n: TreeNode, parts: Map<string, TreeNode[]>) {
   const inPart = (m: TreeNode): boolean => m.id === n.id || m.children.some(inPart)
   return [...parts].find(([, ns]) => ns.some(inPart))?.[0]
 }
-const thermal = signal<{ result: ThermalJobResult; names: string[]; mats: string[]; parts: number; ambient: number; board: BoardRun[] } | null>(null)
+/**
+ * A finished run with everything it was solved from: the conditions (so the footnote can state
+ * them) and a signature of its materials and heat sources (so a result is never shown under
+ * inputs it wasn't computed from).
+ */
+type ThermalRun = {
+  result: ThermalJobResult
+  names: string[]
+  mats: string[]
+  parts: number
+  setup: ThermalSetup
+  board: BoardRun[]
+  /** runInputs(...).key of the click that solved it */
+  inputs: string
+}
+const thermal = signal<ThermalRun | null>(null)
 // a new model (an edit, another file) invalidates maps and results computed on the old one,
 // even with no Analysis area open: the map is painted on every 3D view
 // identical geometry (the project zip and agent tools re-evaluate unchanged text) keeps them
@@ -378,6 +474,35 @@ const sameArray = (x: Float32Array, y: Float32Array) => x === y || (x.length ===
 const sameBodies = (a: Body[], b: Body[]) => a === b || (a.length === b.length && a.every((p, i) => p.name === b[i].name && p.label === b[i].label && sameArray(p.positions, b[i].positions)))
 /** Same parts, ghosts and triangles: a re-evaluation that changed nothing analysis depends on. */
 export const sameGeometry = (a: EvalResult, b: EvalResult) => sameBodies(a.parts, b.parts) && sameBodies(a.ghosts, b.ghosts)
+
+type BoardRow = ReturnType<typeof boardRows>[number]
+
+/**
+ * The heat sources a run sends, and a signature of all its inputs: conditions, per-body materials
+ * and sources. The geometry itself is covered by the `sameGeometry` effect above.
+ */
+export function runInputs(setup: ThermalSetup, mats: string[], bodies: Body[], srcs: Source[], heated: BoardRow[], nodes: Map<string, TreeNode>) {
+  const boxOf = (s: Source) => (s.kind === 'box' ? (nodes.get(s.key)?.bbox ?? null) as [Vec3, Vec3] | null : null)
+  const list = [
+    ...srcs.map(s => (s.kind === 'part'
+      ? { part: bodies.findIndex(b => b.name === s.part), watts: s.watts, name: `on ${s.part}` }
+      : { box: boxOf(s) as [Vec3, Vec3], watts: s.watts, name: `at ${nodes.get(s.key)?.label ?? s.label}` })),
+    ...boardSources(heated),
+  ]
+  const key = JSON.stringify([
+    setup.ambient, setup.h, setup.contact, setup.cells, setup.ghosts,
+    bodies.map((b, i) => [b.name, mats[i]]),
+    list.map(s => ('part' in s ? ['part', s.part, s.watts] : ['box', s.box, s.watts])),
+    heated.map(p => [p.ref, p.boxes, p.watts]),
+  ])
+  return { list, key }
+}
+
+// how the conditions the result was solved with read in its footnote
+const hName = (h: number) => H_PRESETS.find(([, v]) => v === h)?.[0] ?? `${h} W/m²K`
+const jointName = (c: number) => CONTACT.find(([, v]) => v === c)?.[0] ?? `${c} W/m²K`
+const RESOLUTION: [number, string][] = [[200_000, 'draft'], [600_000, 'normal'], [2_000_000, 'fine']]
+const resName = (cells: number) => RESOLUTION.find(([v]) => v === cells)?.[1] ?? `${Math.round(cells / 1000)}k cells`
 
 // Instances by file, call name and occurrence. Not the text offset (store.ts's selection key):
 // sources persist, and any edit above the call shifts it; not the label, whose arguments are parameters.
@@ -438,6 +563,7 @@ function Thermal() {
     setRunning(true); setError(null)
     track('analysis:thermal')
     const mats = bodies.map(b => materialOf(b.name))
+    const job = runInputs(setup, mats, bodies, list, heated, nodes)
     try {
       const result = await run<ThermalJobResult>({
         type: 'thermal',
@@ -445,19 +571,14 @@ function Thermal() {
         settings: {
           ambient: setup.ambient, h: setup.h, maxCells: setup.cells,
           contactConductance: setup.contact || undefined,
-          sources: [
-            ...list.map(s => (s.kind === 'part'
-              ? { part: names.indexOf(s.part), watts: s.watts, name: `on ${s.part}` }
-              : { box: boxOf(s) as [Vec3, Vec3], watts: s.watts, name: `at ${nodes.get(s.key)?.label ?? s.label}` })),
-            ...boardSources(heated),
-          ],
+          sources: job.list,
         },
       })
       // solved on the geometry of the click
       const now = shown.value?.result
       if (now !== r && !(now && sameGeometry(now, r))) return setError('The model changed during the run: run it again.')
       const board = rows.flatMap(p => (p.boxes.length ? [{ ref: p.ref, boxes: p.boxes, watts: heated.includes(p) ? p.watts : 0 }] : []))
-      thermal.value = { result, names, mats, parts: solid.length, ambient: setup.ambient, board }
+      thermal.value = { result, names, mats, parts: solid.length, setup, board, inputs: job.key }
       showMap()
     } catch (e) {
       if ((e as Error).name !== 'AbortError') setError((e as Error).message)
@@ -468,11 +589,19 @@ function Thermal() {
     const t = thermal.value
     if (!t) return
     const colors = new Map<string, Float32Array>()
-    t.names.slice(0, t.parts).forEach((n, i) => colors.set(n, paint(t.result.surface[i], t.ambient, t.result.max.celsius, THERMAL)))
-    heatmap.value = { colors, legend: { title: 'temperature', min: t.ambient, max: t.result.max.celsius, unit: '°C', stops: THERMAL } }
+    t.names.slice(0, t.parts).forEach((n, i) => colors.set(n, paint(t.result.surface[i], t.setup.ambient, t.result.max.celsius, THERMAL)))
+    heatmap.value = { kind: 'thermal', colors, legend: { title: 'temperature', min: t.setup.ambient, max: t.result.max.celsius, unit: '°C', stops: THERMAL } }
   }
 
-  const res = thermal.value
+  // the result on screen must be the result of the inputs above it: conditions, materials and
+  // sources all go into the signature, so changing any of them drops the result (and its map)
+  const now = runInputs(setup, bodies.map(b => materialOf(b.name)), bodies, live(), heated, nodes)
+  const res = thermal.value && thermal.value.inputs === now.key ? thermal.value : null
+  useLayoutEffect(() => {
+    if (!thermal.value || res) return
+    thermal.value = null
+    if (heatmap.value?.kind === 'thermal') heatmap.value = null
+  }, [res, thermal.value])
   const watts = live().reduce((s, x) => s + (x.watts || 0), 0) + heated.reduce((s, p) => s + p.watts, 0)
   const boardTemps = useMemo(() => res?.board.map(p => ({ ...p, ...combineTemps(p.boxes.map(b => boxTemps(res.result.grid, res.result.T, b))) })) ?? [], [res])
   const sel = selectedRef.value
@@ -591,8 +720,9 @@ function Thermal() {
             </>
           )}
           <p class="dim small">
+            Solved with ambient {f1(res.setup.ambient)} °C, {hName(res.setup.h)} cooling, {jointName(res.setup.contact)} joints, {resName(res.setup.cells)} resolution, <code>%</code> ghosts {res.setup.ghosts ? 'included' : 'left out'}.
             Steady state, {res.result.iterations} iterations{res.result.converged ? '' : ' (did not fully converge)'}, {f2(res.result.grid.cell)} mm voxels.
-            One convection coefficient covers every exposed face (radiation folded in, ε≈0.9: lower it for bare metal); sources spread evenly over their part or box.
+            One convection coefficient covers every exposed face (radiation folded in, ε≈0.9: lower it for bare metal); sources spread evenly over their part or box. Changing a condition, material or source clears the result: run it again.
           </p>
         </>
       )}

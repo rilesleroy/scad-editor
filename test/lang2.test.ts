@@ -1,7 +1,10 @@
 // Regression tests for interpreter fixes; evaluator only, no kernel.
 import { describe, expect, test } from 'vitest'
+import type { Stmt } from '../src/lang/ast'
 import { Evaluator, fragmentsFor, type Node } from '../src/lang/eval'
-import { parse } from '../src/lang/parser'
+import { parse, parseCached } from '../src/lang/parser'
+import { findDef } from '../src/lang/defs'
+import { Range } from '../src/lang/values'
 
 const ev = (src: string) => {
   const e = new Evaluator({ 'm.scad': src })
@@ -138,4 +141,110 @@ describe('modules', () => {
 test('min/max of one vector pick its extreme element', async () => {
   const { run } = await import('./util')
   expect((await run('echo(max([1, 5, 2]), min([4, -1, 3]), max(1, 7, 2), max([]));')).echo).toEqual(['ECHO: 5, -1, 7, undef'])
+})
+
+describe('parse cache', () => {
+  test('a file text is parsed once, and again after an edit', () => {
+    const a = parseCached('cube(1);', 'cache-a.scad')
+    expect(parseCached('cube(1);', 'cache-a.scad').stmts).toBe(a.stmts) // reused, not re-lexed
+    const edit = parseCached('cube(2);', 'cache-a.scad')
+    expect(edit.stmts).not.toBe(a.stmts)
+    expect((edit.stmts[0] as Extract<Stmt, { type: 'call' }>).args[0].value).toMatchObject({ type: 'num', value: 2 })
+  })
+  test('two evaluations of one project share the parse, and go-to-definition follows an edit', () => {
+    const files = { 'cache-b.scad': 'x = 1;\nfunction f(y) = y;\n' }
+    const before = parseCached(files['cache-b.scad'], 'cache-b.scad')
+    new Evaluator(files).run('cache-b.scad')
+    expect(parseCached(files['cache-b.scad'], 'cache-b.scad').stmts).toBe(before.stmts)
+    expect(findDef('f', 'cache-b.scad', 0, files)).not.toBeNull()
+    expect(findDef('f', 'cache-b.scad', 0, { 'cache-b.scad': '// f moved away\n' })).toBeNull()
+    expect(findDef('f', 'cache-b.scad', 0, files)).not.toBeNull() // and back again
+  })
+})
+
+describe('includes', () => {
+  test('a cycle back to the entry file is caught, and the warning names the entry', () => {
+    const e = new Evaluator({ 'entry.scad': 'include <a.scad>\ncube(1);', 'a.scad': 'include <entry.scad>\nsphere(2);' })
+    const root = e.run('entry.scad')!
+    expect(e.diags.map(d => d.message)).toEqual(['recursive include of entry.scad'])
+    expect(root.children.map(n => n.op)).toEqual(['sphere', 'cube']) // spliced once, not into itself
+  })
+  test('a file including itself is caught', () => {
+    const e = new Evaluator({ 'self.scad': 'include <self.scad>\ncube(1);' })
+    expect(e.run('self.scad')!.children).toHaveLength(1)
+    expect(e.diags.map(d => d.message)).toEqual(['recursive include of self.scad'])
+  })
+  test('a chain that is not a cycle still expands', () => {
+    const e = new Evaluator({ 'm.scad': 'include <a.scad>\ncube(x);', 'a.scad': 'include <b.scad>\nsphere(x);', 'b.scad': 'x = 2;' })
+    const root = e.run('m.scad')!
+    expect(e.diags).toEqual([])
+    expect(root.children.map(n => n.op)).toEqual(['sphere', 'cube'])
+    expect(root.children[0].args.r).toBe(2) // x comes from the file two includes down
+    expect(root.children[1].args.size).toEqual([2, 2, 2])
+  })
+})
+
+describe('modifiers', () => {
+  test('a modifier before a block or an empty statement is a parse error, as in OpenSCAD', () => {
+    for (const src of ['*{ cube(10); }', '%{ cube(10); sphere(1); }', '!{ cube(1); }', '#{ cube(1); }', '%{ }', '*;']) {
+      const r = parse(src, 'mod.scad')
+      expect(r.stmts).toEqual([])
+      expect(r.errors).toHaveLength(1)
+      expect(r.errors[0].message).toMatch(/modifier must come before a module call or if\(\)/)
+      expect(r.errors[0].span).not.toBeNull()
+    }
+    // it used to render: the evaluator now reports it instead
+    const e = new Evaluator({ 'mod2.scad': '*{ cube(10); }' })
+    expect(e.run('mod2.scad')).toBeNull()
+    expect(e.diags.map(d => d.severity)).toEqual(['error'])
+    expect(e.diags[0].span).not.toBeNull()
+    const assign = ev('*x = 1;')
+    expect(assign.root).toBeNull()
+    expect(assign.diags[0].message).toMatch(/not an assignment/)
+  })
+  test('a modifier on a call or an if still applies', () => {
+    expect(ev('%cube(1);').root!.children.map(n => [n.op, n.mod])).toEqual([['cube', '%']])
+    expect(ev('#cube(1);').root!.children[0].mod).toBe('#')
+    expect(ev('!cube(1);').root!.children[0].mod).toBe('!')
+    expect(ev('*cube(1);').root!.children).toEqual([])
+    expect(ev('*%if (true) cube(1);').root!.children).toEqual([])
+    expect(ev('%if (true) cube(1);').root!.children[0].mod).toBe('%')
+  })
+})
+
+describe('for() labels', () => {
+  test('an unnamed argument has no "null = " in the label', () => {
+    expect(ev('for (i = [0:1]) cube(1);').root!.children[0].label).toBe('for(i = [0:1])')
+    const r = ev('for ([0:1]) cube(1);')
+    expect(r.warnings).toEqual(['for() needs name = values'])
+    expect(r.root!.children[0].label).toBe('for([0:1])')
+  })
+})
+
+describe('ranges', () => {
+  test('count() and valueAt() need no array', () => {
+    const r = new Range(1, 2, 9)
+    expect(r.count()).toBe(5)
+    expect(Array.from({ length: r.count() }, (_, k) => r.valueAt(k))).toEqual([1, 3, 5, 7, 9])
+    expect(new Range(0, 1, 2000000).count()).toBe(2000001)
+    expect(new Range(0, -1, 10).count()).toBe(0) // empty, not negative
+    expect(new Range(0, 0, 10).count()).toBe(0)
+    expect(new Range(0, 1, 10).values()).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+  })
+  test('an over-limit range is an EvalError on the loop, pointing at the range', () => {
+    const src = 'for (i = [0:2000000]) cube(1);'
+    const r = ev(src)
+    expect(r.root).toBeNull()
+    expect(r.diags).toHaveLength(1)
+    expect(r.diags[0].message).toMatch(/more than a million/)
+    expect(src.slice(r.diags[0].span!.start, r.diags[0].span!.end)).toBe('[0:2000000]')
+    const lc = 'v = [for (i = [0:2000000]) i];'
+    const c = ev(lc)
+    expect(c.root).toBeNull()
+    expect(lc.slice(c.diags[0].span!.start, c.diags[0].span!.end)).toBe('[0:2000000]')
+  })
+  test('a range inside the limit still iterates lazily, and a big one is not materialised', () => {
+    // 1e5 elements would be a 1e5-entry array first; valueAt() makes it a counter
+    expect(echo('echo(len([for (i = [0:99999]) i]), str([for (i = [0:2]) i]));')).toEqual(['ECHO: 100000, "[0, 1, 2]"'])
+  })
 })

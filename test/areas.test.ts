@@ -9,7 +9,7 @@ const types = (n: Node): string[] => (n.kind === 'area' ? [n.type] : [...types(n
 
 describe('area tree', () => {
   test('split, retype, close and toggle keep a valid tree', () => {
-    setWorkspace('scripting')
+    setWorkspace('modeling')
     resetWorkspace()
     const before = types(active().root)
     const beforeIds = ids(active().root)
@@ -20,13 +20,13 @@ describe('area tree', () => {
     expect(findAreas('editor')).toHaveLength(1)
     const added = findAreas('viewport').find(l => !beforeIds.includes(l.id))!
     setType(added.id, 'console')
-    expect(findAreas('console')).toHaveLength(2)
+    expect(findAreas('console')).toHaveLength(1)
     closeArea(added.id)
     expect(types(active().root)).toEqual(before)
-    toggleArea('chat')
-    expect(findAreas('chat')).toHaveLength(1)
-    toggleArea('chat')
-    expect(findAreas('chat')).toHaveLength(0)
+    toggleArea('files')
+    expect(findAreas('files')).toHaveLength(1)
+    toggleArea('files')
+    expect(findAreas('files')).toHaveLength(0)
     expect(types(active().root)).toEqual(before)
   })
 
@@ -37,6 +37,7 @@ describe('area tree', () => {
     if (root.kind !== 'split') throw new Error('preset should be split')
     setRatio(root.id, 2)
     expect((active().root as typeof root).ratio).toBe(0.95)
+    toggleArea('files')
     for (const l of findAreas('files')) closeArea(l.id)
     expect(findAreas('files')).toHaveLength(0)
     const only = findAreas('editor')[0]
@@ -45,6 +46,6 @@ describe('area tree', () => {
     toggleMaximize(only.id)
     expect(maximized.value).toBeNull()
     resetWorkspace()
-    expect(findAreas('files')).toHaveLength(1)
+    expect(types(active().root)).toHaveLength(4) // the modeling preset is four areas
   })
 })

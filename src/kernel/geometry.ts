@@ -12,19 +12,104 @@ type Entry = { g: Geom | null; gen: number; owned: boolean; matrix?: M.M4 }
 /** print: the instance's print-pose world (see Node.print) */
 export type Reg = { oid: number; world: M.M4; print: M.M4; id: number }
 
+export type CancelCheck = () => boolean
+
+/** Thrown out of Kernel.build/evaluate when a caller's isCancelled() check fires. */
+export class Aborted extends Error {
+  constructor(message = 'evaluation cancelled') { super(message); this.name = 'Aborted' }
+}
+
+/** A dedicated abort thrown by evaluate()/build(), also when it crossed a module boundary (name check). */
+export const isAborted = (e: unknown): boolean =>
+  e instanceof Aborted || (typeof e === 'object' && e !== null && (e as Error).name === 'Aborted')
+
 // ops whose results are fresh meshes (they carry their own Manifold original ID)
 const PRODUCERS = new Set(['cube', 'sphere', 'cylinder', 'polyhedron', 'hull', 'minkowski', 'linear_extrude', 'rotate_extrude'])
 
-function hash(s: string): string {
-  let h1 = 0xdeadbeef, h2 = 0x41c6ce57
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i)
-    h1 = Math.imul(h1 ^ c, 2654435761)
-    h2 = Math.imul(h2 ^ c, 1597334677)
+// A structural 64-bit hash: walks numbers/strings/arrays/objects directly instead of
+// JSON.stringify-ing them into a throwaway string. Numbers are hashed by their IEEE bits,
+// so NaN, Infinity, -0 and undefined all stay distinct (JSON.stringify folds them together).
+const BITS = new Float64Array(1)
+const WORDS = new Uint32Array(BITS.buffer)
+const enum H {
+  Undef = 1, Null, False, True, Num, Str, Arr, Obj, View, Other,
+}
+
+class Hasher {
+  private h1 = 0xdeadbeef
+  private h2 = 0x41c6ce57
+
+  private mix(x: number) {
+    const h1 = this.h1, h2 = this.h2
+    this.h1 = Math.imul(h1 ^ x, 2654435761)
+    this.h2 = Math.imul(h2 ^ x, 1597334677)
   }
-  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
-  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
-  return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0')
+
+  count(n: number) { this.mix(n | 0) }
+
+  num(x: number) {
+    this.mix(H.Num)
+    BITS[0] = x
+    this.mix(WORDS[0]); this.mix(WORDS[1])
+  }
+
+  str(s: string) {
+    this.mix(H.Str)
+    this.mix(s.length)
+    for (let i = 0; i < s.length; i++) this.mix(s.charCodeAt(i))
+  }
+
+  value(v: unknown): void {
+    switch (typeof v) {
+      case 'undefined': this.mix(H.Undef); return
+      case 'boolean': this.mix(v ? H.True : H.False); return
+      case 'number': this.num(v); return
+      case 'string': this.str(v); return
+      case 'object': {
+        if (v === null) { this.mix(H.Null); return }
+        if (Array.isArray(v)) {
+          this.mix(H.Arr); this.count(v.length)
+          for (let i = 0; i < v.length; i++) this.value(v[i])
+          return
+        }
+        if (ArrayBuffer.isView(v)) {
+          const a = v as unknown as ArrayLike<number>
+          this.mix(H.View); this.count(a.length)
+          for (let i = 0; i < a.length; i++) this.num(a[i])
+          return
+        }
+        const o = v as Record<string, unknown>, keys = Object.keys(o)
+        this.mix(H.Obj); this.count(keys.length)
+        for (const k of keys) { this.str(k); this.value(o[k]) }
+        return
+      }
+      default: this.mix(H.Other); this.str(String(v))
+    }
+  }
+
+  hex(): string {
+    let h1 = this.h1, h2 = this.h2
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
+    return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0')
+  }
+}
+
+/** Cache key of a node: its op, its arguments and its children's keys, hashed in one pass. */
+function contentKey(op: string, args: unknown, kids: string[]): string {
+  const h = new Hasher()
+  h.str(op)
+  h.value(args)
+  h.count(kids.length)
+  for (const k of kids) h.str(k)
+  return h.hex()
+}
+
+/** Structural hash of arbitrary values (see Hasher); used for part geometry fingerprints too. */
+export function hashKey(...values: unknown[]): string {
+  const h = new Hasher()
+  for (const v of values) h.value(v)
+  return h.hex()
 }
 
 const circle = (r: number, n: number): Vec2[] =>
@@ -32,6 +117,9 @@ const circle = (r: number, n: number): Vec2[] =>
 
 export class Kernel {
   private cache = new Map<string, Entry>()
+  /** bodies per part name, with the geometry fingerprint they were counted from: a repeat
+   *  evaluation whose part has the same fingerprint reuses the count instead of decomposing. */
+  bodyCache = new Map<string, { key: string; n: number; gen: number }>()
   private gen = 0
   hits = 0
   misses = 0
@@ -49,20 +137,39 @@ export class Kernel {
       if (e.owned && e.g) this.free(e.g)
       this.cache.delete(k)
     }
+    for (const [k, e] of this.bodyCache) if (e.gen < this.gen - 1) this.bodyCache.delete(k)
   }
 
   free(g: Geom) { if (g.dim === 3) g.m.delete(); else g.cs.delete() }
 
-  build(n: Node): Geom | null {
+  /** Disconnected pieces of a part, cached by part name and the fingerprint of its geometry. */
+  countBodies(name: string, key: string, solid: Manifold | null): number {
+    const hit = this.bodyCache.get(name)
+    if (hit && hit.key === key) { hit.gen = this.gen; return hit.n }
+    if (!solid) return 0
+    const pieces = solid.decompose()
+    const n = pieces.length
+    pieces.forEach(p => p.delete())
+    this.bodyCache.set(name, { key, n, gen: this.gen })
+    return n
+  }
+
+  /** Cancelled? checked every 256 nodes: cheap enough for big trees, fine-grained enough to stop soon. */
+  build(n: Node, cancelled?: CancelCheck): Geom | null {
+    return this.buildNode(n, cancelled ? { cancelled, seen: 0 } : null)
+  }
+
+  private buildNode(n: Node, cancel: { cancelled: CancelCheck; seen: number } | null): Geom | null {
+    if (cancel && (++cancel.seen & 0xff) === 0 && cancel.cancelled()) throw new Aborted()
     const kids: Geom[] = []
     const keys: string[] = []
     for (const c of n.children) {
-      const g = this.build(c)
+      const g = this.buildNode(c, cancel)
       if (c.mod.includes('%')) continue // background: drawn, but not part of the model
       keys.push(c.key!)
       if (g) kids.push(g)
     }
-    const key = hash(`${n.op}|${JSON.stringify(n.args)}|${keys.join(',')}`)
+    const key = contentKey(n.op, n.args, keys)
     n.key = key
     const hit = this.cache.get(key)
     if (hit) {
@@ -78,6 +185,7 @@ export class Kernel {
     try {
       [g, owned] = this.compute(n, kids)
     } catch (e) {
+      if (isAborted(e)) throw e
       this.diags.push({ severity: 'error', message: `${n.label}: ${(e as Error).message ?? e}`, span: n.site })
     }
     this.cache.set(key, { g, gen: this.gen, owned, matrix: n.matrix })
@@ -87,12 +195,24 @@ export class Kernel {
 
   /** Union of child geometries. `temp` means the caller owns the result. */
   private union(kids: Geom[], site: Node): { g: Geom | null; temp: boolean } {
-    const d3 = kids.filter(k => k.dim === 3) as Extract<Geom, { dim: 3 }>[]
-    const d2 = kids.filter(k => k.dim === 2) as Extract<Geom, { dim: 2 }>[]
-    if (d3.length && d2.length) this.warn('mixing 2D and 3D objects; ignoring the 2D ones', site)
+    const { d3, d2 } = this.splitDims(kids, site)
     if (d3.length) return d3.length === 1 ? { g: d3[0], temp: false } : { g: { dim: 3, m: this.w.Manifold.union(d3.map(k => k.m)) }, temp: true }
     if (d2.length) return d2.length === 1 ? { g: d2[0], temp: false } : { g: { dim: 2, cs: this.w.CrossSection.union(d2.map(k => k.cs)) }, temp: true }
     return { g: null, temp: false }
+  }
+
+  /** Children split by dimension, for an op that works in one of them. OpenSCAD doesn't support
+   *  mixing (its warning: "Mixing 2D and 3D objects is not supported"), so every such op warns the
+   *  same way instead of silently dropping the odd dimension out. */
+  private splitDims(kids: Geom[], n: Node): { d3: Extract<Geom, { dim: 3 }>[]; d2: Extract<Geom, { dim: 2 }>[] } {
+    const d3: Extract<Geom, { dim: 3 }>[] = []
+    const d2: Extract<Geom, { dim: 2 }>[] = []
+    for (const k of kids) {
+      if (k.dim === 3) d3.push(k)
+      else d2.push(k)
+    }
+    if (d3.length && d2.length) this.warn('mixing 2D and 3D objects; ignoring the 2D ones', n)
+    return { d3, d2 }
   }
 
   private warn(message: string, n: Node) { this.diags.push({ severity: 'warning', message, span: n.site }) }
@@ -159,8 +279,9 @@ export class Kernel {
       }
       case 'difference': {
         if (!kids.length) return [null, true]
-        const [first, ...rest] = kids
-        const tools = rest.filter(k => k.dim === first.dim)
+        const { d3, d2 } = this.splitDims(kids, n)
+        const first = kids[0]
+        const tools = (first.dim === 3 ? d3 : d2).filter(k => k !== first)
         if (!tools.length) return [first, false]
         const t = this.union(tools, n)
         const g: Geom = first.dim === 3
@@ -170,8 +291,7 @@ export class Kernel {
         return [g, true]
       }
       case 'intersection': {
-        const d3 = kids.filter(k => k.dim === 3) as Extract<Geom, { dim: 3 }>[]
-        const d2 = kids.filter(k => k.dim === 2) as Extract<Geom, { dim: 2 }>[]
+        const { d3, d2 } = this.splitDims(kids, n)
         if (d3.length === 1 && !d2.length) return [d3[0], false]
         if (d3.length) return [{ dim: 3, m: Manifold.intersection(d3.map(k => k.m)) }, true]
         if (d2.length === 1) return [d2[0], false]
@@ -179,14 +299,13 @@ export class Kernel {
         return [null, true]
       }
       case 'hull': {
-        const d3 = kids.filter(k => k.dim === 3) as Extract<Geom, { dim: 3 }>[]
+        const { d3, d2 } = this.splitDims(kids, n)
         if (d3.length) return [{ dim: 3, m: Manifold.hull(d3.map(k => k.m)) }, true]
-        const d2 = kids.filter(k => k.dim === 2) as Extract<Geom, { dim: 2 }>[]
         if (d2.length) return [{ dim: 2, cs: CrossSection.hull(d2.map(k => k.cs)) }, true]
         return [null, true]
       }
       case 'minkowski': {
-        const d3 = kids.filter(k => k.dim === 3) as Extract<Geom, { dim: 3 }>[]
+        const { d3 } = this.splitDims(kids, n)
         if (!d3.length) {
           if (kids.length) this.warn('2D minkowski() is not supported yet', n)
           return [null, true]
@@ -202,6 +321,7 @@ export class Kernel {
         return [{ dim: 3, m }, true]
       }
       case 'linear_extrude': {
+        if (kids.some(k => k.dim === 3)) this.warn('mixing 2D and 3D objects; ignoring the 3D ones', n)
         const u = this.union(kids.filter(k => k.dim === 2), n)
         if (!u.g || u.g.dim !== 2 || a.height <= 0) return [null, true]
         const cs = u.g.cs
@@ -220,6 +340,7 @@ export class Kernel {
       }
       case 'rotate_extrude': {
         if (!a.angle) return [null, true] // OpenSCAD builds nothing for a zero sweep
+        if (kids.some(k => k.dim === 3)) this.warn('mixing 2D and 3D objects; ignoring the 3D ones', n)
         const u = this.union(kids.filter(k => k.dim === 2), n)
         if (!u.g || u.g.dim !== 2) return [null, true]
         const b = u.g.cs.bounds()
@@ -241,7 +362,8 @@ export class Kernel {
         return [{ dim: 3, m }, true]
       }
       case 'offset': {
-        const u = this.union(kids.filter(k => k.dim === 2), n)
+        const { d2 } = this.splitDims(kids, n)
+        const u = this.union(d2, n)
         if (!u.g || u.g.dim !== 2) return [null, true]
         const cs = a.r !== null
           ? u.g.cs.offset(a.r, 'Round', 2, a.n)
@@ -369,22 +491,70 @@ export function triangles(m: Manifold, reg: Reg[], print = false): { positions: 
     }
   const tri = new Int32Array(nTri).fill(-1)
   const { runIndex, runOriginalID, runTransform } = mesh
-  if (runIndex && runOriginalID) {
+  if (runIndex && runOriginalID && reg.length) {
+    const idx = provIndex(reg)
+    const exact = print ? idx.exactP : idx.exactW
     for (let r = 0; r + 1 < runIndex.length; r++) {
-      const cands = reg.filter(x => x.oid === runOriginalID[r])
-      if (!cands.length) continue
+      const oid = runOriginalID[r]
+      const cands = idx.byOid.get(oid)
+      if (!cands || !cands.length) continue
       let best = cands[0]
       if (cands.length > 1 && runTransform) {
         const T = runTransform.subarray(12 * r, 12 * r + 12)
-        const diff = (x: Reg) => {
-          const W = print ? x.print : x.world
-          const cols = [W[0], W[1], W[2], W[4], W[5], W[6], W[8], W[9], W[10], W[12], W[13], W[14]]
-          return cols.reduce((s, c, i) => s + Math.abs(c - T[i]), 0)
+        // exact-key fast path: the run's float32 transform quantized to 1 µm, no allocation per instance
+        const hit = exact.get(transformKey(oid, T))
+        if (hit) best = hit
+        else {
+          // nearest-match fallback, over matrices precomputed once, only on an exact-key miss
+          let bd = Infinity
+          for (const c of cands) {
+            const W = print ? c.p : c.w
+            let d = 0
+            for (let k = 0; k < 12; k++) d += Math.abs(W[k] - T[k])
+            if (d < bd) { bd = d; best = c }
+          }
         }
-        best = cands.reduce((a, b) => (diff(b) < diff(a) ? b : a))
       }
-      for (let t = runIndex[r] / 3; t < runIndex[r + 1] / 3; t++) tri[t] = best.id
+      const id = best.reg.id
+      for (let t = runIndex[r] / 3; t < runIndex[r + 1] / 3; t++) tri[t] = id
     }
   }
   return { positions, tri }
+}
+
+// provenance lookup, built once per registry (one per evaluation) instead of filtering per run
+type Prov = { reg: Reg; w: Float64Array; p: Float64Array }
+type ProvIndex = { byOid: Map<number, Prov[]>; exactW: Map<string, Prov>; exactP: Map<string, Prov> }
+const provCache = new WeakMap<Reg[], ProvIndex>()
+/** the 12 rotation/translation floats Manifold stores per run, in its float32 transform order */
+const M12 = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14] as const
+
+/** Quantized instance transform: 1 µm is finer than any real instance offset and coarser than
+ *  the float32 rounding of a CAD-scale matrix, so a genuine match lands on its key. */
+function transformKey(oid: number, m: ArrayLike<number>): string {
+  let s = `${oid}`
+  for (let i = 0; i < 12; i++) {
+    const q = Math.round(m[i] * 1e3)
+    s += ',' + (q === 0 ? 0 : q) // normalize -0, keep NaN distinct from 0
+  }
+  return s
+}
+
+function provIndex(reg: Reg[]): ProvIndex {
+  let idx = provCache.get(reg)
+  if (idx) return idx
+  idx = { byOid: new Map(), exactW: new Map(), exactP: new Map() }
+  for (const r of reg) {
+    const w = new Float64Array(12), p = new Float64Array(12)
+    for (let k = 0; k < 12; k++) { w[k] = r.world[M12[k]]; p[k] = r.print[M12[k]] }
+    const prov: Prov = { reg: r, w, p }
+    const cands = idx.byOid.get(r.oid)
+    if (cands) cands.push(prov)
+    else idx.byOid.set(r.oid, [prov])
+    const kw = transformKey(r.oid, w), kp = transformKey(r.oid, p)
+    if (!idx.exactW.has(kw)) idx.exactW.set(kw, prov) // first wins, like the old reduce on ties
+    if (!idx.exactP.has(kp)) idx.exactP.set(kp, prov)
+  }
+  provCache.set(reg, idx)
+  return idx
 }

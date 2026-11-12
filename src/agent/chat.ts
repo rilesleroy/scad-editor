@@ -4,7 +4,7 @@ import { signal } from '@preact/signals'
 import { EDIT, KEEP_RESULTS, callModel, listModels, type AssistantMsg, type Call, type Msg, type Result } from './llm'
 import { ideContext, systemPrompt } from './prompt'
 import { provider, type KeyStatus } from './providers'
-import { TOOLS, resetReports, runTool, type ToolOutput } from './tools'
+import { TOOLS, resetReports, runTool, setReportOwner, type ToolOutput } from './tools'
 import { stopDelegation } from './harness'
 import { beginJournal, endJournal, holdFileEvents, revert } from '../ui/store'
 
@@ -43,54 +43,78 @@ const fullReports = () => { resetReports(); sinceFull = 0 }
 export type Proposal = { id: number; summary: string; calls: Call[] }
 export const proposal = signal<Proposal | null>(null)
 
-let proposalSeq = 0
-let resolveGate: ((ok: boolean) => void) | null = null
-let gatePending = false
+/** approve/decline: the user answered; stop: the run was cancelled or the chat cleared. */
+type GateAnswer = 'approve' | 'decline' | 'stop'
+/** How long a proposal waits for the user; nobody answering means declined, never stuck forever. */
+const GATE_MS = 5 * 60_000
 
-/** Resolve a pending gate as declined (from stop() or a competing flow). */
-const cancelGate = () => {
-  if (resolveGate) {
-    const r = resolveGate
-    resolveGate = null
-    r(false)
-  }
+let proposalSeq = 0
+let resolveGate: ((answer: GateAnswer) => void) | null = null
+let gatePending = false
+let gateTimer: ReturnType<typeof setTimeout> | null = null
+
+/** Resolve the pending gate (if any) with `answer` and hide its card. */
+const settleGate = (answer: GateAnswer) => {
+  if (gateTimer !== null) { clearTimeout(gateTimer); gateTimer = null }
+  const r = resolveGate
+  resolveGate = null
   proposal.value = null
+  r?.(answer)
 }
+
+/** Resolve a pending gate as declined (a new chat replaced the conversation). */
+const cancelGate = () => settleGate('decline')
+
+/** Ask the user about a risky batch; a timeout counts as a decline. */
+const askProposal = (summary: string, calls: Call[]) =>
+  new Promise<GateAnswer>(res => {
+    resolveGate = res
+    gatePending = true
+    proposal.value = { id: ++proposalSeq, summary, calls }
+    gateTimer = setTimeout(() => { gateTimer = null; settleGate('decline') }, GATE_MS)
+  })
 
 /** The UI answers the current proposal; only the matching id is accepted. */
 export function answerProposal(id: number, ok: boolean) {
   if (proposal.value?.id !== id) return
-  proposal.value = null
-  if (resolveGate) {
-    const r = resolveGate
-    resolveGate = null
-    r(ok)
-  }
+  settleGate(ok ? 'approve' : 'decline')
 }
 
 /**
- * A change is risky if it creates a file, touches >=2 distinct files, or
- * carries a single str_replace/insert larger than 500 chars. Only edit_file
- * calls are considered; summary is a short line for the approval prompt.
+ * A change is risky if it creates a file, edits >=2 distinct files, or
+ * carries a single str_replace/insert larger than 500 chars. Only mutating
+ * edit_file calls count — a read-only view batch is a quick fix — and a
+ * delegate call is risky because it spawns agents that edit on their own.
+ * summary is a short line for the approval prompt.
  */
 export function isRisky(calls: Call[]): { risky: boolean; summary: string } {
-  const edits = calls.filter(c => c.name === EDIT && c.input && typeof c.input === 'object')
   const paths = new Set<string>()
   let creates = 0
   let biggest = 0
-  for (const c of edits) {
+  let delegates = 0
+  let agents = 0
+  for (const c of calls) {
+    if (!c.input || typeof c.input !== 'object') continue
     const input = c.input as Record<string, unknown>
+    if (c.name === 'delegate') {
+      delegates++
+      // the same default and clamp delegate() applies
+      agents = Math.max(agents, Math.min(6, Math.max(1, Math.floor(Number(input.agents) || 2))))
+      continue
+    }
+    if (c.name !== EDIT) continue
+    const command = String(input.command ?? '')
+    if (command !== 'create' && command !== 'str_replace' && command !== 'insert') continue // view is read-only
     const p = String(input.path ?? '')
     if (p) paths.add(p)
-    if (input.command === 'create') creates++
-    const len = input.command === 'str_replace' ? String(input.new_str ?? '').length
-      : input.command === 'insert' ? String(input.insert_text ?? '').length
-      : 0
+    if (command === 'create') creates++
+    const len = command === 'str_replace' ? String(input.new_str ?? '').length : String(input.insert_text ?? '').length
     if (len > biggest) biggest = len
   }
-  const risky = creates > 0 || paths.size >= 2 || biggest > 500
+  const risky = delegates > 0 || creates > 0 || paths.size >= 2 || biggest > 500
   if (!risky) return { risky, summary: 'quick fix' }
   const parts: string[] = []
+  if (delegates) parts.push(`delegate to ${agents} agents`)
   if (creates) parts.push(`${creates} file create${creates > 1 ? 's' : ''}`)
   if (paths.size >= 2) parts.push(`${paths.size} files`)
   if (biggest > 500) parts.push('a >500 char edit')
@@ -140,6 +164,8 @@ export async function refreshModels() {
 
 export function newChat() {
   if (running.value) return
+  cancelGate() // a proposal left over from a finished run must not outlive its conversation
+  setReportOwner(null)
   messages.value = []
   chatError.value = null
   system = null
@@ -160,15 +186,21 @@ let saving: Promise<unknown> = Promise.resolve()
 /** Save the conversation as it is now. Saves run in order, so the last one written is the newest. */
 function persist() {
   const id = (chatId.value ??= crypto.randomUUID())
-  const history = messages.value
+  // Render screenshots stay in memory for this session (the UI and the next turn still show them),
+  // but the copy on disk drops them: re-uploading every image on every append is the bulk of a save.
+  const history = messages.value.map(m => m.role === 'tool'
+    ? { ...m, results: m.results.map(r => (r.image ? { ...r, image: undefined } : r)) }
+    : m)
   const sys = system
   const first = history.find(m => m.role === 'user')
+  const title = first?.role === 'user' ? first.shown.slice(0, 80) : 'chat'
   saving = saving.then(async () => {
     // title first: the server reads it from the head of the file
-    const body = JSON.stringify({ title: first?.role === 'user' ? first.shown.slice(0, 80) : 'chat', system: sys, messages: history })
+    const body = JSON.stringify({ title, system: sys, messages: history })
     const r = await fetch(`/api/chat?id=${id}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body })
     if (!r.ok) throw new Error(await r.text())
-    await refreshChats()
+    // the chat just saved is the only list entry that changed: patch it in instead of re-listing every chat
+    chats.value = [{ id, title, updated: Date.now() }, ...chats.value.filter(c => c.id !== id)]
   }).catch(e => { chatError.value = `couldn't save this chat: ${(e as Error).message}` })
 }
 
@@ -221,6 +253,7 @@ export async function send(text: string) {
   if (!m) { chatError.value = 'Pick a model first.'; return }
   chatError.value = null
   system ??= systemPrompt() // frozen for the conversation
+  setReportOwner(null) // this run's reports dedupe against the main agent's own earlier ones
   append({ role: 'user', text: pendingNote + prompt + ideContext(), shown: prompt })
   pendingNote = ''
   beginJournal()
@@ -228,6 +261,13 @@ export async function send(text: string) {
   const release = holdFileEvents() // keep hearing about outside edits while the agent works
   abort = new AbortController()
   const { signal: aborted } = abort
+  /** Tool work a stop left behind; its late write must still land in the journal before it closes. */
+  const pending = new Set<Promise<unknown>>()
+  const track = <T,>(p: Promise<T>) => {
+    pending.add(p)
+    void p.then(() => pending.delete(p), () => pending.delete(p))
+    return p
+  }
   // Stop must work even while a tool waits on a long evaluation; the result still pairs with its call
   const stopped = new Promise<ToolOutput>(res => aborted.addEventListener('abort',
     () => res({ text: 'stopped by the user while this tool was running (a file edit may already have been saved)', isError: true }), { once: true }))
@@ -254,15 +294,15 @@ export async function send(text: string) {
       // ---- proposed-change gate: risky batches pause for approval ----
       const risk = isRisky(turn.calls)
       if (risk.risky && !gatePending) {
-        const id = ++proposalSeq
-        proposal.value = { id, summary: risk.summary, calls: turn.calls }
-        gatePending = true
-        const ok = await new Promise<boolean>(res => { resolveGate = res })
-        resolveGate = null
+        const answer = await askProposal(risk.summary, turn.calls)
         gatePending = false
-        if (!ok) {
-          // every call gets a declined result so the history stays valid
-          append({ role: 'tool', results: turn.calls.map(c => ({ id: c.id, name: c.name, text: 'not applied: you declined this change', isError: true })) })
+        if (answer !== 'approve') {
+          // an abort is not a rejection: say so, or the model argues with a decision nobody made
+          const text = answer === 'stop' || aborted.aborted
+            ? 'not applied: the user pressed stop'
+            : 'not applied: you declined this change'
+          // every call gets a result so the history stays valid
+          append({ role: 'tool', results: turn.calls.map(c => ({ id: c.id, name: c.name, text, isError: true })) })
           if (aborted.aborted) break
           continue
         }
@@ -274,7 +314,7 @@ export async function send(text: string) {
         else {
           working.value = c.name
           try {
-            const out = runTool(c.name, c.input as Record<string, any>)
+            const out = track(runTool(c.name, c.input as Record<string, any>))
             results.push({ id: c.id, name: c.name, ...(await Promise.race([out, stopped])) })
             // stopped mid-tool: the agent never gets the report the tool goes on to write, so the next one is full
             if (aborted.aborted) void out.then(fullReports, fullReports)
@@ -291,11 +331,26 @@ export async function send(text: string) {
     streaming.value = ''
     working.value = ''
     running.value = false
+    // A tool the user stopped is still in flight (a save or a sub-agent's edit may not have landed yet):
+    // keep the journal and the file-event hold open until it settles, or its late write escapes Undo.
+    await settlePending(pending, TOOL_SETTLE_MS)
     release()
     abort = null
     const j = endJournal()
     if (j.size) lastEdit.value = j
   }
+}
+
+/** How long a stopped run waits for its leftover tool work before closing the journal. */
+const TOOL_SETTLE_MS = 10_000
+
+/** Wait for tool promises to settle, but never longer than `ms`. */
+async function settlePending(pending: Set<Promise<unknown>>, ms: number) {
+  if (!pending.size) return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<void>(res => { timer = setTimeout(res, ms) })
+  await Promise.race([Promise.allSettled([...pending]), timeout])
+  if (timer !== undefined) clearTimeout(timer)
 }
 
 function errorText(e: unknown): string {

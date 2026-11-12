@@ -1,16 +1,27 @@
 // OpenSCAD values, operators, formatting, and builtin functions.
 import type { Expr, Param } from './ast'
 
+/** How many elements a loop may walk over a range (OpenSCAD's own cap): [0:1e9] is a typo, not a model. */
+export const RANGE_LIMIT = 1_000_000
+
 export class Range {
   constructor(readonly begin: number, readonly step: number, readonly end: number) {}
-  values(): number[] {
+  /** Number of elements, in O(1): loops count first, then index with valueAt(k), so a million-element
+   *  range is never turned into an array. 0 for a zero (or NaN) step and for a begin/end that iterates backwards. */
+  count(): number {
     const { begin, step, end } = this
-    if (!(step !== 0) || !isFinite(begin) || !isFinite(end)) return []
+    if (!(step !== 0) || !isFinite(begin) || !isFinite(end)) return 0
     const n = Math.floor((end - begin) / step + 1e-9) + 1
-    if (n > 1e6) throw new Error(`range [${begin}:${step}:${end}] has more than a million elements`)
-    const out: number[] = []
-    for (let k = 0; k < n; k++) out.push(begin + k * step)
-    return out
+    return Number.isFinite(n) ? Math.max(0, n) : 0
+  }
+  /** The k-th element, computed in O(1) (no array in between). */
+  valueAt(k: number): number { return this.begin + k * this.step }
+  /** Every element, materialised. Loops should use count() + valueAt() instead: this is the slow path
+   *  (and the guard here has no span to report, so the caller can't say where the range is). */
+  values(): number[] {
+    const n = this.count()
+    if (n > RANGE_LIMIT) throw new Error(`range [${this.begin}:${this.step}:${this.end}] has more than a million elements`)
+    return Array.from({ length: n }, (_, k) => this.valueAt(k))
   }
 }
 

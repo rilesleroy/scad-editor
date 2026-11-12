@@ -138,6 +138,18 @@ describe('voxelize', () => {
     expect(ms).toBeLessThan(1000)
     expect(rel(solidCells(g) * g.cell ** 3, massProperties(cyl, 1).volume)).toBeLessThan(0.02)
   })
+
+  // the column buffers and used-list belong to the grid, not to a part: scanning the same geometry
+  // twice must leave exactly the later part behind, with no crossings left over from the first pass
+  test('reused column buffers leave exactly the later part', () => {
+    const cube = box([0, 0, 0], [12, 8, 6])
+    const once = voxelize([{ positions: cube }], { cell: 0.5 })
+    const twice = voxelize([{ positions: cube }, { positions: cube }], { cell: 0.5 })
+    expect([twice.nx, twice.ny, twice.nz]).toEqual([once.nx, once.ny, once.nz])
+    const count = (l: Int16Array, p: number) => l.reduce((n, x) => n + +(x === p), 0)
+    expect(count(twice.label, 0)).toBe(0)
+    expect(count(twice.label, 1)).toBe(count(once.label, 0))
+  })
 })
 
 // --- thermal -------------------------------------------------------------------

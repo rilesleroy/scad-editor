@@ -59,6 +59,13 @@ describe('project.json', () => {
     expect(parseProject('chair_macropad/project.json', '{"models": ["case"]}', files, dirs).models).toEqual(['chair_macropad/case'])
     const noEntry = ['chair_macropad/project.json', 'chair_macropad/keycaps.scad', 'chair_macropad/knob.scad', 'chair_macropad/case/case.scad']
     expect(parseProject('chair_macropad/project.json', '{}', noEntry, dirs).models).toEqual(['chair_macropad/case'])
+    // a model list that resolves to nothing still leaves the project folder's own entry visible, with the warning
+    const warns: string[] = []
+    const p = parseProject('chair_macropad/project.json', '{"models": ["gone"]}', files, dirs, w => warns.push(w))
+    expect(p.models).toEqual(['chair_macropad'])
+    expect(warns).toEqual(['models: "gone" is not a folder'])
+    // even an explicit empty list falls back: a project never renders with a model list while its files exist
+    expect(parseProject('chair_macropad/project.json', '{"models": []}', files, dirs).models).toEqual(['chair_macropad'])
   })
 
   test('electronics: project-root-relative files; a bad path warns, is dropped, and the project stays', () => {

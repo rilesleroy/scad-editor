@@ -9,15 +9,20 @@ const st = vi.hoisted(() => ({
   boards: new Map<string, string>(),
   schematics: new Map<string, string>(),
   evalNow: null as null | (() => Promise<unknown>),
+  // the agent's write journal, like store.ts: open while a run records what it wrote
+  journal: { open: false, wrote: [] as string[] },
 }))
 vi.mock('../src/ui/store', () => ({
   isModel: (p: string | null | undefined) => !!p && /\.scad$/i.test(p),
   active: st.active, result: st.result, fileText: (p: string) => st.files.get(p),
   boards: st.boards, schematics: st.schematics, dirty: { value: false }, open: () => {},
+  project: { value: null },
   files: { get value() { return [...st.files.keys(), ...st.boards.keys(), ...st.schematics.keys()].sort() } },
   scopedFiles: { get value() { return [...st.files.keys(), ...st.boards.keys(), ...st.schematics.keys()].sort() } },
-  applyFile: async (p: string, next: string) => { st.files.set(p, next) },
-  beginJournal: () => {}, endJournal: () => new Map(), revert: async () => {}, holdFileEvents: () => () => {},
+  applyFile: async (p: string, next: string) => { st.files.set(p, next); if (st.journal.open) st.journal.wrote.push(p) },
+  beginJournal: () => { st.journal.open = true; st.journal.wrote = [] },
+  endJournal: () => { st.journal.open = false; return new Map(st.journal.wrote.map(p => [p, null])) },
+  revert: async () => {}, holdFileEvents: () => () => {},
   evalNow: () => st.evalNow?.() ?? Promise.resolve(st.result.value),
 }))
 vi.mock('../src/agent/prompt', () => ({ systemPrompt: () => 'SYS', ideContext: () => '' }))
@@ -25,8 +30,8 @@ vi.mock('../src/agent/llm', async orig => ({ ...(await orig<object>()), callMode
 vi.mock('@elevenlabs/client', () => ({ Conversation: { startSession: vi.fn() } }))
 
 import { Conversation } from '@elevenlabs/client'
-import { callModel, EDIT } from '../src/agent/llm'
-import { chatId, deleteChat, loadChat, messages, running, send, stop } from '../src/agent/chat'
+import { callModel, EDIT, type AssistantMsg } from '../src/agent/llm'
+import { chatId, chats, deleteChat, isRisky, lastEdit, loadChat, messages, newChat, proposal, running, send, stop } from '../src/agent/chat'
 import { report, resetReports, runTool } from '../src/agent/tools'
 import { plan, refreshVoiceContext, startVoice, stopVoice, transcript, voiceError, voiceStatus } from '../src/agent/voice'
 
@@ -53,6 +58,15 @@ beforeEach(() => {
   })
   st.files.set('a.scad', 'cube(10);')
   st.result.value = evalResult(5)
+  st.evalNow = null
+  st.journal.open = false
+  st.journal.wrote = []
+  vi.mocked(callModel).mockReset()
+  messages.value = []
+  chats.value = []
+  chatId.value = null
+  lastEdit.value = null
+  running.value = false
 })
 afterEach(async () => {
   await stopVoice(false)
@@ -179,15 +193,138 @@ describe('tool output limits', () => {
     route = () => json([])
     const ev = deferred<unknown>()
     st.evalNow = () => ev.promise
-    vi.mocked(callModel).mockResolvedValueOnce({ role: 'assistant', text: '', calls: [{ id: 'c', name: EDIT, input: { command: 'create', path: 'a.scad', file_text: 'cube(2);' } }], stop: 'tool_use', model: 'm' })
+    // a single small in-place edit: a quick fix, so it runs without the proposal gate
+    vi.mocked(callModel).mockResolvedValueOnce({ role: 'assistant', text: '', calls: [{ id: 'c', name: EDIT, input: { command: 'str_replace', path: 'a.scad', old_str: 'cube(10);', new_str: 'cube(11);' } }], stop: 'tool_use', model: 'm' })
     const sent = send('edit it')
-    await new Promise(res => setTimeout(res, 0))
+    await vi.waitFor(() => expect(st.files.get('a.scad')).toBe('cube(11);'))
+    stop()
+    ev.resolve(r) // the edit finishes after the stop; its report never reached the agent
+    await sent
+    // the stop cleared the dedupe state, so the next report is full again
+    expect(report(r, true)).toContain('check ✓ one body')
+  })
+
+  test('a tool still in flight when stopped keeps its late write in the journal', async () => {
+    const ev = deferred<unknown>()
+    st.evalNow = () => ev.promise
+    vi.mocked(callModel).mockResolvedValueOnce({ role: 'assistant', text: '', calls: [{ id: 'c', name: EDIT, input: { command: 'str_replace', path: 'a.scad', old_str: 'cube(10);', new_str: 'cube(20);' } }], stop: 'tool_use', model: 'm' })
+    const sent = send('edit it')
+    await vi.waitFor(() => expect(st.files.get('a.scad')).toBe('cube(20);'))
+    stop()
+    let done = false
+    void sent.then(() => { done = true })
+    await new Promise(res => setTimeout(res, 10))
+    // the run is no longer running, but it still holds the journal open for the stopped tool
+    expect(running.value).toBe(false)
+    expect(done).toBe(false)
+    expect(st.journal.open).toBe(true)
+    ev.resolve(evalResult(1))
+    await sent
+    expect(st.journal.open).toBe(false)
+    expect([...(lastEdit.value ?? new Map<string, string | null>()).keys()]).toEqual(['a.scad'])
+  })
+})
+
+describe('risky changes', () => {
+  let seq = 0
+  const call = (name: string, input: Record<string, unknown>) => ({ id: `c${++seq}`, name, input })
+
+  test('a read-only batch of views is a quick fix', () => {
+    expect(isRisky([
+      call(EDIT, { command: 'view', path: 'a.scad' }),
+      call(EDIT, { command: 'view', path: 'b.scad' }),
+      call(EDIT, { command: 'view', path: 'chair/seat.scad' }),
+    ])).toEqual({ risky: false, summary: 'quick fix' })
+    expect(isRisky([])).toEqual({ risky: false, summary: 'quick fix' })
+  })
+
+  test('views do not count as files; two edited files, a create and a big edit are risky', () => {
+    const view = call(EDIT, { command: 'view', path: 'b.scad' })
+    expect(isRisky([view, call(EDIT, { command: 'str_replace', path: 'a.scad', old_str: 'x', new_str: 'y' })]).risky).toBe(false)
+    expect(isRisky([
+      call(EDIT, { command: 'str_replace', path: 'a.scad', old_str: 'x', new_str: 'y' }),
+      view,
+      call(EDIT, { command: 'insert', path: 'c.scad', insert_line: 0, insert_text: 'z' }),
+    ])).toEqual({ risky: true, summary: 'Proposed change: 2 files' })
+    expect(isRisky([call(EDIT, { command: 'create', path: 'n.scad', file_text: 'cube(1);' })])).toEqual({ risky: true, summary: 'Proposed change: 1 file create' })
+    expect(isRisky([call(EDIT, { command: 'insert', path: 'a.scad', insert_line: 1, insert_text: 'y'.repeat(501) })]).summary).toBe('Proposed change: a >500 char edit')
+  })
+
+  test('delegate is risky and says how many agents it spawns', () => {
+    expect(isRisky([call('delegate', { task: 'split it', agents: 3 })])).toEqual({ risky: true, summary: 'Proposed change: delegate to 3 agents' })
+    expect(isRisky([call('delegate', { task: 'split it' })])).toEqual({ risky: true, summary: 'Proposed change: delegate to 2 agents' })
+    expect(isRisky([call('delegate', { task: 'x', agents: 99 })]).summary).toBe('Proposed change: delegate to 6 agents')
+  })
+})
+
+describe('proposal gate', () => {
+  const create: AssistantMsg = { role: 'assistant', text: '', calls: [{ id: 'c', name: EDIT, input: { command: 'create', path: 'new.scad', file_text: 'cube(1);' } }], stop: 'tool_use', model: 'm' }
+
+  test('pressing stop answers the model with a stop, not a decline', async () => {
+    vi.mocked(callModel).mockResolvedValueOnce(create)
+    const sent = send('make it')
+    await vi.waitFor(() => expect(proposal.value?.summary).toBe('Proposed change: 1 file create'))
     stop()
     await sent
-    ev.resolve(r) // the edit finishes after the stop; its report never reached the agent
-    await new Promise(res => setTimeout(res, 0))
-    st.evalNow = null
-    expect(report(r, true)).toContain('check ✓ one body')
+    const tool = messages.value.find(m => m.role === 'tool')
+    expect(tool?.role === 'tool' && tool.results[0].text).toBe('not applied: the user pressed stop')
+    expect(st.files.has('new.scad')).toBe(false) // nothing was written
+    expect(proposal.value).toBeNull()
+  })
+
+  test('a proposal nobody answers times out as declined', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.mocked(callModel).mockResolvedValueOnce(create)
+        .mockResolvedValueOnce({ role: 'assistant', text: 'ok', calls: [], stop: 'end_turn', model: 'm' })
+      const sent = send('make it')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(proposal.value).not.toBeNull()
+      await vi.advanceTimersByTimeAsync(5 * 60_000)
+      await sent
+      expect(proposal.value).toBeNull()
+      const tool = messages.value.find(m => m.role === 'tool')
+      expect(tool?.role === 'tool' && tool.results[0].text).toBe('not applied: you declined this change')
+      expect(st.files.has('new.scad')).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('starting a new chat resolves a proposal left pending', async () => {
+    vi.mocked(callModel).mockResolvedValue({ role: 'assistant', text: 'ok', calls: [], stop: 'end_turn', model: 'm' })
+    vi.mocked(callModel).mockResolvedValueOnce(create)
+    const sent = send('make it')
+    await vi.waitFor(() => expect(proposal.value).not.toBeNull())
+    running.value = false // as if the run's teardown had already happened: the gate must still not hang
+    newChat()
+    expect(proposal.value).toBeNull()
+    await sent // the waiting run was released, and it did not write
+    expect(st.files.has('new.scad')).toBe(false)
+  })
+})
+
+describe('chat persistence', () => {
+  test('images stay in memory but are not saved, and the list updates without a re-list', async () => {
+    messages.value = [{ role: 'tool', results: [{ id: 'r', name: 'render', text: 'views: iso', image: 'data:image/png;base64,AAAA' }] }]
+    vi.mocked(callModel).mockResolvedValue({ role: 'assistant', text: 'ok', calls: [], stop: 'end_turn', model: 'm' })
+    const bodies: any[] = []
+    route = (_url, init) => {
+      if (init?.method === 'PUT') bodies.push(JSON.parse(String(init.body)))
+      return json({})
+    }
+    await send('hi')
+    await vi.waitFor(() => expect(bodies.length).toBe(2)) // the user message, then the reply
+    const saved = bodies.at(-1).messages.find((m: any) => m.role === 'tool').results[0]
+    expect(saved.text).toBe('views: iso')
+    expect(saved.image).toBeUndefined()
+    // the session still has the image for the UI and the next turn
+    const inMemory = messages.value.find(m => m.role === 'tool')
+    expect(inMemory?.role === 'tool' && inMemory.results[0].image).toBe('data:image/png;base64,AAAA')
+    await vi.waitFor(() => expect(chats.value).toHaveLength(1))
+    expect(chats.value[0].id).toBe(chatId.value)
+    expect(chats.value[0].title).toBe('hi')
+    expect(fetches.filter(f => f.startsWith('GET /api/chats'))).toEqual([])
   })
 })
 

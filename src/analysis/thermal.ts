@@ -14,6 +14,10 @@ export type HeatSource = ({ part: number } | { box: [Vec3, Vec3] }) & { watts: n
 // cm-scale sealed cavities come out 2-5x too insulating (pessimistic: hotter). Upgrade: k = AIR_K + 4εσT³·L per cavity.
 const AIR_K = 0.026
 
+/** h = 0 with a body that has no face to ambient or to a fixed part: its temperature is undetermined
+ *  (and its stencil row is all zeros). coarseSpace and the stencil both raise this. */
+const NO_PATH = 'a body has no path to ambient or to a fixed part (h = 0?)'
+
 export type ThermalSettings = {
   materials: string[]          // material id per part (grid label), see MATERIALS
   outside?: Uint8Array         // exterior(grid), when the caller already has it (one flood fill per job)
@@ -111,11 +115,14 @@ export async function solveThermal(g: Grid, s: ThermalSettings): Promise<Thermal
   const part = new Int16Array(n)
   const D = new Float64Array(n), b = new Float64Array(n), leak = new Float64Array(n)
   const nbr = new Int32Array(3 * n).fill(-1), G = new Float64Array(3 * n)
+  // free voxel indexes per part, bucketed in the one stencil pass: a { part } source spreads over them
+  const cellsOf: number[][] = Array.from({ length: np }, () => [])
   forEachCell(g, (gi, i, j, k) => {
     const c = idx[gi]
     if (c < 0) return
     const L = label[gi]
     part[c] = L
+    if (L < np) cellsOf[L].push(c)
     for (let d = 0; d < 6; d++) {
       const q = nbrOf(gi, i, j, k, d)
       const M = q < 0 ? -1 : label[q]
@@ -125,18 +132,22 @@ export async function solveThermal(g: Grid, s: ThermalSettings): Promise<Thermal
       if (idx[q] < 0) { b[c] += gf * fixedRise[M]; leak[c] += gf } // fixed neighbour
       else if (d & 1) { nbr[3 * c + (d >> 1)] = idx[q]; G[3 * c + (d >> 1)] = gf }
     }
+    // a voxel whose every face is outside air at h = 0 has a zero diagonal: 1/D is ∞ and the field
+    // goes NaN. Bodies of 8+ voxels are caught by coarseSpace's Cholesky, smaller ones only here.
+    if (!(D[c] > 0)) throw new Error(NO_PATH)
   })
 
   let power = 0
   for (const src of s.sources ?? []) {
-    const hit: number[] = []
+    let hit: number[]
     if ('part' in src) {
       checkPart(src.part, 'source')
       if (!Number.isNaN(fixedRise[src.part])) throw new Error(`source on fixed part ${src.part}`)
-      for (let c = 0; c < n; c++) if (part[c] === src.part) hit.push(c)
-    } else for (const gi of boxCells(g, src.box, q => idx[q] >= 0 && label[q] !== AIR)) hit.push(idx[gi])
+      hit = cellsOf[src.part]
+    } else hit = boxCells(g, src.box, q => idx[q] >= 0 && label[q] !== AIR).map(q => idx[q])
     if (!hit.length) throw new Error(`heat source ${src.name ?? JSON.stringify('part' in src ? { part: src.part } : { box: src.box })} covers no solid voxels: thinner than a voxel, or inside a later part?`)
-    for (const c of hit) b[c] += src.watts / hit.length
+    const each = src.watts / hit.length
+    for (const c of hit) b[c] += each
     power += src.watts
   }
 
@@ -275,7 +286,7 @@ function coarseSpace(n: number, part: Int16Array, nbr: Int32Array, G: Float64Arr
   for (let j = 0; j < m; j++) {
     let dj = E[j * m + j]
     for (let k = 0; k < j; k++) dj -= E[j * m + k] ** 2
-    if (!(dj > 0)) throw new Error('a body has no path to ambient or to a fixed part (h = 0?)')
+    if (!(dj > 0)) throw new Error(NO_PATH)
     dj = Math.sqrt(dj)
     E[j * m + j] = dj
     for (let i = j + 1; i < m; i++) {

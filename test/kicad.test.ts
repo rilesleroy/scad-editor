@@ -329,3 +329,25 @@ test('pad and via flags the checks use: castellated, rect_delta, remove_unused_l
   expect(p3.removeUnused).toBeUndefined()
   expect(b.vias[0].removeUnused).toBe(true)
 })
+
+test('a board-scale point list (130k points) does not hit the call-argument limit', () => {
+  // Math.min(...pts) / push(...pts) throw a RangeError from ~125k arguments on
+  const ring = (r: number, n: number, cx = 0, cy = 0) => Array.from({ length: n }, (_, i) => {
+    const a = (2 * Math.PI * i) / n
+    return `(xy ${(cx + r * Math.cos(a)).toFixed(4)} ${(cy + r * Math.sin(a)).toFixed(4)})`
+  }).join(' ')
+  const n = 130_000
+  const b = parseBoard(`(kicad_pcb (version 20211014) (generator pcbnew)
+    (general (thickness 1.6))
+    (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+    (net 0 "")
+    (gr_poly (pts ${ring(50, n)}) (stroke (width 0) (type solid)) (layer "Edge.Cuts"))
+    (footprint "Big:Yard" (layer "F.Cu") (at 0 0) (property "Reference" "U9")
+      (fp_poly (pts ${ring(5, n, 20, 20)}) (stroke (width 0) (type solid)) (layer "F.CrtYd")))`)
+  expect(b.outline.points).toHaveLength(n) // the outline, spliced one point at a time
+  expect(b.size[0]).toBeCloseTo(100, 2)
+  expect(b.size[1]).toBeCloseTo(100, 2)
+  const u9 = b.components.find(c => c.ref === 'U9')!
+  expect(u9.size[0]).toBeCloseTo(10, 2) // the courtyard's own box
+  expect(u9.size[1]).toBeCloseTo(10, 2)
+})

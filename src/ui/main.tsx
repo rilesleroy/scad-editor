@@ -13,12 +13,12 @@ import { Agent, KeysDialog, keysOpen } from './chat'
 import { startCall } from './voice'
 import { rank } from './fuzzy'
 import {
-  active, autosave, busy, clearPreview, conflict, createFile, createFolder, dirty, dirs, disk, duplicate, editor, exportProjectZip, files, flash,
+  active, autosave, bodies, busy, clearPreview, conflict, createFile, createFolder, dirty, dirs, disk, duplicate, editor, exportProjectZip, files, flash,
   catalog, highlight, instancesAt, loadProject, partInstances, meshFor, move, open, preview, previewStl, project, projectLibs, projectTree, refreshTree, remove, result, save, scheduleEval,
   scheduleSave, setAutosave, setIncludedParam, shown, takeDisk, text, toast, view, TEXT_FILE, isModel, fileText,
   activeProject, declaredParts, manifestErrors, partsByModel, projects, scopedDirs, scopedFiles, setActiveProject,
 } from './store'
-import { declaredStlPath, isManifest, type ModelGroup, type Project } from './manifest'
+import { declaredStlPath, isManifest, projectOf, type ModelGroup, type Project } from './manifest'
 import { LOOKS, OVERLAYS, Viewport, type ColorMode, type Display, type Gizmo, type Look, type Measure, type Navigation, type Overlays, type Pose, type Section, type View } from './viewport'
 import { openEnclosure, showBoard, showSchematic } from '../electronics/state'
 import { spiceCommentTokens, spiceLanguage } from '../electronics/spice-mode'
@@ -111,6 +111,8 @@ function showFile(f: string) {
   if (ext === 'kicad_pcb') return showBoard(f)
   if (ext === 'kicad_sch') return showSchematic(f)
   if (isManifest(f)) return flash(manifestNote(f))
+  // .jpg, .md, .csv, .py … don't open in the editor (an empty buffer would autosave over them)
+  if (!TEXT_FILE.test(f)) return flash(`${f}: not a text file`)
   clearPreview()
   void open(f)
 }
@@ -191,7 +193,7 @@ function TopBar() {
       <label class="check-label" title="save automatically a moment after you stop typing, and when switching files">
         <input type="checkbox" checked={autosave.value} onChange={e => setAutosave((e.target as HTMLInputElement).checked)} /> autosave
       </label>
-      <button disabled={!result.value?.ok} title="download the project as a zip (all source files, print-pose STLs, BOM, shopping list)"
+      <button disabled={isModel(active.value) && !result.value?.ok} title="download the project as a zip (all source files, print-pose STLs, BOM, shopping list)"
         onClick={act(async () => { track('export:zip'); const z = await exportProjectZip(); flash(`downloaded ${z}`) })}>Export Project Zip</button>
       <span class="grow" />
       <ThemePicker />
@@ -380,7 +382,7 @@ function Palette({ mode, close }: { mode: 'files' | 'commands'; close: () => voi
     const all = scopedFiles.value
     const pool = q ? all : [...recent.value.filter(f => all.includes(f)), ...all.filter(f => !recent.value.includes(f))]
     return (q ? rank(q, pool) : pool).map(f => ({ label: f, hint: recent.value.includes(f) && !q ? 'recent' : '', run: () => showFile(f) }))
-  }, [q, mode])
+  }, [q, mode, scopedFiles.value, recent.value])
   const hits = items.slice(0, 60)
   // back to where the palette was opened (a 3D view keeps its keys); the editor otherwise
   const done = () => { close(); const f = paletteFrom.focus as HTMLElement | null; if (f?.isConnected && f !== document.body) f.focus({ preventScroll: true }); else editor.focus() }
@@ -559,12 +561,17 @@ function FileList() {
 function ProjectFiles({ project: p }: { project: Project }) {
   const tree = projectTree.value
   const libs = projectLibs.value
-  const scope = new Set(scopedFiles.value)
-  const other = files.value.filter(f => !scope.has(f))
+  const scoped = scopedFiles.value
   const name = p.name || p.dir
+  // what the tree already lists: any other scoped file (project root, a model's subfolder …) needs a row too
+  const listed = new Set([...tree.flatMap(g => g.groups.flatMap(f => f.files)), ...libs.flatMap(l => l.files)])
+  const rest = scoped.filter(f => !listed.has(f))
+  // clicking a file of another project switches to that project, so only offer files no project owns
+  // (and that the tree above doesn't already list: a project.json electronics override can sit outside it)
+  const other = files.value.filter(f => !projectOf(f, projects.value) && !listed.has(f))
   return (
     <>
-      <div class="project-head tree-row" title={p.dir}>
+      <div class="project-head tree-row" title={p.dir} {...dropTarget(p.dir)}>
         <span class="grow">{name}</span>
         {name !== p.dir && <span class="dim">{p.dir}</span>}
       </div>
@@ -573,12 +580,15 @@ function ProjectFiles({ project: p }: { project: Project }) {
       <ProjectSection label="Libraries" hint="shared library folders of this project" count={libs.length}>
         {libs.map(l => (
           <div key={l.dir}>
-            <div class="group-head" title={l.dir}>{l.label}</div>
+            <div class="group-head dir" title={l.dir} {...dropTarget(l.dir)}>{l.label}</div>
             {l.files.map(f => <FileNode key={f} file={f} depth={2} />)}
           </div>
         ))}
       </ProjectSection>
-      <ProjectSection label="Other files" hint="files outside this project" count={other.length}>
+      <ProjectSection label="Not in a model folder" hint="project files outside its model and library folders" count={rest.length}>
+        {rest.map(f => <FileNode key={f} file={f} depth={1} label={f} />)}
+      </ProjectSection>
+      <ProjectSection label="Not in a project" hint="files that belong to no project (shared libraries, scratch files)" count={other.length}>
         {other.map(f => <FileNode key={f} file={f} depth={1} label={f} />)}
       </ProjectSection>
     </>
@@ -604,14 +614,14 @@ function ProjectModel({ group }: { group: ModelGroup }) {
   const count = group.groups.reduce((n, g) => n + g.files.length, 0)
   return (
     <details class="project-node" open>
-      <summary class="tree-row" title={group.dir}>
+      <summary class="tree-row dir" title={group.dir} {...dropTarget(group.dir)}>
         <span class="disclose" aria-hidden="true">▸</span>
         <span class="grow">{group.label}/</span>
         <span class="dim">{count}</span>
       </summary>
       {group.groups.map(g => (
         <div key={g.key}>
-          {g.key !== 'model' && <div class="group-head" title={g.label}>{g.label}</div>}
+          {g.key !== 'model' && <div class="group-head dir" title={g.label} {...dropTarget(group.dir)}>{g.label}</div>}
           {g.files.map(f => <FileNode key={f} file={f} depth={1} />)}
         </div>
       ))}
@@ -619,19 +629,27 @@ function ProjectModel({ group }: { group: ModelGroup }) {
   )
 }
 
-/** A file row: click (or Enter/Space) opens it; the open one is highlighted. */
+/** A file row: click (or Enter/Space) opens it; the open one is highlighted, and it can be dragged
+ *  onto a folder head to move it. */
 function FileNode({ file, depth, label = baseName(file) }: { file: string; depth: number; label?: string }) {
   const on = file === (preview.value?.path ?? active.value)
   const lower = file.toLowerCase()
   const stl = lower.endsWith('.stl')
-  const kicad = /\.kicad_(pcb|sch)$/.test(lower)
+  const board = lower.endsWith('.kicad_pcb')
+  const kicad = board || lower.endsWith('.kicad_sch')
   const manifest = isManifest(file)
   return (
     <div class={`file-row tree-row ${on ? 'on' : ''} ${stl ? 'stl' : ''} ${kicad || manifest ? 'kicad' : ''}`}
       style={{ paddingLeft: 18 + depth * 12 }}
       onClick={() => showFile(file)} title={stl ? `${file} (click to preview)` : kicad ? `${file} (KiCad, read-only: click to view)` : manifest ? `${file} (manifest: edit it in a text editor)` : file}
-      {...pressable(() => showFile(file))}>
+      {...draggable(file)} {...pressable(() => showFile(file))}>
       <span class="grow">{label}</span>
+      <span class="row-actions" onClick={e => e.stopPropagation()}>
+        {board && <button title="open or make an enclosure model for this board" onClick={act(() => openEnclosure(file))}>⧈</button>}
+        {TEXT_FILE.test(file) && <button title="duplicate" onClick={() => dup(file)}>⧉</button>}
+        <button title="rename / move" onClick={() => rename(file)}>✎</button>
+        <button title="delete" onClick={() => del(file, false)}>✕</button>
+      </span>
     </div>
   )
 }
@@ -958,7 +976,7 @@ function ViewPane({ id }: { id: string }) {
   }, [id])
   const file = active.value
   // another file: refit, and drop this view's local view (its part names belong to the old file)
-  useEffect(() => { vp?.refit(); if (viewState(id).peek().isolated) patchView(id, { isolated: null }) }, [file, vp])
+  useEffect(() => { vp?.refit(); if (viewState(id).peek().isolated) patchView(id, { isolated: null }) }, [file])
   const s = shown.value
   useEffect(() => { vp?.setResult(s?.result ?? null) }, [s, vp])
   const st = viewState(id).value
@@ -1597,7 +1615,7 @@ function PartsPanel() {
               <td class="mono">{p.name}{p.count > 1 && <span class="dim"> ×{p.count}</span>}</td>
               <td>{fmtBox(p.bbox)}</td>
               <td>{(p.volume / 1000).toFixed(2)} cm³</td>
-              <td class={p.bodies > 1 ? 'bad' : ''}>{p.bodies}</td>
+              <td class={(bodies.value[p.name] ?? 0) > 1 ? 'bad' : ''}>{bodies.value[p.name] ?? '—'}</td>
               <td class="dim">{p.kind}</td>
             </tr>
           ))}

@@ -247,9 +247,10 @@ export const THEMES: Theme[] = [
 export const theme = signal<Theme>(THEMES.find(t => t.id === loadLS('scad.theme', location.pathname.startsWith('/editor') ? 'aquatic' : 'midnight')) ?? THEMES[0])
 export const motion = signal<Motion>(loadLS('scad.motion', 'auto') as Motion)
 
-const reducedOS = () => matchMedia('(prefers-reduced-motion: reduce)').matches
+// cache the query: pointermove calls motionLevel() constantly, and matchMedia is not free
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
 /** The motion level actually in effect. */
-export const motionLevel = () => (motion.value === 'auto' ? (reducedOS() ? 'reduced' : 'full') : motion.value)
+export const motionLevel = () => (motion.value === 'auto' ? (reducedMotion.matches ? 'reduced' : 'full') : motion.value)
 
 function apply(t: Theme) {
   const root = document.documentElement
@@ -262,14 +263,20 @@ function apply(t: Theme) {
 
 // Liquid Glass catches the light where the pointer is: themes.css paints a specular highlight
 // at (--gx, --gy) across every glass surface. One update per frame, only while it shows.
-let gx = 0, gy = 0, frame = 0
+// The variables live on #app (all glass surfaces are inside it), and an unchanged rounded position
+// is not written again.
+const app = document.getElementById('app') ?? document.documentElement
+let gx = 0, gy = 0, frame = 0, lastX = NaN, lastY = NaN
 addEventListener('pointermove', (e: PointerEvent) => {
   gx = e.clientX; gy = e.clientY
   if (frame || theme.value.fx !== 'glass' || motionLevel() !== 'full') return
   frame = requestAnimationFrame(() => {
     frame = 0
-    document.documentElement.style.setProperty('--gx', `${gx}px`)
-    document.documentElement.style.setProperty('--gy', `${gy}px`)
+    const x = Math.round(gx), y = Math.round(gy)
+    if (x === lastX && y === lastY) return
+    lastX = x; lastY = y
+    app.style.setProperty('--gx', `${x}px`)
+    app.style.setProperty('--gy', `${y}px`)
   })
 }, { passive: true })
 
@@ -309,4 +316,4 @@ export function setMotion(m: Motion) {
 
 apply(theme.value)
 applyMotion()
-matchMedia('(prefers-reduced-motion: reduce)').addEventListener('change', applyMotion)
+reducedMotion.addEventListener('change', applyMotion)

@@ -39,6 +39,10 @@ const pick = (rec: Record<string, number>, prefix: string): [string, number][] =
 
 // --- usage ----------------------------------------------------------------------------------
 
+/** One bar per day; "all" stops at this many and states the span it covers. */
+const MAX_BARS = 90
+const dayNo = (key: string) => { const [y, m, d] = key.split('-').map(Number); return Date.UTC(y, m - 1, d) / 864e5 }
+
 export function UsageArea() {
   const [range, setRange] = useState(7)
   void usage.value // redraw as tracking updates
@@ -51,14 +55,25 @@ export function UsageArea() {
   const used = new Set(Object.keys(t.time).filter(k => k.startsWith('area:')).map(k => k.slice(5)))
   const never = Object.keys(LABELS).filter(k => !used.has(k) && !['usage', 'performance', 'spend', 'server'].includes(k))
   const daily = useMemo(() => {
-    const out: [string, number][] = []
-    for (let i = (range || 30) - 1; i >= 0; i--) {
+    const u = usage.value
+    const today = ago(0)
+    const keys = Object.keys(u).filter(k => k <= today).sort()
+    // "all" starts at the first day with usage, like the stat cards; a ranged view is exact
+    const all = keys.length ? dayNo(today) - dayNo(keys[0]) + 1 : 0
+    const n = range || Math.min(MAX_BARS, all)
+    const bars: [string, number][] = []
+    for (let i = n - 1; i >= 0; i--) {
       const key = ago(i)
-      out.push([key.slice(5), usage.value[key]?.time['active'] ?? 0])
+      bars.push([key, u[key]?.time['active'] ?? 0]) // full date: MM-DD alone repeats across years
     }
-    return out
+    return { bars, all, from: bars[0]?.[0] ?? '', to: bars[bars.length - 1]?.[0] ?? '' }
   }, [range, usage.value])
-  const peak = Math.max(1, ...daily.map(([, v]) => v))
+  const peak = Math.max(1, ...daily.bars.map(([, v]) => v))
+  // the chart's caption: how many days it shows, and which
+  const span = !daily.bars.length ? 'Nothing recorded yet'
+    : `${range
+      ? `Last ${range} ${range === 1 ? 'day' : 'days'}`
+      : daily.all > daily.bars.length ? `Last ${daily.bars.length} of ${daily.all} recorded days` : `All ${daily.bars.length} recorded ${daily.bars.length === 1 ? 'day' : 'days'}`}: ${daily.from} – ${daily.to}`
   const topArea = [...areas].sort((a, b) => b[1] - a[1])[0]
   return (
     <div class="insights">
@@ -78,9 +93,10 @@ export function UsageArea() {
         {topArea && <div class="stat"><b>{topArea[0]}</b><span>{Math.round((topArea[1] / (active || 1)) * 100)} % of your time</span></div>}
         <div class="stat"><b>{Object.values(t.actions).reduce((a, b) => a + b, 0)}</b><span>actions</span></div>
       </div>
-      <div class="daily" aria-label="active time per day">
-        {daily.map(([d, v]) => <i key={d} title={`${d}: ${fmtTime(v)}`} style={{ height: `${Math.max(2, (v / peak) * 100)}%` }} />)}
+      <div class="daily" aria-label={`active time per day, ${daily.from} to ${daily.to}`}>
+        {daily.bars.map(([d, v]) => <i key={d} title={`${d}: ${fmtTime(v)}`} style={{ height: `${Math.max(2, (v / peak) * 100)}%` }} />)}
       </div>
+      <p class="dim small">{span}</p>
       <div class="insight-grid">
         <section><h4>Areas</h4><Bars data={areas} /></section>
         <section><h4>Workspaces</h4><Bars data={workspaces} /></section>

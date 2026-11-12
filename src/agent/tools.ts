@@ -8,7 +8,8 @@ import { boardRules, bom, connectivity, DEFAULT_RULES, drc, traceCapacity, type 
 import { erc, netlist, parseSchematic } from '../electronics/schematic'
 import { simulate, type SimResult } from '../electronics/sim'
 import { parseNetlist, type Problem } from '../electronics/spice'
-import { active, applyFile, boards, CATALOG, dirty, disk, evalNow, exportProjectZip, fileText, files, isModel, open, readFile, result, schematics, scopedFiles, shown, view } from '../ui/store'
+import { active, applyFile, boards, CATALOG, dirty, disk, evalNow, exportProjectZip, fileText, files, isModel, open, project, readFile, result, schematics, scopedFiles, shown, view } from '../ui/store'
+import { inScope } from '../ui/manifest'
 import { bomText, parseCatalog, partsBom } from '../analysis/bom'
 
 import { EDIT, type ToolSpec } from './llm'
@@ -196,8 +197,12 @@ function lineOf(span: Span) {
 }
 const where = (s: Span | null) => (!s ? '' : s.file === active.value ? `L${lineOf(s)}` : `${s.file}:${lineOf(s)}`)
 
-/** Per file, every line of the last report the chat agent got, so the next one can leave out what it already knows. */
+/** Per owner ('' = the main agent, else a sub-agent id) and per file, every line of the last report it got. */
 const lastSent = new Map<string, Set<string>>()
+/** Whose reports are deduped right now: null = the chat agent itself; harness.ts sets each sub-agent's id. */
+let reportOwner: string | null = null
+/** Point the dedupe state at an owner (a sub-agent), or back at the main agent with null. */
+export const setReportOwner = (id: string | null) => { reportOwner = id }
 /** A new or reloaded conversation hasn't seen any report. */
 export const resetReports = () => lastSent.clear()
 
@@ -221,8 +226,10 @@ export function report(r: EvalResult | null, changesOnly = false): string {
   const passing = r.checks.filter(c => c.pass).map(c => `check ✓ ${c.label}${c.detail ? ` (${c.detail})` : ''}`)
   const echo = r.echo.slice(0, 20).map(e => (e.length > 500 ? `${e.slice(0, 500)}…` : e))
   const all = [...head, ...parts, ...failing, ...passing, ...echo]
-  const seen = changesOnly && active.value ? lastSent.get(active.value) : undefined
-  if (changesOnly && active.value) lastSent.set(active.value, new Set(all))
+  // one owner's report never hides lines from another's: the main agent and each sub-agent dedupe separately
+  const key = `${active.value}|${reportOwner ?? ''}`
+  const seen = changesOnly && active.value ? lastSent.get(key) : undefined
+  if (changesOnly && active.value) lastSent.set(key, new Set(all))
   if (!seen) return all.join('\n')
   const fresh = (lines: string[]) => lines.filter(l => !seen.has(l))
   const [p, c, e] = [fresh(parts), fresh(passing), fresh(echo)]
@@ -293,6 +300,9 @@ async function edit(input: Record<string, any>): Promise<ToolOutput> {
     return { text: `${text.slice(0, VIEW_MAX)}\n… cut at ${VIEW_MAX} characters, in line ${at} of ${lines.length}; use view_range to see more` }
   }
   if (!isModel(path) && !NETLIST.test(path)) return { text: 'only .scad models and .cir/.sp netlists can be written', isError: true }
+  // Writes stay inside the active project (its folder, model folders and libraries); reads may reach anywhere.
+  const p = project.value
+  if (p && !inScope(path, p)) return { text: `refused: ${path || '(no path)'} is outside the active project`, isError: true }
   let next: string
   let span: { span: Span; text: string } | undefined
   if (cmd === 'create') {

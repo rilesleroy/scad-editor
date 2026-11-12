@@ -284,6 +284,32 @@ function inside(p: Vec2, a: Vec2, b: Vec2) {
   return t > 0 && t < 1 && Math.abs((p[0] - a[0]) * dy - (p[1] - a[1]) * dx) / Math.sqrt(l2) < 1e-3
 }
 
+type Seg = { a: Vec2; b: Vec2; /** index into Schematic.wires */ w: number }
+
+/** Wire segments bucketed by bounding box in a uniform grid (cell ≈ the median segment), so a point
+ *  only tests the segment in its own cell and the eight around it — not every segment on the sheet. */
+function segmentIndex(segs: Seg[]) {
+  const ext = segs.map(s => Math.max(Math.abs(s.b[0] - s.a[0]), Math.abs(s.b[1] - s.a[1]))).sort((a, b) => a - b)
+  const cell = Math.max(0.5, ext[ext.length >> 1] ?? 1)
+  const key = (x: number, y: number) => x * 1048576 + y
+  const cells = new Map<number, number[]>(), large: number[] = []
+  segs.forEach((s, i) => {
+    const x0 = Math.floor(Math.min(s.a[0], s.b[0]) / cell), x1 = Math.floor(Math.max(s.a[0], s.b[0]) / cell)
+    const y0 = Math.floor(Math.min(s.a[1], s.b[1]) / cell), y1 = Math.floor(Math.max(s.a[1], s.b[1]) / cell)
+    // a sheet-long segment would fill thousands of cells: test that one against every point instead
+    if ((x1 - x0 + 1) * (y1 - y0 + 1) > 4096) { large.push(i); return }
+    for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) {
+      const k = key(x, y), l = cells.get(k)
+      if (l) l.push(i); else cells.set(k, [i])
+    }
+  })
+  return (p: Vec2) => {
+    const x = Math.floor(p[0] / cell), y = Math.floor(p[1] / cell), out = [...large]
+    for (let i = x - 1; i <= x + 1; i++) for (let j = y - 1; j <= y + 1; j++) out.push(...(cells.get(key(i, j)) ?? []))
+    return out
+  }
+}
+
 /** The net a pin joins by name alone: power symbols by their value (KiCad 8+; 6/7 by their pin name), hidden power-input pins by their pin name. */
 const globalName = (sym: SchSymbol, pin: SchPin, legacy: boolean) =>
   pin.type !== 'power_in' ? '' : sym.power ? (legacy ? pin.name : sym.value) : pin.hidden ? pin.name : ''
@@ -327,16 +353,18 @@ function graph(s: Schematic): Graph {
   }))
   for (const l of at.values()) for (const i of l) join(l[0], i)
   // anything ending on a wire's middle joins it (T); wires crossing mid-span don't, unless a junction sits there
-  // ponytail: points × segments scan, a grid index if sheets get huge
   const onWire = new Set<string>()
-  nodes.forEach((n, w) => {
-    if (n.wire === undefined) return
-    for (const [k, p] of where) for (let i = 1; i < n.pts.length; i++) {
-      if (!inside(p, n.pts[i - 1], n.pts[i])) continue
+  const segs: Seg[] = []
+  nodes.forEach((n, w) => { if (n.wire !== undefined) for (let i = 1; i < n.pts.length; i++) segs.push({ a: n.pts[i - 1], b: n.pts[i], w }) })
+  if (segs.length) {
+    const near = segmentIndex(segs)
+    for (const [k, p] of where) for (const i of near(p)) {
+      const s = segs[i]
+      if (!inside(p, s.a, s.b)) continue
       onWire.add(k)
-      join(at.get(k)![0], w)
+      join(at.get(k)![0], s.w)
     }
-  })
+  }
   const local = nodes.map((_, i) => find(i))
   // same-text labels, global labels and power names join across the sheet; local and hierarchical labels share
   // the sheet's name space (KiCad's per-sheet label cache), so "EN" of either kind is one net

@@ -8,9 +8,13 @@ let store: typeof import('../src/ui/store')
 const workers: { onmessage: ((e: { data: unknown }) => void) | null }[] = []
 const posted: { seq: number }[] = []
 const downloads: { name: string }[] = []
+// tests can hold a PUT in flight (to close the journal before it lands) or make it fail
+let putGate: Promise<void> | null = null
+const failPuts = new Set<string>()
+let filesGate: Promise<void> | null = null
 
 beforeAll(async () => {
-  vi.stubGlobal('Worker', class { onmessage = null; constructor() { workers.push(this) } postMessage(m: { seq: number }) { posted.push(m) } })
+  vi.stubGlobal('Worker', class { onmessage = null; constructor() { workers.push(this) } postMessage(m: { seq: number; type?: string }) { if (m.type === 'bodies') return; posted.push(m) } })
   vi.stubGlobal('addEventListener', () => {})
   vi.stubGlobal('document', {
     hidden: false,
@@ -33,10 +37,16 @@ beforeAll(async () => {
     const url = new URL(u, 'http://x')
     if (url.pathname === '/api/files') {
       const dirs = new Set([...fsys.keys()].flatMap(f => f.split('/').slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join('/'))))
-      return Response.json({ files: [...fsys.keys()].sort(), dirs: [...dirs].sort() })
+      const snapshot = { files: [...fsys.keys()].sort(), dirs: [...dirs].sort() }
+      if (filesGate) await filesGate // a slow answer, for the out-of-order test
+      return Response.json(snapshot)
     }
     const p = url.searchParams.get('path')!
-    if (init?.method === 'PUT') { const body = String(init.body); puts.push({ path: p, body }); fsys.set(p, body); return new Response('') }
+    if (init?.method === 'PUT') {
+      if (putGate) await putGate // a write that lands only when the test lets it
+      if (failPuts.has(p)) return new Response('write refused', { status: 403 })
+      const body = String(init.body); puts.push({ path: p, body }); fsys.set(p, body); return new Response('')
+    }
     return fsys.has(p) ? new Response(fsys.get(p)) : new Response('no such file', { status: 404 })
   })
   store = await import('../src/ui/store')
@@ -90,6 +100,11 @@ test('exported STLs are downloads: printed parts only; a vitamin is bought, neve
   expect(out.files.map(f => f.path)).toEqual(['v.stl']) // the one printed part is still the file's own STL
   expect(out.files[0].data.byteLength).toBeGreaterThan(84)
   expect(fsys.has('v.stl')).toBe(false) // an export is never written to the project
+  // a caller that already evaluated the file passes that result in: no second worker round-trip
+  const before = posted.length
+  const reused = await store.stlFiles(undefined, result as never)
+  expect(posted.length).toBe(before)
+  expect(reused.files.map(f => f.path)).toEqual(['v.stl'])
   await expect(exported('M3 nut')).rejects.toThrow(/no printed part named "M3 nut"/)
 })
 
@@ -160,6 +175,18 @@ test('project.json scopes the file list; a file of another project brings it alo
     ['chair_mp', 'chair_mp', 'chair_mp/chair_mp.scad', [['model', ['chair_mp/chair_mp.scad']]]],
   ])
   expect(store.projectLibs.value).toEqual([{ dir: 'shared', label: 'shared', files: ['shared/s.scad'] }])
+  // a switch whose first model cannot be opened keeps the previous project, not a half-applied one
+  store.autosave.value = false
+  store.text.value = 'edited'
+  store.dirty.value = true
+  vi.stubGlobal('confirm', () => false)
+  await store.setActiveProject('desk')
+  expect(store.activeProject.value).toBe('chair')
+  expect(store.active.value).toBe('chair/seat/seat.scad')
+  expect(store.toast.value).toMatch(/could not open desk\/top\/top\.scad/)
+  store.dirty.value = false
+  store.text.value = store.disk.get('chair/seat/seat.scad')!
+  store.autosave.value = true
   await store.open('desk/top/top.scad')
   expect(store.activeProject.value).toBe('desk')
   await store.open('shared/s.scad')
@@ -170,6 +197,64 @@ test('project.json scopes the file list; a file of another project brings it alo
   for (const f of [...fsys.keys()]) if (/^(chair|desk|shared|chair_mp)\//.test(f)) fsys.delete(f)
   await store.refreshTree()
   expect(store.projects.value).toEqual([])
+})
+
+test('loadProject opens the restored project’s first model, not the tree’s alphabetical first', async () => {
+  fsys.set('lp/project.json', '{"models": ["zed", "alp"]}')
+  fsys.set('lp/zed/zed.scad', 'cube(1);')
+  fsys.set('lp/alp/alp.scad', 'cube(2);')
+  store.activeProject.value = 'lp'
+  await store.loadProject()
+  expect(store.active.value).toBe('lp/zed/zed.scad')
+  await new Promise(r => setTimeout(r, 40)) // let loadCatalog's delayed evaluation fire before the next test
+  for (const f of [...fsys.keys()]) if (f.startsWith('lp/')) fsys.delete(f)
+  store.activeProject.value = null
+  await store.refreshTree()
+})
+
+test('an out-of-order tree response never replaces a newer tree', async () => {
+  let release!: () => void
+  filesGate = new Promise<void>(r => { release = r })
+  const stale = store.refreshTree() // reads the tree as it is now, but answers late
+  await Promise.resolve()
+  filesGate = null
+  fsys.set('only-new.scad', 'cube(1);')
+  await store.refreshTree()
+  release()
+  await stale
+  expect(store.files.value).toContain('only-new.scad')
+  fsys.delete('only-new.scad')
+  await store.refreshTree()
+})
+
+test('a project zip holds only the project’s files, is named after its folder, and evaluates the model once', async () => {
+  fsys.set('zp/project.json', '{}')
+  fsys.set('zp/zp.scad', 'cube(1);')
+  fsys.set('outside.scad', 'cube(9);')
+  await store.refreshTree()
+  await store.open('zp/zp.scad')
+  await store.setActiveProject('zp')
+  const blobs: Blob[] = []
+  const create = URL.createObjectURL, revoke = URL.revokeObjectURL
+  URL.createObjectURL = (b: Blob | MediaSource) => { if (b instanceof Blob) blobs.push(b); return 'blob:zip' }
+  URL.revokeObjectURL = () => {}
+  try {
+    const before = posted.length
+    const zipping = store.exportProjectZip()
+    await settle()
+    answer('result', posted.at(-1)!.seq, [printed('main')])
+    expect(await zipping).toBe('zp_project.zip')
+    expect(posted.length).toBe(before + 1) // one evaluation feeds the BOM and the STL
+    const { unzipSync } = await import('fflate')
+    const keys = Object.keys(unzipSync(new Uint8Array(await blobs[0].arrayBuffer()))).sort()
+    expect(keys).toEqual(['exports/bom/zp_bom.csv', 'exports/bom/zp_shopping.txt', 'exports/stl/zp.stl', 'zp/project.json', 'zp/zp.scad'])
+  } finally {
+    URL.createObjectURL = create
+    URL.revokeObjectURL = revoke
+  }
+  fsys.delete('zp/project.json'); fsys.delete('zp/zp.scad'); fsys.delete('outside.scad')
+  await store.setActiveProject(null)
+  await store.refreshTree()
 })
 
 test('part.json: exported STLs are only declared parts, named <model>-<part>.stl; a module part is evaluated alone, off screen', async () => {
@@ -234,4 +319,42 @@ test('a broken manifest is reported, never thrown', async () => {
   fsys.delete('bad/part.json')
   await store.refreshTree()
   expect(store.manifestErrors.value).toEqual([])
+})
+
+test('applyFile journals the pre-image before the write lands, so a late write is still undoable', async () => {
+  fsys.set('late/late.scad', 'old')
+  await store.refreshTree()
+  store.active.value = null // no file open: revert's final evaluation is a no-op
+  let release!: () => void
+  putGate = new Promise<void>(r => { release = r })
+  store.beginJournal()
+  const pending = store.applyFile('late/late.scad', 'new')
+  const j = store.endJournal()
+  // the journal closed while the PUT was still in flight, yet the pre-image is already recorded
+  expect(j.get('late/late.scad')).toBe('old')
+  release()
+  await pending
+  putGate = null
+  expect(fsys.get('late/late.scad')).toBe('new')
+  await store.revert(j)
+  expect(fsys.get('late/late.scad')).toBe('old')
+  expect(store.disk.get('late/late.scad')).toBe('old')
+
+  // a write that throws leaves no journal entry behind: there is nothing to undo
+  store.beginJournal()
+  failPuts.add('late/late.scad')
+  await expect(store.applyFile('late/late.scad', 'nope')).rejects.toThrow(/write refused/)
+  failPuts.delete('late/late.scad')
+  expect(store.endJournal().has('late/late.scad')).toBe(false)
+  expect(fsys.get('late/late.scad')).toBe('old')
+})
+
+test('the editor refuses to write text over a non-text file', async () => {
+  await expect(store.writeFile('model.stl', 'oops')).rejects.toThrow(/not a text file/)
+  await expect(store.applyFile('model.stl', 'oops')).rejects.toThrow(/not a text file/)
+  store.active.value = 'model.stl'
+  store.text.value = 'oops'
+  await expect(store.save()).rejects.toThrow(/not a text file/)
+  store.active.value = null
+  expect(fsys.has('model.stl')).toBe(false) // nothing reached the server
 })

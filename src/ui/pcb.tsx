@@ -211,10 +211,11 @@ function describe(h: Hit): [string, string[]] {
 function pick(h: Hit | null) {
   if (!h) { selectedNet.value = null; selectedRef.value = null; return }
   track('pcb:select')
-  if (h.kind === 'part') { selectedRef.value = h.part.ref; return }
+  // one selection at a time: a part owns the ref, a track/via/zone the net, and only a pad both
+  if (h.kind === 'part') { selectedRef.value = h.part.ref; selectedNet.value = null; return }
   const net = h.kind === 'pad' ? h.pad.net : h.kind === 'track' ? h.t.net : h.kind === 'via' ? h.via.net : h.zone.net
   selectedNet.value = net || null
-  if (h.kind === 'pad') selectedRef.value = h.pad.ref
+  selectedRef.value = h.kind === 'pad' ? h.pad.ref : null
 }
 
 // --- drawing --------------------------------------------------------------------------------------
@@ -256,7 +257,9 @@ export function textDeg(t: Text) {
 function paint(ctx: CanvasRenderingContext2D, b: Board, g: Geo, v: View, c: Colours, dpr: number) {
   const { s, ox, oy, fx } = v, px = 1 / s
   const toBoard = () => ctx.setTransform(dpr * fx * s, 0, 0, -dpr * s, dpr * ox, dpr * oy)
-  const sel = selectedNet.peek()
+  const picked = selectedNet.peek()
+  // a net that isn't on this board (another board's, or the schematic's) mustn't dim it while lighting nothing
+  const sel = picked !== null && b.nets.includes(picked) ? picked : null
   const alpha = (net: string, base = 1) => (sel === null || net === sel ? base : base * 0.25)
   const drawGfx = (L: string, colour: string) => {
     const x = g.gfx.get(L)

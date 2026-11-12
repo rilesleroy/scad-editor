@@ -1,6 +1,6 @@
 // Vite plugin: serves the CAD project folder to the browser, pushes file changes, stores
 // LLM API keys, and proxies LLM requests so keys never reach the browser.
-//   GET /api/files · GET|PUT|DELETE /api/file?path= (project files only; PUT &create=1 won't overwrite)
+//   GET /api/files · GET|PUT|DELETE /api/file?path= (project files only, GET also reads .csv; PUT &create=1 won't overwrite)
 //   POST /api/mkdir?path= · POST /api/move?from=&to=
 //   GET /api/chats · GET|PUT|DELETE /api/chat?id=  (chat history, kept beside the keys)
 //   POST /api/voice/session {settings} → { signed_url }  (ElevenLabs brainstorm agent, created on first use)
@@ -16,16 +16,24 @@ import { KEYED, VOICE, provider, type KeyStatus } from '../src/agent/providers.t
 import { applyVoiceSettings } from '../src/agent/voice-agent.ts'
 
 const LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/
+/** Extra Host names this server answers to, comma separated, as in server-rs (ALLOWED_HOSTS). */
+const ALLOWED_HOSTS = (process.env.ALLOWED_HOSTS ?? '').split(',').map(h => h.trim()).filter(Boolean)
+const MAX_BODY = 64 << 20 // the same cap as server-rs (axum DefaultBodyLimit)
+const CHAT_HEAD = 4096 // a chat's title sits near its start; listing must not read whole files
+const TITLE_FIELD = '"title":'
 const SKIP_DIRS = new Set(['node_modules', '.git'])
 const FORWARD = ['content-type', 'accept', 'anthropic-version', 'anthropic-beta']
 
 /** Only the editor page may call us: blocks DNS rebinding (Host) and other sites (Origin, and
- *  Sec-Fetch-Site for the no-cors GETs an <img> or <script> sends without an Origin). */
+ *  Sec-Fetch-Site for the no-cors GETs an <img> or <script> sends without an Origin). Accepts
+ *  http and https origins, and the same extra Host names as server-rs (ALLOWED_HOSTS). */
 function allowed(req: IncomingMessage) {
   const host = req.headers.host ?? ''
+  const name = host.replace(/:\d+$/, '')
+  const local = LOCAL_HOST.test(host) || ALLOWED_HOSTS.some(h => h === name || h === host)
   const origin = req.headers.origin
   const site = req.headers['sec-fetch-site'] // absent from curl and older browsers; "none" is the address bar
-  return LOCAL_HOST.test(host) && (!origin || origin === `http://${host}`) && (site === undefined || site === 'same-origin' || site === 'none')
+  return local && (!origin || origin === `http://${host}` || origin === `https://${host}`) && (site === undefined || site === 'same-origin' || site === 'none')
 }
 
 /** The upstream path must stay under the provider's base (same rule as server-rs): no empty first
@@ -37,16 +45,45 @@ function underBase(p: string) {
   return !/^[/\\]/.test(s) && !s.split(/[/\\]/).some(seg => seg === '.' || seg === '..')
 }
 
-async function body(req: IncomingMessage) {
-  const chunks: Buffer[] = []
-  for await (const c of req) chunks.push(c as Buffer)
-  return Buffer.concat(chunks)
+/** A handler failure carrying its HTTP status; every other error is a 400, as in server-rs. */
+class HttpError extends Error {
+  constructor(readonly status: number, message: string) { super(message) }
+}
+
+/** The request body, refusing anything over 64 MiB. The request is paused rather than destroyed,
+ *  so the 413 can still reach a client that is uploading. */
+function body(req: IncomingMessage): Promise<Buffer<ArrayBuffer>> {
+  return new Promise<Buffer<ArrayBuffer>>((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let n = 0
+    req.on('data', (c: Buffer) => {
+      n += c.length
+      if (n > MAX_BODY) { req.pause(); reject(new HttpError(413, `request body over ${MAX_BODY >> 20} MiB`)); return }
+      chunks.push(c)
+    })
+    req.on('end', () => resolve(Buffer.concat(chunks)))
+    req.on('error', reject)
+  })
 }
 
 export function scadFiles(rootDir: string, keyFile: string): Plugin {
   const ROOT = fs.realpathSync(path.resolve(rootDir))
   const inside = (p: string) => p === ROOT || p.startsWith(ROOT + path.sep)
   const rel = (abs: string) => path.relative(ROOT, abs).split(path.sep).join('/')
+
+  /** Rename without replacing: rename(2) silently replaces a destination created after the lstat
+   *  check. Reserve the name with an exclusive create first — the kernel returns EEXIST, not a
+   *  check-then-act — then rename over our own placeholder, which loses nothing. */
+  const renameNoReplace = (a: string, b: string) => {
+    const isDir = fs.lstatSync(a).isDirectory()
+    if (isDir) fs.mkdirSync(b)
+    else fs.closeSync(fs.openSync(b, 'wx', 0o600))
+    try { fs.renameSync(a, b) }
+    catch (e) {
+      try { isDir ? fs.rmdirSync(b) : fs.unlinkSync(b) } catch { /* already gone */ }
+      throw e
+    }
+  }
 
   // resolve a client path, refusing anything (including symlinks) that leaves ROOT
   const safe = (p: string) => {
@@ -71,11 +108,14 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
   }
 
   const list = (dir: string, out = { files: [] as string[], dirs: [] as string[] }) => {
-    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    // one unreadable folder (permissions, a vanished directory) must not fail the whole tree
+    const entries = (() => { try { return fs.readdirSync(dir, { withFileTypes: true }) } catch { return [] } })()
+    for (const e of entries) {
       if (e.name.startsWith('.') || SKIP_DIRS.has(e.name)) continue
       const p = path.join(dir, e.name)
-      if (e.isDirectory()) { out.dirs.push(rel(p)); list(p, out) }
-      else if (projectFile(e.name)) out.files.push(rel(p))
+      const r = rel(p)
+      if (e.isDirectory()) { out.dirs.push(r); list(p, out) }
+      else if (projectFile(r)) out.files.push(r)
     }
     return out
   }
@@ -87,7 +127,10 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
   // optional project / part manifests (src/ui/manifest.ts): listed, written and watched like models
   const MANIFEST = /(?:^|[/\\])(?:project|part)\.json$/
   const PREFS = /^prefs[.]json$/
+  // one relative-path predicate for listing, reading, writing, deleting, moving and watching (as site/main.go)
   const projectFile = (p: string) => PROJECT_FILE.test(p) || MANIFEST.test(p) || PREFS.test(p)
+  // what GET /api/file may serve: everything it may write, plus the BOM's .csv
+  const readable = (p: string) => projectFile(p) || /\.csv$/i.test(p)
   const TYPES = '.scad, .stl, .kicad_pcb, .kicad_sch, .cir or .sp'
   // names the UI may create: no dot-files, no separators beyond '/', nothing odd
   const validName = (p: string) => p.split('/').every(seg => /^[\w][\w .()+-]*$/.test(seg))
@@ -96,7 +139,11 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
   // file means "no keys": a corrupt one is an error, so a save can't silently wipe the others.
   const readKeys = (): Record<string, string> => {
     let text: string
-    try { text = fs.readFileSync(keyFile, 'utf8') } catch { return {} }
+    try { text = fs.readFileSync(keyFile, 'utf8') }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return {} // first save: no file yet
+      throw e // unreadable for any other reason (permissions, a directory): never overwrite the keys
+    }
     const k = JSON.parse(text)
     if (!k || typeof k !== 'object' || Array.isArray(k)) throw new Error(`${keyFile} is not a JSON object`)
     return k
@@ -121,8 +168,21 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
     return path.join(chatDir, `${id}.json`)
   }
   const chatTitle = (file: string): string => {
+    // like server-rs: only the head is read, since a chat's renders make it big
+    let head: string
     try {
-      const t = JSON.parse(fs.readFileSync(file, 'utf8')).title
+      const fd = fs.openSync(file, 'r')
+      try {
+        const buf = Buffer.alloc(CHAT_HEAD)
+        head = buf.toString('utf8', 0, fs.readSync(fd, buf, 0, CHAT_HEAD, 0))
+      } finally { fs.closeSync(fd) }
+    } catch { return 'untitled' }
+    const i = head.indexOf(TITLE_FIELD)
+    if (i < 0) return 'untitled'
+    const m = /^\s*("(?:[^"\\]|\\.)*")/.exec(head.slice(i + TITLE_FIELD.length))
+    if (!m) return 'untitled'
+    try {
+      const t: unknown = JSON.parse(m[1])
       return typeof t === 'string' ? t : 'untitled'
     } catch { return 'untitled' }
   }
@@ -207,13 +267,14 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
         headers,
         body: req.method === 'GET' || req.method === 'HEAD' ? undefined : await body(req),
         signal: abort.signal,
+        redirect: 'manual', // never follow a provider redirect: the key must not travel to wherever it points
       })
     } catch (e) {
       if (abort.signal.aborted) return
       return json(res, 502, { error: { message: `${p.label} is unreachable: ${(e as Error).message}` } })
     }
     res.statusCode = up.status
-    for (const h of ['content-type', 'request-id', 'x-request-id', 'retry-after']) {
+    for (const h of ['content-type', 'location', 'request-id', 'x-request-id', 'retry-after']) {
       const v = up.headers.get(h)
       if (v) res.setHeader(h, v)
     }
@@ -227,7 +288,9 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
     configureServer(server) {
       server.watcher.add(ROOT)
       const notify = (kind: string) => (file: string) => {
-        if (inside(file) && (LIVE_FILE.test(file) || MANIFEST.test(file) || PREFS.test(file))) server.ws.send({ type: 'custom', event: 'scad:file', data: { path: rel(file), kind } })
+        if (!inside(file)) return
+        const r = rel(file) // the predicates are relative-path rules, like list/write/delete/move
+        if (LIVE_FILE.test(r) || MANIFEST.test(r) || PREFS.test(r)) server.ws.send({ type: 'custom', event: 'scad:file', data: { path: r, kind } })
       }
       server.watcher.on('change', notify('change')).on('add', notify('add')).on('unlink', notify('unlink'))
       // anything appearing or disappearing (files, folders, STLs) refreshes the file tree
@@ -274,7 +337,14 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
             }
             if (isDir && (b + path.sep).startsWith(a + path.sep)) throw new Error('cannot move a folder into itself')
             fs.mkdirSync(path.dirname(b), { recursive: true })
-            fs.renameSync(a, b)
+            try {
+              if (lb) fs.renameSync(a, b) // the same entry under another case: a case-only rename
+              else renameNoReplace(a, b)
+            } catch (e) {
+              const code = (e as NodeJS.ErrnoException).code
+              if (code === 'EEXIST' || code === 'ENOTEMPTY' || code === 'EISDIR') throw new Error(`${to} already exists`)
+              throw e
+            }
             return res.end('ok')
           }
           if (url.pathname === '/chats' && req.method === 'GET') {
@@ -330,11 +400,12 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
           }
           if (url.pathname === '/file') {
             const p = url.searchParams.get('path') ?? ''
-            const abs = req.method === 'DELETE' ? '' : safe(p) // delete checks the entry itself (safeEntry)
             if (req.method === 'GET') {
+              if (!readable(p)) throw new HttpError(400, 'not a project file')
               res.setHeader('content-type', 'text/plain; charset=utf-8')
-              return res.end(fs.readFileSync(abs))
+              return res.end(fs.readFileSync(safe(p)))
             }
+            const abs = req.method === 'DELETE' ? '' : safe(p) // delete checks the entry itself (safeEntry)
             if (req.method === 'DELETE') {
               if (path.resolve(ROOT, p) === ROOT) throw new Error('cannot delete the project root')
               const entry = safeEntry(p)
@@ -363,7 +434,7 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
           res.statusCode = 404
           res.end('not found')
         } catch (e) {
-          res.statusCode = 400
+          res.statusCode = e instanceof HttpError ? e.status : 400
           res.end((e as Error).message)
         }
       })

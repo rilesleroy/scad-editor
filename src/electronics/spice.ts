@@ -56,9 +56,11 @@ export type Netlist = {
 
 // powers of ten; dividing by 10^n for the small ones keeps 5u exactly 5e-6
 const SUFFIX: Record<string, number> = { t: 12, g: 9, meg: 6, k: 3, m: -3, u: -6, 'µ': -6, 'μ': -6, n: -9, p: -12, f: -15 }
-const NUM = /^([+-]?(?:\d+\.?\d*|\.\d+))(e[+-]?\d+)?(meg|mil|[tgkmunpfµμ])?(\d*)[\p{L}°]*$/iu
+// the RKM group is one digit: "4k7" is 4.7k, but a part number like 1N4148 is not 1.4148 n
+const NUM = /^([+-]?(?:\d+\.?\d*|\.\d+))(e[+-]?\d+)?(meg|mil|[tgkmunpfµμ])?(\d?)[\p{L}°]*$/iu
 
-/** "4k7" → 4700, "1meg" → 1e6, "10u" → 1e-5, "2.2nF" → 2.2e-9; null if it isn't a number. */
+/** "4k7" → 4700, "1meg" → 1e6, "10u" → 1e-5, "2.2nF" → 2.2e-9; null if it isn't a number (a part
+ *  number such as "1N4148" included: RKM notation takes a single digit). */
 export function parseValue(s: string): number | null {
   const m = NUM.exec(s.trim())
   if (!m) return null

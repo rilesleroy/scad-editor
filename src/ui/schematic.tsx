@@ -434,10 +434,11 @@ function SchView({ id, path, sch, nets, issues }: { id: string; path: string; sc
       schematicChoice.value = p
       return
     }
-    // a power symbol is a net name, not a part; an unconnected pin selects its part
+    // a power symbol is a net name, not a part; an unconnected pin selects its part.
+    // one selection at a time: a net pick clears the part, a part pick clears the net
     const net = h.kind === 'symbol' ? (h.s.power && h.s.pins[0] ? pinNetOf(m, h.s, h.s.pins[0]) : undefined) : h.net
-    if (net) { track('schematic:select net'); selectedNet.value = net.name }
-    else if (h.kind === 'symbol' || h.kind === 'pin') { track('schematic:select part'); pick(h.s.ref) }
+    if (net) { track('schematic:select net'); selectedNet.value = net.name; pick(null) }
+    else if (h.kind === 'symbol' || h.kind === 'pin') { track('schematic:select part'); pick(h.s.ref); selectedNet.value = null }
   }
   const dblclick = (e: MouseEvent) => {
     const h = hitAt(e)
@@ -462,7 +463,11 @@ function SchView({ id, path, sch, nets, issues }: { id: string; path: string; sc
     e.preventDefault()
   }
 
-  const sheet = useMemo(() => <Sheet sch={sch} m={m} net={selectedNet.value} path={path} />, [sch, m, selectedNet.value, path, files.value])
+  // only a net this sheet has dims it: a net from another sheet or the board would dim the drawing and
+  // light nothing up
+  const wantNet = selectedNet.value
+  const sheetNet = wantNet !== null && m.byName.has(wantNet) ? wantNet : null
+  const sheet = useMemo(() => <Sheet sch={sch} m={m} net={sheetNet} path={path} />, [sch, m, sheetNet, path, files.value])
   // the panel's callbacks only read refs, so a memoized panel stays correct while the tooltip moves
   const panel = useMemo(() => <Panel u={u} sch={sch} nets={nets} issues={issues} showRef={showRef} showNet={showNet} pick={pick} />, [u, sch, nets, issues])
   const selBox = ref ? m.refBox.get(ref) : undefined
@@ -514,7 +519,7 @@ function SchView({ id, path, sch, nets, issues }: { id: string; path: string; sc
 // --- side panel ------------------------------------------------------------------------------------
 
 function Panel({ u, sch, nets, issues, showRef, showNet, pick }: {
-  u: Ui; sch: Schematic; nets: Net[]; issues: ErcIssue[]; showRef: (r: string) => void; showNet: (n: string) => void; pick: (r: string) => void
+  u: Ui; sch: Schematic; nets: Net[]; issues: ErcIssue[]; showRef: (r: string) => void; showNet: (n: string) => void; pick: (r: string | null) => void
 }) {
   const [filter, setFilter] = useState('')
   const tab = u.tab.value
@@ -525,8 +530,13 @@ function Panel({ u, sch, nets, issues, showRef, showNet, pick }: {
     return [...seen.values()].sort((a, b) => naturalCompare(a.ref, b.ref))
   }, [sch])
   const f = filter.trim().toLowerCase()
+  const hit = (...fields: (string | undefined)[]) => fields.some(x => x?.toLowerCase().includes(f))
   const shownNets = useMemo(() => [...nets].sort((a, b) => naturalCompare(a.name, b.name))
-    .filter(n => !f || n.name.toLowerCase().includes(f) || n.pins.some(p => p.ref.toLowerCase() === f)), [nets, f])
+    .filter(n => !f || hit(n.name) || n.pins.some(p => p.ref.toLowerCase() === f)), [nets, f])
+  const shownParts = useMemo(() => (f ? parts.filter(s => hit(s.ref, s.value, s.footprint)) : parts), [parts, f])
+  // errors first, then warnings, each in the order the rules ran
+  const shownIssues = useMemo(() => (f ? issues.filter(i => hit(i.message, i.net) || (i.refs ?? []).some(r => hit(r))) : issues)
+    .slice().sort((a, b) => +(a.severity !== 'error') - +(b.severity !== 'error')), [issues, f])
   const errors = issues.filter(i => i.severity === 'error').length
   const row = (on: () => void) => ({ tabIndex: 0, onClick: on, onKeyDown: (e: KeyboardEvent) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); on() } } })
   return (
@@ -536,11 +546,13 @@ function Panel({ u, sch, nets, issues, showRef, showNet, pick }: {
           <button key={t} role="tab" aria-selected={tab === t} class={`${tab === t ? 'on' : ''}${t === 'erc' && errors ? ' bad' : ''}`} onClick={() => choose(t)}>{l}</button>
         ))}
       </nav>
+      <div class="sch-filter"><input type="search" placeholder="filter parts, nets, ERC" aria-label="filter this sheet's lists" value={filter} onInput={e => setFilter((e.target as HTMLInputElement).value)} /></div>
       <div class="tab-body">
         {tab === 'erc' && <>
           {!issues.length && <div class="empty ok">No electrical-rule issues.</div>}
+          {issues.length > 0 && !shownIssues.length && <div class="empty">No issues match “{filter.trim()}”.</div>}
           <ul class="sch-list">
-            {issues.map((i, k) => (
+            {shownIssues.map((i, k) => (
               <li key={k} {...row(() => u.goto?.(i))} title={[i.refs?.join(', '), i.net].filter(Boolean).join(' · ')}>
                 <span class={i.severity === 'error' ? 'bad' : 'warn'} aria-label={i.severity}>{i.severity === 'error' ? '✖' : '▲'}</span>
                 <span>{i.message}</span>
@@ -550,28 +562,30 @@ function Panel({ u, sch, nets, issues, showRef, showNet, pick }: {
           {sch.warnings.length > 0 && <div class="sch-warnings dim small">{sch.warnings.map((w, k) => <div key={k}>{w}</div>)}</div>}
         </>}
         {tab === 'nets' && <>
-          <div class="sch-filter"><input type="search" placeholder="filter nets or a ref" aria-label="filter nets" value={filter} onInput={e => setFilter((e.target as HTMLInputElement).value)} /></div>
-          {!nets.length && <div class="empty">No nets: nothing is wired yet.</div>}
+          {!nets.length ? <div class="empty">No nets: nothing is wired yet.</div>
+            : !shownNets.length && <div class="empty">No nets match “{filter.trim()}”.</div>}
           <ul class="sch-list">
             {shownNets.map(n => (
               <li key={n.name} class={selectedNet.value === n.name ? 'on' : ''} title={n.pins.map(p => `${p.ref}.${p.pin}`).join(' ')}
-                {...row(() => { track('schematic:select net'); selectedNet.value = n.name; showNet(n.name) })}>
+                {...row(() => { track('schematic:select net'); selectedNet.value = n.name; pick(null); showNet(n.name) })}>
                 <span class="mono grow">{n.name}</span><span class="dim small">{n.pins.length}</span>
               </li>
             ))}
           </ul>
         </>}
         {tab === 'parts' && (parts.length ? (
-          <table class="grid-table sch-parts">
-            <thead><tr><th>ref</th><th>value</th><th>footprint</th></tr></thead>
-            <tbody>
-              {parts.map(s => (
-                <tr key={s.ref} class={`${selectedRef.value === s.ref ? 'on' : ''}${s.dnp ? ' dim' : ''}`} {...row(() => { track('schematic:select part'); pick(s.ref); showRef(s.ref) })}>
-                  <td class="mono">{s.ref}</td><td>{s.value}</td><td class="dim" title={s.footprint}>{s.footprint.split(':').pop() || '—'}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          shownParts.length ? (
+            <table class="grid-table sch-parts">
+              <thead><tr><th>ref</th><th>value</th><th>footprint</th></tr></thead>
+              <tbody>
+                {shownParts.map(s => (
+                  <tr key={s.ref} class={`${selectedRef.value === s.ref ? 'on' : ''}${s.dnp ? ' dim' : ''}`} {...row(() => { track('schematic:select part'); pick(s.ref); selectedNet.value = null; showRef(s.ref) })}>
+                    <td class="mono">{s.ref}</td><td>{s.value}</td><td class="dim" title={s.footprint}>{s.footprint.split(':').pop() || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : <div class="empty">No parts match “{filter.trim()}”.</div>
         ) : <div class="empty">No parts on this sheet.</div>)}
       </div>
     </aside>

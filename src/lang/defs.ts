@@ -1,6 +1,6 @@
 // Go-to-definition: where the module, function or variable `name` used at `pos` in `from` is defined.
 import type { Span, Stmt } from './ast'
-import { parse } from './parser'
+import { parseCached } from './parser'
 
 export const norm = (p: string) => {
   const out: string[] = []
@@ -16,13 +16,13 @@ const body = (s: Stmt | null): Stmt[] => (!s ? [] : s.type === 'block' ? s.body 
  *  and functions only, as OpenSCAD's `use` imports), then modules and functions anywhere. */
 export function findDef(name: string, from: string, pos: number, files: Record<string, string>): Span | null {
   if (files[from] === undefined) return null
-  const own = parse(files[from], from).stmts
+  const own = parseCached(files[from], from).stmts
   const local = scoped(own, name, pos)
   if (local) return local
   const order: { file: string; vars: boolean }[] = [{ file: from, vars: true }]
   for (let i = 0; i < order.length; i++) {
     const { file, vars } = order[i]
-    const stmts = i === 0 ? own : parse(files[file], file).stmts
+    const stmts = i === 0 ? own : parseCached(files[file], file).stmts
     const hit = top(stmts, name, vars)
     if (hit) return hit
     const dir = file.includes('/') ? file.slice(0, file.lastIndexOf('/')) : ''
@@ -34,7 +34,7 @@ export function findDef(name: string, from: string, pos: number, files: Record<s
   }
   for (const f of Object.keys(files)) {
     if (order.some(o => o.file === f)) continue
-    const hit = top(parse(files[f], f).stmts, name, false)
+    const hit = top(parseCached(files[f], f).stmts, name, false)
     if (hit) return hit
   }
   return null

@@ -2,7 +2,7 @@
 //! (server/plugin.ts), so the page can't tell them apart. File events go out as Server-Sent
 //! Events instead of Vite's HMR channel.
 //!
-//!   GET /api/files · GET|PUT|DELETE /api/file?path= (project files only; PUT &create=1 won't overwrite)
+//!   GET /api/files · GET|PUT|DELETE /api/file?path= (project files only, GET also reads .csv; PUT &create=1 won't overwrite)
 //!   POST /api/mkdir?path= · POST /api/move?from=&to= · GET /api/events (SSE)
 //!   GET|PUT /api/keys · GET /api/chats · GET|PUT|DELETE /api/chat?id=
 //!   POST /api/voice/session {settings} · GET /api/voice/voices · ANY /llm/<provider>/<path> · GET /api/metrics
@@ -46,7 +46,7 @@ const PROVIDERS_JSON: &str = include_str!("../../src/agent/providers.json");
 const VOICE_AGENT_JSON: &str = include_str!("../../src/agent/voice-agent.json");
 /// Request headers passed through to LLM providers; the key is added by us.
 const FORWARD: [&str; 4] = ["content-type", "accept", "anthropic-version", "anthropic-beta"];
-const UPSTREAM_HEADERS: [&str; 4] = ["content-type", "request-id", "x-request-id", "retry-after"];
+const UPSTREAM_HEADERS: [&str; 5] = ["content-type", "location", "request-id", "x-request-id", "retry-after"];
 
 #[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -140,7 +140,7 @@ async fn main() -> anyhow::Result<()> {
         voice: table.voice,
         voice_agent,
         allowed_hosts: env("ALLOWED_HOSTS", "").split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect(),
-        http: reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10)).build()?,
+        http: http_client()?,
         events: broadcast::channel(256).0,
         tree_pending: AtomicBool::new(false),
         keys_lock: Mutex::new(()),
@@ -207,6 +207,15 @@ fn init_logging() {
         tracing_subscriber::fmt::layer().compact().boxed()
     };
     tracing_subscriber::registry().with(filter).with(fmt).init();
+}
+
+/// The client for every upstream (LLM, voice) call. Redirects are never followed: otherwise a
+/// provider could bounce the request — and its x-api-key / authorization header — to another host.
+fn http_client() -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
 }
 
 // --- request middleware: origin check, span, timing ----------------------------------
@@ -289,6 +298,11 @@ fn is_live_file(p: &str) -> bool {
     is_project_file(p) && !p.to_ascii_lowercase().ends_with(".stl")
 }
 
+/// What GET /api/file may serve: everything write_file may write, plus the BOM's .csv.
+fn is_readable(p: &str) -> bool {
+    is_project_file(p) || p.to_ascii_lowercase().ends_with(".csv")
+}
+
 /// Names the UI may create: no dot-files, nothing odd (same rule as the Node server).
 fn valid_name(p: &str) -> bool {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -350,28 +364,31 @@ impl App {
     }
 }
 
-fn list(dir: &Path, app: &App, files: &mut Vec<String>, dirs: &mut Vec<String>) -> std::io::Result<()> {
-    for e in std::fs::read_dir(dir)? {
-        let e = e?;
+fn list(dir: &Path, app: &App, files: &mut Vec<String>, dirs: &mut Vec<String>) {
+    // one unreadable folder (permissions, a directory removed mid-walk) must not fail the whole tree
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') || name == "node_modules" {
             continue;
         }
         let p = e.path();
         let Some(rel) = app.rel(&p) else { continue };
-        if e.file_type()?.is_dir() {
-            dirs.push(rel);
-            list(&p, app, files, dirs)?;
-        } else if is_project_file(&name) {
-            files.push(rel);
+        match e.file_type() {
+            Ok(t) if t.is_dir() => {
+                dirs.push(rel.clone());
+                list(&p, app, files, dirs);
+            }
+            // the relative path, not the basename: a nested prefs.json is neither listed nor writable
+            Ok(_) if is_project_file(&rel) => files.push(rel),
+            _ => {}
         }
     }
-    Ok(())
 }
 
 async fn files(State(app): State<Shared>) -> ApiResult<Json<Value>> {
     let (mut files, mut dirs) = (vec![], vec![]);
-    list(&app.root, &app, &mut files, &mut dirs)?;
+    list(&app.root, &app, &mut files, &mut dirs);
     files.sort();
     dirs.sort();
     Ok(Json(json!({ "root": app.root_str, "files": files, "dirs": dirs })))
@@ -383,7 +400,12 @@ fn param<'a>(q: &'a Params, k: &str) -> &'a str {
 }
 
 async fn read_file(State(app): State<Shared>, q: Params) -> ApiResult {
-    let data = tokio::fs::read(app.safe(param(&q, "path"))?).await?;
+    let p = param(&q, "path");
+    // only project files (and the BOM's .csv), as in the Node server and site/main.go
+    if !is_readable(p) {
+        bail_api("not a project file")?;
+    }
+    let data = tokio::fs::read(app.safe(p)?).await?;
     Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], data).into_response())
 }
 
@@ -449,6 +471,22 @@ async fn mkdir(State(app): State<Shared>, q: Params) -> ApiResult<&'static str> 
     Ok("ok")
 }
 
+/// Rename without replacing: rename(2) silently replaces a destination created after the lstat
+/// check. Reserve the name with an exclusive create first — the kernel returns EEXIST, not a
+/// check-then-act — then rename over our own placeholder, which loses nothing.
+fn rename_no_replace(a: &Path, b: &Path, is_dir: bool) -> std::io::Result<()> {
+    if is_dir {
+        std::fs::create_dir(b)?;
+    } else {
+        std::fs::OpenOptions::new().write(true).create_new(true).open(b)?;
+    }
+    if let Err(e) = std::fs::rename(a, b) {
+        let _ = if is_dir { std::fs::remove_dir(b) } else { std::fs::remove_file(b) };
+        return Err(e);
+    }
+    Ok(())
+}
+
 #[instrument(skip_all, fields(from = param(&q, "from"), to = param(&q, "to")))]
 async fn move_path(State(app): State<Shared>, q: Params) -> ApiResult<&'static str> {
     let (from, to) = (param(&q, "from"), param(&q, "to"));
@@ -465,21 +503,32 @@ async fn move_path(State(app): State<Shared>, q: Params) -> ApiResult<&'static s
     }
     // the same entry under another case is a case-only rename on a case-insensitive disk;
     // lstat, so a link renamed onto its own target can't replace the file with the link
-    if let Ok(mb) = std::fs::symlink_metadata(&b) {
-        use std::os::unix::fs::MetadataExt;
-        let ma = std::fs::symlink_metadata(&a)?;
-        let lower = |p: &Path| p.to_string_lossy().to_lowercase();
-        if (ma.dev(), ma.ino()) != (mb.dev(), mb.ino()) || lower(&a) != lower(&b) {
-            bail_api(format!("{to} already exists"))?;
+    let same_entry = match std::fs::symlink_metadata(&b) {
+        Ok(mb) => {
+            use std::os::unix::fs::MetadataExt;
+            let ma = std::fs::symlink_metadata(&a)?;
+            let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+            if (ma.dev(), ma.ino()) != (mb.dev(), mb.ino()) || lower(&a) != lower(&b) {
+                bail_api(format!("{to} already exists"))?;
+            }
+            true
         }
-    }
+        Err(_) => false,
+    };
     if is_dir && b.starts_with(&a) {
         bail_api("cannot move a folder into itself")?;
     }
     if let Some(parent) = b.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::rename(a, b)?;
+    if same_entry {
+        std::fs::rename(&a, &b)?; // one entry under two spellings: a case-only rename
+    } else {
+        rename_no_replace(&a, &b, is_dir).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => ApiError(StatusCode::BAD_REQUEST, format!("{to} already exists")),
+            _ => ApiError::from(e),
+        })?;
+    }
     Ok("ok")
 }
 
@@ -991,7 +1040,7 @@ mod tests {
             voice: Provider { id: "elevenlabs".into(), label: String::new(), kind: "voice".into(), base: String::new(), env: String::new(), needs_key: false },
             voice_agent: Value::Null,
             allowed_hosts: vec![],
-            http: reqwest::Client::new(),
+            http: http_client().unwrap(),
             events: broadcast::channel(16).0,
             tree_pending: AtomicBool::new(false),
             keys_lock: Mutex::new(()),
@@ -1179,7 +1228,7 @@ mod tests {
         assert!(mv("psu.cir", "sim/psu.sp").await.is_ok());
         assert!(mv("main.kicad_sch", "main.txt").await.is_err());
         let (mut files, mut dirs) = (vec![], vec![]);
-        list(&root, &app, &mut files, &mut dirs).unwrap();
+        list(&root, &app, &mut files, &mut dirs);
         files.sort();
         assert_eq!(files, ["main.kicad_sch", "sim/psu.sp"]);
         std::fs::write(root.join("notes.txt"), "keep").unwrap();
@@ -1277,5 +1326,60 @@ mod tests {
         let v: Value = serde_json::from_str(VOICE_AGENT_JSON).unwrap();
         let compact = serde_json::to_string(&v).unwrap();
         assert!(compact.starts_with(r#"{"name":"scad-editor brainstorm","conversation_config":{"agent":{"first_message":"#));
+    }
+
+    #[tokio::test]
+    async fn only_project_files_and_the_bom_csv_can_be_read() {
+        let root = test_dir("read");
+        std::fs::create_dir(root.join("parts")).unwrap();
+        std::fs::write(root.join("model.scad"), "cube(1);").unwrap();
+        std::fs::write(root.join("parts/catalog.csv"), "id,name").unwrap();
+        std::fs::write(root.join("notes.txt"), "secret").unwrap();
+        let app = test_app(root.clone());
+        assert!(read_file(State(app.clone()), query(&[("path", "model.scad")])).await.is_ok());
+        assert!(read_file(State(app.clone()), query(&[("path", "parts/catalog.csv")])).await.is_ok());
+        let err = read_file(State(app.clone()), query(&[("path", "notes.txt")])).await.err().expect("a .txt is not a project file");
+        assert_eq!((err.0, err.1.as_str()), (StatusCode::BAD_REQUEST, "not a project file"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn prefs_json_is_a_project_file_only_at_the_root() {
+        let root = test_dir("prefs");
+        std::fs::create_dir(root.join("chair")).unwrap();
+        let app = test_app(root.clone());
+        assert!(write_file(State(app.clone()), query(&[("path", "prefs.json"), ("create", "1")]), Bytes::from_static(b"{}")).await.is_ok());
+        assert!(write_file(State(app.clone()), query(&[("path", "chair/prefs.json"), ("create", "1")]), Bytes::from_static(b"{}")).await.is_err());
+        let (mut files, mut dirs) = (vec![], vec![]);
+        list(&root, &app, &mut files, &mut dirs);
+        assert_eq!((files, dirs), (vec!["prefs.json".to_owned()], vec!["chair".to_owned()]));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rename_no_replace_refuses_a_destination_created_first() {
+        let dir = test_dir("noreplace");
+        std::fs::write(dir.join("a.scad"), "a").unwrap();
+        std::fs::write(dir.join("b.scad"), "b").unwrap();
+        let e = rename_no_replace(&dir.join("a.scad"), &dir.join("b.scad"), false).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(dir.join("b.scad")).unwrap(), "b");
+        assert!(dir.join("a.scad").exists());
+        // a folder destination is reserved the same way
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        let e = rename_no_replace(&dir.join("a.scad"), &dir.join("sub"), true).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_upstream_client_does_not_follow_redirects() {
+        let fake = Router::new().route("/moved", get(|| async { (StatusCode::FOUND, [(header::LOCATION, "http://evil.example/x")]) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/moved", listener.local_addr().unwrap());
+        tokio::spawn(axum::serve(listener, fake).into_future());
+        let r = http_client().unwrap().get(url).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FOUND);
+        assert_eq!(r.headers().get(header::LOCATION).unwrap(), "http://evil.example/x");
     }
 }

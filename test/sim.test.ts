@@ -268,6 +268,60 @@ test('decimation keeps the ends; shouldStop abandons the run', () => {
   expect(r.errors).toEqual([{ message: 'the simulation was stopped' }])
 })
 
+test('a stopped run keeps the points it computed', () => {
+  // uic from a 0 V capacitor: v(out) = 1 − e^(−t/RC) with R = 1k, C = 1µ (τ = 1 ms)
+  const src = 'stop\nV1 in 0 1\nR1 in out 1k\nC1 out 0 1u ic=0\n.tran 1u 10m uic'
+  let n = 0
+  const r = run(src, { shouldStop: () => ++n > 40 })
+  expect(r.errors).toEqual([{ message: 'the simulation was stopped' }])
+  const tr = result(r, 'tran')
+  expect(tr.time.length).toBeGreaterThan(1)
+  expect(tr.time[0]).toBe(0)
+  const last = tr.time.length - 1
+  expect(tr.time[last]).toBeLessThan(10e-3) // stopped early, not run to the end
+  // ...and the values are the ones it really computed, not zeros or the last solution copied
+  const v = trace(tr, 'v(out)')
+  expect(v[0]).toBe(0)
+  expect(v[last]).toBeCloseTo(1 - Math.exp(-tr.time[last] / 1e-3), 2)
+  for (let i = 0; i <= last; i += 5) expect(v[i]).toBeCloseTo(1 - Math.exp(-tr.time[i] / 1e-3), 2)
+})
+
+test('a stopped dc and ac sweep keep their points too', () => {
+  // a divider: the sweep's own values show it computed 0, 1, 2 V before the stop
+  let n = 0
+  const dc = run('dc\nV1 in 0 0\nR1 in out 1k\nR2 out 0 1k\n.dc V1 0 10 1', { shouldStop: () => ++n > 3 })
+  expect(dc.errors).toEqual([{ message: 'the simulation was stopped' }])
+  const sw = result(dc, 'dc')
+  expect(Array.from(sw.sweep.values)).toEqual([0, 1, 2])
+  expect(Array.from(trace(sw, 'v(out)'))).toEqual([0, 0.5, 1].map(x => expect.closeTo(x, 8)))
+
+  // dec 10 over 7 decades is 61 frequencies; 20 solved before the stop, the first at 1 Hz where C is open
+  let m = 0
+  const ac = run('ac\nV1 in 0 AC 1\nR1 in out 1k\nC1 out 0 1u\n.ac dec 10 1 1meg', { shouldStop: () => ++m > 20 })
+  expect(ac.errors).toEqual([{ message: 'the simulation was stopped' }])
+  const a = result(ac, 'ac')
+  expect(a.freq.length).toBe(20)
+  expect(a.freq[0]).toBe(1)
+  const vo = a.traces.find(t => t.name === 'v(out)')!
+  expect(Math.hypot(vo.re[0], vo.im[0])).toBeCloseTo(1, 4)
+  expect(Math.hypot(vo.re[19], vo.im[19])).toBeLessThan(1) // by 79 Hz the corner has bitten
+})
+
+test('a failed sweep keeps the points it computed before the failure', () => {
+  // a volt so large the junction equations cannot converge: the sweep dies at its second point,
+  // and the 0 V solution it already had comes back with the error
+  const r = run('fail\nV1 in 0 0\nR1 in out 1k\nD1 out 0 D\n.model D D(IS=1e-14 N=1)\n.dc V1 0 1e30 1e30')
+  expect(r.errors).toHaveLength(1)
+  expect(r.errors[0].message).toMatch(/^\.dc: no convergence at V1 = /)
+  const sw = result(r, 'dc')
+  expect(Array.from(sw.sweep.values)).toEqual([0])
+  expect(Array.from(trace(sw, 'v(out)'))).toEqual([expect.closeTo(0, 12)]) // the 0 V solution
+  // failing on the very first point computed nothing, so there is no partial result to show
+  const none = run('fail2\nV1 in 0 0\nR1 in out 1k\nD1 out 0 D\n.model D D(IS=1e-14 N=1)\n.dc V1 1e30 1e30 1e30')
+  expect(none.errors).toHaveLength(1)
+  expect(none.results).toEqual([])
+})
+
 test('a 100-stage RC ladder transient runs in well under a second', () => {
   const lines = ['ladder', 'V1 n0 0 PULSE(0 1 0 1u)']
   for (let i = 1; i <= 100; i++) lines.push(`R${i} n${i - 1} n${i} 100`, `C${i} n${i} 0 1n`)

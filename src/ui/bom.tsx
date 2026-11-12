@@ -4,7 +4,7 @@ import { bomCsv, partsBom, shoppingList, usedIn } from '../analysis/bom'
 import { MATERIALS } from '../analysis/materials'
 import { active, CATALOG, catalog, flash, highlight, loadCatalog, partInstances, shown } from './store'
 import { track } from './usage'
-import { download } from './util'
+import { activateOnKey, download } from './util'
 
 const f = (x: number | null, d = 2) => (x === null ? '' : x.toFixed(d))
 
@@ -17,6 +17,9 @@ export function BomArea() {
   const base = (active.value ?? 'model').split('/').pop()!.replace(/\.scad$/i, '')
   // reuses the Outliner's click-to-highlight: every instance of these part paths
   const select = (paths: string[]) => { highlight.value = paths.flatMap(p => partInstances(r.tree, p)) }
+  // a bought item or board lives at each of its enclosing part paths ('' = top level)
+  const pathsOf = (id: string, where: string[]) => where.map(w => (w ? `${w}/${id}` : id))
+  const pick = (paths: string[]) => () => select(paths)
   const run = (what: string, f: () => unknown) => async () => {
     track(`bom:${what}`)
     try { await f() } catch (e) { flash((e as Error).message) }
@@ -38,7 +41,7 @@ export function BomArea() {
           <thead><tr><th>part</th><th>material</th><th>qty</th><th>volume cm³</th><th>mass g</th><th title="volume × density × part(infill=), walls not modeled apart (~10 %)">filament g</th></tr></thead>
           <tbody>
             {b.printed.map(p => (
-              <tr key={p.path} class="clickable" title="highlight" onClick={() => select([p.path])}>
+              <tr key={p.path} class="clickable" title="highlight" tabIndex={0} onClick={pick([p.path])} onKeyDown={activateOnKey(pick([p.path]))}>
                 <td class="mono">{p.path}</td><td>{MATERIALS[p.material]?.label ?? p.material}</td><td>{p.qty}</td>
                 <td>{f(p.volume / 1000)}</td><td>{f(p.mass, 1)}</td><td>{f(p.filament, 1)}</td>
               </tr>
@@ -51,8 +54,8 @@ export function BomArea() {
             <thead><tr><th>vitamin</th><th>qty</th><th>where used</th><th title="vitamin(mass =), else the catalog's mass_g; blank: unweighed, left out of the totals">mass g</th><th>unit</th><th>total</th><th>on hand</th><th>short</th></tr></thead>
             <tbody>
               {b.bought.map(v => (
-                <tr key={v.id} class="clickable" title={[v.name, v.supplier || v.source, v.url].filter(Boolean).join('\n') || 'not in the catalog'}
-                  onClick={() => select(v.where.map(w => (w ? `${w}/${v.id}` : v.id)))}>
+                <tr key={v.id} class="clickable" tabIndex={0} title={[v.name, v.supplier || v.source, v.url].filter(Boolean).join('\n') || 'not in the catalog'}
+                  onClick={pick(pathsOf(v.id, v.where))} onKeyDown={activateOnKey(pick(pathsOf(v.id, v.where)))}>
                   <td class="mono">{v.id}</td><td>{v.qty}</td><td class="mono dim">{v.where.map(usedIn).join(', ')}</td>
                   <td>{f(v.mass, 1)}</td><td>{f(v.unitPrice)}</td><td>{f(v.total)}</td><td>{f(v.onHand, 0)}</td>
                   <td class={v.short ? 'bad' : ''}>{v.short ? v.short : ''}</td>
@@ -68,9 +71,12 @@ export function BomArea() {
             <tbody>
               {b.boards.flatMap(d => {
                 const shut = !open.has(d.id)
+                const go = () => {
+                  select(pathsOf(d.id, d.where))
+                  setOpen(o => { const n = new Set(o); if (shut) n.add(d.id); else n.delete(d.id); return n })
+                }
                 return [
-                  <tr key={d.id} class="clickable" title={`${d.file}\nclick: highlight and show its parts`}
-                    onClick={() => { select(d.where.map(w => (w ? `${w}/${d.id}` : d.id))); setOpen(o => { const n = new Set(o); if (shut) n.add(d.id); else n.delete(d.id); return n }) }}>
+                  <tr key={d.id} class="clickable" title={`${d.file}\nclick: highlight and show its parts`} tabIndex={0} onClick={go} onKeyDown={activateOnKey(go)}>
                     <td class="mono">{shut ? '▸' : '▾'} {d.id}</td><td>{d.qty}</td><td class="mono dim">{d.where.map(usedIn).join(', ')}</td>
                     <td>{f(d.area / 100)}</td><td>{f(d.mass, 1)}</td><td>{f(d.unitPrice)}</td><td>{f(d.total)}</td><td>{f(d.onHand, 0)}</td>
                     <td class={d.short ? 'bad' : ''}>{d.short ? d.short : ''}</td>

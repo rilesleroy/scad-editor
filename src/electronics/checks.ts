@@ -315,6 +315,14 @@ function span(cu: string[], [a, b]: [string, string]) {
   return i < 0 || j < 0 ? [a, b] : cu.slice(Math.min(i, j), Math.max(i, j) + 1)
 }
 
+// drc() and connect() both need the same copper objects, on the same (immutable, cached) board
+const copperCache = new WeakMap<Board, ReturnType<typeof copper>>()
+function copperOf(b: Board) {
+  let c = copperCache.get(b)
+  if (!c) copperCache.set(b, (c = copper(b)))
+  return c
+}
+
 // --- DRC ------------------------------------------------------------------------------------------
 
 /** 0.1 → "0.10", 0.127 → "0.127" */
@@ -342,7 +350,7 @@ export function drc(b: Board, rules: Partial<DrcRules> = {}): Violation[] {
   }
 
   // clearance and shorts: the closest approach of each pair of copper objects on any shared layer
-  const { cu, srcs, items } = copper(b)
+  const { cu, srcs, items } = copperOf(b)
   const worst = new Map<string, { g: number; a: Item; b: Item }>()
   for (const list of group(items, it => it.layer).values()) pairs(list, r.minClearance, (x, y) => {
     const sx = srcs[x.src], sy = srcs[y.src]
@@ -471,7 +479,7 @@ const connCache = new WeakMap<Board, Connectivity & { ends: [Src, Src][] }>()
 function connect(b: Board) {
   const hit = connCache.get(b)
   if (hit) return hit
-  const { srcs, items } = copper(b)
+  const { srcs, items } = copperOf(b)
   const parent = srcs.map((_, i) => i)
   const find = (i: number) => { while (parent[i] !== i) i = parent[i] = parent[parent[i]]; return i }
   const join = (i: number, j: number) => { parent[find(i)] = find(j) }

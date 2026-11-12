@@ -2,7 +2,7 @@
 // vitamin in the BOM, and interference().
 import { readFileSync } from 'node:fs'
 import { beforeAll, describe, expect, test } from 'vitest'
-import { bomCsv, bomText, COMPONENT_G, massOf, parseCatalog, partsBom } from '../src/analysis/bom'
+import { bomCsv, bomText, COMPONENT_G, massOf, parseCatalog, partsBom, shoppingList } from '../src/analysis/bom'
 import { bom } from '../src/electronics/checks'
 import type { Kernel } from '../src/kernel/geometry'
 import { evaluate, type EvalResult } from '../src/kernel/run'
@@ -121,7 +121,9 @@ check("clear", interference() == []);`, {}, 'zyn_node/demo.scad')
     const d = b.boards[0]
     expect(d).toMatchObject({ id: 'zyn_epd_board', qty: 1, where: [''], name: 'EPD booster', total: 4.5, short: 0 })
     expect(d.lines).toEqual(bom(part(r, 'zyn_epd_board').board!.parts))
-    expect(b.totals).toMatchObject({ cost: 4.5, unpriced: 0, toBuy: 1, toPrint: 1 })
+    // the board is in stock, so toBuy (units) is 0 and the shopping list is empty
+    expect(b.totals).toMatchObject({ cost: 4.5, unpriced: 0, toBuy: 0, toPrint: 1 })
+    expect(shoppingList(b)).toBe('')
     expect(b.totals.mass).toBeCloseTo(b.printed[0].mass + d.mass!, 9)
     expect(bomCsv(b)).toMatch(/\r\nboard,zyn_epd_board,EPD booster,/)
     expect(bomCsv(b).split('\r\n').filter(l => l.startsWith('component,'))).toHaveLength(d.lines.length)

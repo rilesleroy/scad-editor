@@ -146,7 +146,12 @@ effect(() => {
   const p = active.value, auto = autoRun.value
   void text.value
   clearTimeout(timer)
-  if (!isNetlist(p)) { watched = null; circuitRun.value = null; return }
+  if (!isNetlist(p)) {
+    watched = null
+    circuitRun.value = null
+    if (current) stopWorker() // the run belongs to a netlist that is no longer open
+    return
+  }
   const fresh = p !== watched
   watched = p
   if (fresh) circuitRun.value = runs.get(p) ?? null
@@ -161,6 +166,15 @@ export function runCircuit() {
   track('circuit:run')
   clearTimeout(timer)
   check(p, true)
+}
+
+/** Stop the run in progress (the header's Cancel); the worker would otherwise hold the CPU to its timeout. */
+export function cancelCircuit() {
+  const c = current
+  if (!c) return
+  track('circuit:cancel')
+  stopWorker()
+  keepRun({ ...(runs.get(c.path) ?? blank(c.path)), running: false, error: 'cancelled', at: Date.now(), text: c.text })
 }
 
 async function newCircuit() {
@@ -185,7 +199,8 @@ export function CircuitHeader() {
       <label class="check-label" title="simulate again as you type">
         <input type="checkbox" checked={autoRun.value} onChange={e => setAuto(e.currentTarget.checked)} />auto
       </label>
-      {ok && (run?.running ? <span class="circuit-spin" role="status" aria-label="simulating" />
+      {ok && (run?.running ? <><span class="circuit-spin" role="status" aria-label="simulating" />
+        <button class="small" onClick={cancelCircuit} title="stop the simulation">Cancel</button></>
         : errors ? <span class="bad small">{errors} error{errors > 1 ? 's' : ''}</span>
         : run?.error ? <span class="bad small" title={run.error}>failed</span>
         : run?.output ? <span class="dim small">{run.output.ms < 10 ? run.output.ms.toFixed(1) : Math.round(run.output.ms)} ms</span> : null)}
@@ -368,31 +383,41 @@ function Sweep({ r }: { r: Sweepable }) {
   )
 }
 
+/** Where the trace falls through `target` scanning from `from` outward (step −1 left, +1 right), or null. */
+function crossing(db: Float64Array, x: Float64Array, from: number, step: 1 | -1, target: number): number | null {
+  for (let i = from + step; i >= 0 && i < db.length; i += step) {
+    const inner = i - step, outer = i // inner is the sample nearer the passband
+    const a = db[inner], b = db[outer]
+    if (!(b <= target)) continue
+    // interpolate in log frequency, like the plot draws it
+    const u = Number.isFinite(a) && a !== b ? (a - target) / (a - b) : 1
+    const xa = Math.log10(x[inner]), xb = Math.log10(x[outer])
+    return 10 ** (xa + u * (xb - xa))
+  }
+  return null
+}
+
 function AcReadout({ x, ac }: { x: Float64Array; ac: { name: string; color: string; db: Float64Array }[] }) {
   const rows = ac.map(t => {
-    const i0 = t.db.findIndex(Number.isFinite)
-    if (i0 < 0) return { ...t, f0: NaN, g0: NaN, f3: null }
-    const g0 = t.db[i0], target = g0 - 3
-    let f3: number | null = null
-    for (let i = i0 + 1; i < t.db.length; i++) {
-      const a = t.db[i - 1], b = t.db[i]
-      if (!(b <= target)) continue
-      // interpolate in log frequency, like the plot draws it
-      const u = Number.isFinite(a) && a !== b ? (a - target) / (a - b) : 1
-      f3 = 10 ** (Math.log10(x[i - 1]) + u * (Math.log10(x[i]) - Math.log10(x[i - 1])))
-      break
-    }
+    // the reference is the passband (the sweep's highest gain), not the first sample: a high-pass or a
+    // band-pass starts already down 3 dB, which the first-sample reference reported as "not reached"
+    let g0 = -Infinity, i0 = -1
+    for (let i = 0; i < t.db.length; i++) if (Number.isFinite(t.db[i]) && t.db[i] > g0) { g0 = t.db[i]; i0 = i }
+    if (i0 < 0) return { ...t, f0: NaN, g0: NaN, f3: [] as number[] }
+    const target = g0 - 3
+    // outward from the peak: a low-pass crosses on the right, a high-pass on the left, a band-pass both
+    const f3 = [crossing(t.db, x, i0, -1, target), crossing(t.db, x, i0, 1, target)].filter((f): f is number => f !== null)
     return { ...t, f0: x[i0], g0, f3 }
   })
   return (
     <table class="grid-table circuit-readout">
-      <thead><tr><th>trace</th><th>{Number.isFinite(rows[0].f0) ? `gain at ${eng(rows[0].f0, 'Hz')}` : 'gain'}</th><th /><th>−3 dB</th></tr></thead>
+      <thead><tr><th>trace</th><th>passband gain</th><th /><th>−3 dB</th></tr></thead>
       <tbody>{rows.map(t => (
         <tr key={t.name}>
           <td class="mono"><i class="swatch" style={{ background: t.color }} />{t.name}</td>
-          <td class="mono">{Number.isFinite(t.g0) ? `${t.g0.toFixed(2)} dB` : '–'}</td>
+          <td class="mono" title={Number.isFinite(t.f0) ? `peak at ${eng(t.f0, 'Hz')}` : ''}>{Number.isFinite(t.g0) ? `${t.g0.toFixed(2)} dB` : '–'}</td>
           <td class="mono dim">{Number.isFinite(t.g0) ? `×${eng(10 ** (t.g0 / 20), '', 3)}` : ''}</td>
-          <td class="mono">{t.f3 === null ? <span class="dim">not reached</span> : eng(t.f3, 'Hz', 3)}</td>
+          <td class="mono">{t.f3.length ? t.f3.map(f => eng(f, 'Hz', 3)).join(' – ') : <span class="dim">not reached</span>}</td>
         </tr>
       ))}</tbody>
     </table>

@@ -14,6 +14,18 @@ test('parseValue: SPICE suffixes, 4k7 style, units ignored', () => {
   for (const s of ['', 'k', 'abc', '1.5k3', '1e3k7', '1-2', '1 2']) expect(parseValue(s), s).toBeNull()
 })
 
+test('parseValue: a part number is not a quantity (RKM takes one digit)', () => {
+  // "1N4148" used to parse as 1.4148 nF, and isNum() accepted it: a silently different circuit
+  for (const s of ['1N4148', '1N4007', '1N5819', '2N3904', '1N4148TR']) expect(parseValue(s), s).toBeNull()
+  // the RKM form still parses, with its single multiplier digit
+  expect(parseValue('4k7')).toBe(4700)
+  expect(parseValue('2u2')).toBeCloseTo(2.2e-6, 15)
+  expect(parseValue('1k2')).toBe(1200)
+  expect(parseValue('1n5')).toBeCloseTo(1.5e-9, 20)
+  expect(parseValue('4r7')).toBeNull() // 'r' isn't a suffix
+  expect(parseValue('1k47')).toBeNull() // two digits was never RKM
+})
+
 test('lines: title, comments, continuations, case, ground aliases', () => {
   const n = parseNetlist(`My filter
 * a comment

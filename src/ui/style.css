@@ -184,7 +184,7 @@ body.dragging canvas, body.dragging .cm-editor { pointer-events: none; }
 .keys .ok { color: var(--ok); }
 .key-row { display: flex; gap: 4px; }
 .key-row input { flex: 1; min-width: 0; padding: 3px 5px; }
-button.link { background: none; border: none; color: var(--dim); padding: 0; text-align: left; text-decoration: underline; }
+button.link { background: none; border: none; color: var(--dim); padding: 5px 0; text-align: left; text-decoration: underline; }
 .messages { flex: 1; overflow: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; min-height: 0; }
 .msg { white-space: pre-wrap; word-break: break-word; line-height: 1.45; padding: 6px 9px; border-radius: calc(var(--radius) + 1px); }
 .msg.user { background: var(--user-msg); align-self: flex-end; max-width: 92%; }
@@ -207,7 +207,7 @@ button.link { background: none; border: none; color: var(--dim); padding: 0; tex
 .proposal { display: flex; align-items: center; gap: 6px; padding: 6px 8px; margin: 0 6px; background: var(--panel); border: 1px solid var(--accent); border-radius: var(--radius); font-size: 12px; }
 .proposal button { flex: none; }
 .prefs { display: flex; flex-direction: column; gap: 4px; border-top: 1px solid var(--line); padding-top: 6px; }
-.prefs-toggle { align-self: flex-start; text-transform: uppercase; letter-spacing: 0.05em; font-size: 11px; }
+.prefs-toggle { align-self: flex-start; text-transform: uppercase; letter-spacing: 0.05em; font-size: 11px; padding: 7px 0; }
 .prefs-body { display: flex; flex-direction: column; gap: 4px; }
 .prefs-group { color: var(--dim); font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; margin-top: 4px; }
 .prefs label.row input[type=number] { width: 70px; flex: none; font-family: inherit; }

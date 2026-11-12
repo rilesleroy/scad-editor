@@ -5,11 +5,11 @@ import { Fragment } from 'preact'
 import { useMemo, useState } from 'preact/hooks'
 import { eng, parseLength } from '../electronics/calc'
 import { boardRules, bom, bomCsv, DEFAULT_RULES, traceCapacity, type BomLine, type BomPart, type Rules, type Violation } from '../electronics/checks'
-import type { Schematic } from '../electronics/schematic'
+import { parseSchematic, type Schematic } from '../electronics/schematic'
 import { board, boardPath, checks, focusPcb, rules, schematic, selectedNet, selectedRef, setRules, showBoard, showSchematic } from '../electronics/state'
 import type { Board, Track, Vec2 } from '../lang/kicad'
 import { findAreas } from './areas'
-import { flash } from './store'
+import { docsRev, flash, schematics } from './store'
 import { track } from './usage'
 import { activateOnKey, copyToClipboard, download, loadLS, naturalCompare, pointInPoly, saveLS } from './util'
 import './boardchecks.css'
@@ -134,24 +134,38 @@ function RulesEditor({ b }: { b: Board }) {
 }
 
 /** What sits at a ratsnest end: a pad ("U1.3"), a via or a track end. */
-function anchorName(b: Board, net: string, p: Vec2) {
-  const pad = b.pads.find(x => x.net === net && dist(x.at, p) < 1e-6)
-  if (pad) return { label: pad.number ? `${pad.ref}.${pad.number}` : pad.ref, ref: pad.ref }
-  return { label: b.vias.some(v => v.net === net && dist(v.at, p) < 1e-6) ? 'via' : 'track end' }
+type Anchor = { label: string; ref?: string }
+const anchorKey = (net: string, p: Vec2) => `${net}\u0000${Math.round(p[0] * 1000)}\u0000${Math.round(p[1] * 1000)}`
+/** One pass over a board's pads and vias, keyed by net and the anchor rounded to 1 µm. */
+function anchorsOf(b: Board) {
+  const pads = new Map<string, Anchor>()
+  for (const p of b.pads) { const k = anchorKey(p.net, p.at); if (!pads.has(k)) pads.set(k, { label: p.number ? `${p.ref}.${p.number}` : p.ref, ref: p.ref }) }
+  const vias = new Set(b.vias.map(v => anchorKey(v.net, v.at)))
+  return (net: string, p: Vec2): Anchor => {
+    const k = anchorKey(net, p)
+    return pads.get(k) ?? { label: vias.has(k) ? 'via' : 'track end' }
+  }
+}
+
+type Found = NonNullable<typeof checks.value>
+/** checks.value can throw on a board the DRC chokes on; the error is shown instead of the lists. */
+function readChecks(): { c: Found | null; err: string | null } {
+  try { return { c: checks.value, err: null } } catch (e) { return { c: null, err: (e as Error).message } }
 }
 
 function Checks({ path, b }: { path: string; b: Board }) {
-  let c
-  try { c = checks.value } catch (e) { return <div class="bad">The checks failed: {(e as Error).message}</div> }
-  if (!c) return null
+  const { c, err } = readChecks()
+  const anchor = useMemo(() => anchorsOf(b), [b])
   // unrouted ones are listed from the ratsnest below, with lengths
+  const unrouted = useMemo(() => (c ? c.conn.unrouted.map(u => ({ ...u, len: dist(u.from, u.to), a: anchor(u.net, u.from), z: anchor(u.net, u.to) })) : []), [c, anchor])
+  if (err) return <div class="bad">The checks failed: {err}</div>
+  if (!c) return null
   const found = c.violations.filter(v => v.rule !== 'unrouted')
   const groups = new Map<string, Violation[]>()
   for (const v of found) (groups.get(v.rule) ?? groups.set(v.rule, []).get(v.rule)!).push(v)
   const rank = (r: string) => (ORDER.includes(r) ? ORDER.indexOf(r) : ORDER.length)
   const sorted = [...groups].sort((a, b) => rank(a[0]) - rank(b[0]) || naturalCompare(a[0], b[0]))
   const worst = (l: Violation[]) => (l.some(v => v.severity === 'error') ? 'error' : 'warning')
-  const unrouted = c.conn.unrouted.map(u => ({ ...u, len: dist(u.from, u.to), a: anchorName(b, u.net, u.from), z: anchorName(b, u.net, u.to) }))
   const split = new Set(unrouted.map(u => u.net)).size
   const sel = selectedNet.value
 
@@ -281,16 +295,36 @@ export const bomParts = (sch: Schematic | null, b: Board | null): BomPart[] => s
   ? sch.symbols.filter(s => !s.power).map(s => ({ ref: s.ref, value: s.value, footprint: s.footprint, dnp: s.dnp, inBom: s.inBom, fields: s.fields }))
   : (b?.components ?? []).map(c => ({ ref: c.ref, value: c.value, footprint: c.footprint, dnp: c.dnp, inBom: c.inBom, fields: c.fields }))
 
+/** The sheet a board's BOM comes from: its namesake .kicad_sch in the project, else the one on show. */
+type SheetSrc = { path: string; sch: Schematic | null; error: string | null }
+function bomSheet(bdPath: string | null, shown: SheetSrc | null): SheetSrc | null {
+  if (!bdPath) return shown
+  const path = bdPath.replace(/\.kicad_pcb$/i, '.kicad_sch')
+  const src = schematics.get(path)
+  if (src === undefined) return shown
+  try { return { path, sch: parseSchematic(src), error: null } } catch (e) { return { path, sch: null, error: (e as Error).message } }
+}
+
 function Bom() {
-  const bd = board.value, sc = schematic.value
-  const sch = sc?.sch ?? null, b = bd?.board ?? null
+  const bd = board.value, sc = schematic.value, b = bd?.board ?? null
+  const rev = docsRev.value // a sheet loading or changing re-reads it
+  // the board decides which sheet to read, not whichever one the Schematic area happens to have open
+  const sheet = useMemo(() => bomSheet(bd?.path ?? null, sc && { path: sc.path, sch: sc.sch, error: sc.error }),
+    [bd?.path, sc?.path, sc?.sch, sc?.error, rev])
+  const raw = sheet?.sch ?? null
+  const hier = !!raw?.sheets.length
+  const hasParts = !!raw?.symbols.some(s => !s.power)
+  // a hierarchical sheet's parts live in subsheets this parser doesn't merge: the board's footprints
+  // make the better BOM, and the diff would otherwise call every board part missing
+  const fallback = !!b && (!raw || hier || !hasParts)
+  const sch = fallback ? null : raw
   const { lines, left } = useMemo(() => {
     const parts = bomParts(sch, b)
     return { lines: bom(parts), left: new Set(parts.filter(p => (p.dnp || p.inBom === false) && !p.ref.startsWith('#')).map(p => p.ref)).size }
   }, [sch, b])
   const diff = useMemo(() => (sch && b ? compareParts(sch, b) : null), [sch, b])
   const keys = columns(lines), sel = selectedRef.value
-  const src = sch ? sc!.path : bd?.path ?? 'board'
+  const src = sch ? sheet?.path ?? 'schematic' : bd?.path ?? sheet?.path ?? 'board'
   const base = src.split('/').pop()!.replace(/\.kicad_(sch|pcb)$/i, '')
 
   const csv = () => { download(`${base}_bom.csv`, new Blob([bomCsv(lines)], { type: 'text/csv' })); track('boardchecks:bom csv') }
@@ -312,7 +346,10 @@ function Bom() {
         <button onClick={md} disabled={!lines.length}>Markdown</button>
         <button onClick={copy} disabled={!lines.length} title="copy the BOM as a Markdown table">Copy</button>
       </div>
-      {sc?.error && <div class="warn small">{sc.path} didn't load ({sc.error}){b && "; listing the board's footprints instead"}.</div>}
+      {sheet?.error && <div class="warn small">{sheet.path} didn't load ({sheet.error}){b && "; listing the board's footprints instead"}.</div>}
+      {fallback && raw && (hier
+        ? <div class="warn small">BOM from the board: hierarchical schematic not merged ({sheet!.path}). Its subsheets aren't read, so the parts come from the board's footprints and the schematic ↔ board diff is skipped.</div>
+        : <div class="warn small">BOM from the board: {sheet!.path} lists no parts, so the parts come from the board's footprints and the diff is skipped.</div>)}
       {!sch && bd?.error && <div class="bad small">{bd.path} didn't load: {bd.error}</div>}
       {!lines.length ? <div class="empty">No parts to list.</div> : (
         <div class="bc-scroll">

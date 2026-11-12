@@ -117,7 +117,10 @@ describe('BOM', () => {
       ['CA glue', 1, [''], 4.5, 4.5, null, null],
     ])
     expect(b.bought[1]).toMatchObject({ supplier: 'Bolts, Inc', unitMass: 1.06 })
-    expect(b.totals).toMatchObject({ unpriced: 0, unweighed: 1, toPrint: 5, toBuy: 3 }) // CA glue has no mass_g
+    // toBuy is a unit count like toPrint (3 screws + 1 glue), not the 3 BOM lines that need buying
+    expect(b.totals).toMatchObject({ unpriced: 0, unweighed: 1, toPrint: 5, toBuy: 4 }) // CA glue has no mass_g
+    const units = [...shoppingList(b).matchAll(/^(\d+) × /gm)].reduce((n, m) => n + Number(m[1]), 0)
+    expect(b.totals.toBuy).toBe(units) // the same number the shopping list asks for
     expect(b.totals.cost).toBeCloseTo(0.25 + 0.48 + 4.5)
     expect(b.totals.mass).toBeCloseTo(b.printed[0].mass + leg.mass + 0.19 + 8 * 1.06)
   })
@@ -157,7 +160,7 @@ describe('BOM', () => {
     expect(t).toMatch(/^ {2}base\/leg · petg · ×4 · /m)
     expect(t).toContain('  M3x10 SHCS ×8 · in base/leg · 0.06 ea = 0.48 · on hand 5, short 3')
     expect(t).toContain('  CA glue ×1 · in (top) · bulk · 4.5 ea = 4.5 · on hand ? · unweighed')
-    expect(t).toMatch(/^totals: cost 5\.23 · mass [\d.]+ g \(\+1 unweighed\) · 5 to print · 3 to buy$/m)
+    expect(t).toMatch(/^totals: cost 5\.23 · mass [\d.]+ g \(\+1 unweighed\) · 5 to print · 4 to buy$/m)
   })
 
   test('the real catalog joins the library ids', () => {

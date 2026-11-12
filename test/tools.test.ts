@@ -11,10 +11,12 @@ const st = vi.hoisted(() => ({
   parts: [] as unknown[],
   exports: [] as (string | undefined)[],
   scope: ((_f: string) => true) as (f: string) => boolean,
+  project: { value: null as null | { dir: string; name: string; description: string; models: string[]; lib: string[] } },
 }))
 vi.mock('../src/ui/store', () => ({
   isModel: (p: string | null | undefined) => !!p && /\.scad$/i.test(p),
   active: st.active, dirty: st.dirty, result: { value: null }, shown: { value: null },
+  project: st.project,
   fileText: (p: string) => st.files.get(p), disk: st.files,
   CATALOG: 'parts/catalog.csv',
   readFile: async (p: string) => { const t = st.files.get(p); if (t === undefined) throw new Error(`no such file: ${p}`); return t },
@@ -33,11 +35,12 @@ vi.mock('../src/ui/store', () => ({
 vi.mock('../src/agent/prompt', () => ({ systemPrompt: () => 'SYS', ideContext: () => '' }))
 
 import { EDIT } from '../src/agent/llm'
-import { runTool } from '../src/agent/tools'
+import { report, resetReports, runTool, setReportOwner } from '../src/agent/tools'
 
 beforeEach(() => {
   st.files.clear(); st.boards.clear(); st.opened.length = 0; st.parts = []; st.exports.length = 0; st.scope = () => true
-  st.active.value = null; st.dirty.value = false
+  st.active.value = null; st.dirty.value = false; st.project.value = null
+  setReportOwner(null); resetReports()
 })
 
 describe('board_info paging', () => {
@@ -107,7 +110,7 @@ describe('bom', () => {
     st.files.set('parts/catalog.csv', 'id,name,supplier,url,unit_price,mass_g,on_hand\nM3x10 SHCS,,,,0.10,1,1\n')
     const t = (await runTool('bom', {})).text
     expect(t).toContain('  M3x10 SHCS ×4 · in case · 0.1 ea = 0.4 · on hand 1, short 3')
-    expect(t).toMatch(/^totals: cost 0\.4 · mass 5\.24 g · 1 to print · 1 to buy$/m)
+    expect(t).toMatch(/^totals: cost 0\.4 · mass 5\.24 g · 1 to print · 3 to buy$/m) // 3 of the 4 screws: units, like toPrint
   })
 })
 
@@ -132,5 +135,49 @@ describe('project scope', () => {
     expect((await runTool(EDIT, { command: 'view', path: 'parts' })).text).toBe('parts/screw.scad')
     // still readable by path: scope narrows what is listed, not what can be opened
     expect((await runTool(EDIT, { command: 'view', path: 'parts/screw.scad' })).text).toContain('module foo() cylinder(1);')
+  })
+
+  test('writes are confined to the active project (its folder, model folders and libraries)', async () => {
+    st.files.set('chair/seat.scad', 'cube(1);').set('parts/screw.scad', 'cylinder(1);')
+    st.project.value = { dir: 'chair', name: 'Chair', description: '', models: [], lib: ['lib'] }
+    const outside = await runTool(EDIT, { command: 'create', path: 'parts/new.scad', file_text: 'cube(2);' })
+    expect(outside).toEqual({ text: 'refused: parts/new.scad is outside the active project', isError: true })
+    expect(st.files.has('parts/new.scad')).toBe(false)
+    const editOutside = await runTool(EDIT, { command: 'str_replace', path: 'parts/screw.scad', old_str: 'cylinder(1);', new_str: 'cylinder(2);' })
+    expect(editOutside.text).toBe('refused: parts/screw.scad is outside the active project')
+    expect(st.files.get('parts/screw.scad')).toBe('cylinder(1);')
+    // the project folder and its libs are writable
+    expect((await runTool(EDIT, { command: 'create', path: 'chair/new.scad', file_text: 'cube(2);' })).isError).toBeFalsy()
+    expect((await runTool(EDIT, { command: 'create', path: 'lib/shared.scad', file_text: 'cube(3);' })).isError).toBeFalsy()
+    // reading outside is still fine
+    expect((await runTool(EDIT, { command: 'view', path: 'parts/screw.scad' })).text).toContain('cylinder(1);')
+  })
+
+  test('with no active project, writes reach the whole tree', async () => {
+    st.project.value = null
+    const out = await runTool(EDIT, { command: 'create', path: 'parts/new.scad', file_text: 'cube(2);' })
+    expect(out.isError).toBeFalsy()
+    expect(st.files.get('parts/new.scad')).toBe('cube(2);')
+  })
+})
+
+describe('report dedupe per owner', () => {
+  const res = () => ({
+    ok: true, diags: [], parts: [{ name: 'case', kind: 'printed', count: 1, bbox: null, bodies: 1, volume: 1000 }],
+    checks: [{ label: 'one body', pass: true }], echo: [], stats: { evalMs: 0, geomMs: 0, nodes: 0 },
+  }) as never
+
+  test('each owner (the main agent or a sub-agent) sees its own report in full once', () => {
+    st.active.value = 'chair/seat.scad'
+    setReportOwner('agent-1')
+    expect(report(res(), true)).toContain('check ✓ one body') // agent 1's first report
+    expect(report(res(), true)).not.toContain('one body') // and then it is deduped for agent 1
+    setReportOwner(null)
+    expect(report(res(), true)).toContain('check ✓ one body') // the main agent has not seen it yet
+    expect(report(res(), true)).not.toContain('one body')
+    setReportOwner('agent-2')
+    expect(report(res(), true)).toContain('check ✓ one body') // nor has agent 2
+    setReportOwner('agent-1')
+    expect(report(res(), true)).not.toContain('one body') // agent 1's state survived the others
   })
 })

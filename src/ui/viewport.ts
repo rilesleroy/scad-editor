@@ -57,6 +57,7 @@ export const LOOKS: Record<Look, LookSpec> = {
 }
 // ponytail: smoothing hashes every vertex on the main thread; past this many triangles parts stay faceted
 const SMOOTH_LIMIT = 150_000
+const DEFAULT_PALETTE = ['#f2c14e', '#5fa8d3', '#e07a5f', '#81b29a', '#b388eb', '#f4a261']
 export type Measure = { a: [number, number, number]; b: [number, number, number] | null }
 /** Screen direction (x right, y down, unit length) and depth of each world axis, for the navigation gizmo. */
 export type Gizmo = { axis: 'x' | 'y' | 'z'; x: number; y: number; z: number }[]
@@ -100,8 +101,15 @@ const EDGE_LIMIT = 200_000
 const edgesOf = (geo: THREE.BufferGeometry) =>
   geo.getAttribute('position').count / 3 > EDGE_LIMIT ? new THREE.BufferGeometry() : new THREE.EdgesGeometry(geo, 25)
 
-/** colors: what solid shading shows (colour mode applied); own: the model's own colours, for agent snapshots */
-type PartMesh = { mesh: THREE.Mesh; edges: THREE.LineSegments; cap: THREE.Mesh; tri: Int32Array; name: string; kind: string; colors: Float32Array; own: Float32Array }
+/** colors: what solid shading shows (colour mode applied); own: the model's own colours, for agent snapshots;
+ *  tint: each triangle's instance colour (null where the part's base colour applies); base/explicit: the part's
+ *  own colour before the colour mode, and whether code set it (so a palette change leaves it alone). */
+type PartMesh = {
+  mesh: THREE.Mesh; edges: THREE.LineSegments; cap: THREE.Mesh; tri: Int32Array
+  name: string; kind: string
+  colors: Float32Array; own: Float32Array
+  tint: (THREE.Color | null)[]; base: THREE.Color; explicit: boolean; index: number
+}
 
 export class Viewport {
   renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true })
@@ -115,6 +123,9 @@ export class Viewport {
   overlays = new THREE.Group()
   ghosts = new THREE.Group()
   boxes = new THREE.Group()
+  /** BoxHelpers kept alive across overlay and pose changes, keyed by the part mesh they wrap. */
+  private boxHelpers = new Map<THREE.Mesh, THREE.BoxHelper>()
+  private cogMark: THREE.Object3D | null = null
   axes = new THREE.AxesHelper(20)
   overlayFlags: Overlays = { ...OVERLAYS }
   colorMode: ColorMode = 'part'
@@ -179,49 +190,73 @@ export class Viewport {
     const canvas = this.renderer.domElement
     canvas.addEventListener('pointerdown', e => {
       this.down = { x: e.clientX, y: e.clientY }
-      // Blender: middle drag orbits, Shift+middle pans, Ctrl+middle zooms
-      if (this.navigation === 'blender' && e.button === 1) {
-        this.controls.mouseButtons.MIDDLE = e.shiftKey ? THREE.MOUSE.PAN : e.ctrlKey ? THREE.MOUSE.DOLLY : THREE.MOUSE.ROTATE
+      if (this.navigation === 'blender') {
+        // Blender: middle drag orbits, Shift+middle pans, Ctrl+middle zooms. Trackpads have no middle
+        // button, so Alt+left drags pan, and Alt+Shift+left orbits.
+        if (e.button === 0) this.controls.mouseButtons.LEFT = e.altKey ? (e.shiftKey ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN) : null
+        else if (e.button === 1) this.controls.mouseButtons.MIDDLE = e.shiftKey ? THREE.MOUSE.PAN : e.ctrlKey ? THREE.MOUSE.DOLLY : THREE.MOUSE.ROTATE
       }
     }, { capture: true })
     canvas.addEventListener('pointerup', e => {
       if (e.button === 0 && Math.hypot(e.clientX - this.down.x, e.clientY - this.down.y) < 4) this.pick(e)
     })
+    // a lost context must be allowed to come back; the rebuilt resources mark the view for a redraw
+    canvas.addEventListener('webglcontextlost', e => e.preventDefault())
+    canvas.addEventListener('webglcontextrestored', () => { this.dirty = true })
     this.observer = new ResizeObserver(() => this.resize())
     this.observer.observe(el)
     this.resize()
-    // a move to a monitor with another pixel ratio doesn't resize the element: watch the ratio itself
-    const watchRatio = () => matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener('change', () => { if (!this.gone) { this.resize(); watchRatio() } }, { once: true })
-    watchRatio()
+    this.watchDpr()
     this.view(initial)
-    this.renderer.setAnimationLoop(() => {
-      // damping keeps `change` firing while the view settles; otherwise idle viewports cost nothing
-      this.controls.update()
-      if (!this.dirty) return
-      this.dirty = false
-      this.sun.target.position.copy(this.controls.target)
-      this.renderer.render(this.scene, this.camera)
-      const inv = this.camera.matrixWorldInverse
-      this.onGizmo((['x', 'y', 'z'] as const).map((axis, i) => {
-        const v = new THREE.Vector3().setComponent(i, 1).transformDirection(inv)
-        return { axis, x: v.x, y: -v.y, z: v.z }
-      }))
-    })
+    this.renderer.setAnimationLoop(this.tick)
   }
 
   private gone = false
+  /** The media query for the current pixel ratio (re-armed when the ratio changes), and its handler. */
+  private dprQuery: MediaQueryList | null = null
+  private onDprChange = () => {
+    if (this.gone) return
+    this.resize()
+    this.watchDpr()
+  }
+
+  /** Watch for a move to a monitor with another pixel ratio: it doesn't resize the element. */
+  private watchDpr() {
+    this.dprQuery?.removeEventListener('change', this.onDprChange)
+    this.dprQuery = null
+    if (this.gone) return
+    this.dprQuery = matchMedia(`(resolution: ${devicePixelRatio}dppx)`)
+    this.dprQuery.addEventListener('change', this.onDprChange, { once: true })
+  }
+
+  /** One animation-loop step. Damping keeps `change` firing while the view settles; otherwise an idle viewport costs nothing. */
+  private tick = () => {
+    this.controls.update()
+    if (!this.dirty) return
+    this.dirty = false
+    this.sun.target.position.copy(this.controls.target)
+    this.renderer.render(this.scene, this.camera)
+    const inv = this.camera.matrixWorldInverse
+    this.onGizmo((['x', 'y', 'z'] as const).map((axis, i) => {
+      const v = new THREE.Vector3().setComponent(i, 1).transformDirection(inv)
+      return { axis, x: v.x, y: -v.y, z: v.z }
+    }))
+  }
 
   /** Show this viewport in another element (its area moved, or came back with its workspace). */
   attach(el: HTMLElement) {
+    if (this.gone) return
     this.el = el
     el.appendChild(this.renderer.domElement)
     this.observer.disconnect()
     this.observer.observe(el)
     this.resize()
+    this.renderer.setAnimationLoop(this.tick)
   }
 
   /** Take the canvas out of the page but keep the camera and scene (the area may come back). */
   detach() {
+    this.renderer.setAnimationLoop(null) // nothing to draw while off the page
     this.observer.disconnect()
     this.renderer.domElement.remove()
   }
@@ -230,9 +265,12 @@ export class Viewport {
   destroy() {
     this.gone = true
     this.renderer.setAnimationLoop(null)
+    this.dprQuery?.removeEventListener('change', this.onDprChange)
+    this.dprQuery = null
     this.observer.disconnect()
     this.controls.dispose()
     dispose(this.scene)
+    this.boxHelpers.clear()
     dropEnvironment(this.renderer)
     this.renderer.dispose()
     this.renderer.forceContextLoss()
@@ -263,7 +301,7 @@ export class Viewport {
     return g
   }
 
-  /** Colours from the active theme. */
+  /** Colours from the active theme: the meshes stay, their colours, edges and materials follow it. */
   setColors(c: SceneColors, dark: boolean) {
     this.colors = c
     this.darkTheme = dark
@@ -277,9 +315,8 @@ export class Viewport {
     this.applyLights()
     // the selection keeps its geometry; only its colour follows the theme
     this.highlightMesh?.traverse(o => { if (o instanceof THREE.Mesh || o instanceof THREE.LineSegments) (o.material as THREE.MeshBasicMaterial).color.set(c.select) })
-    const last = this.last
-    this.last = null
-    this.setResult(last) // rebuild with the new palette, edge and cut colours
+    this.recolor() // new palette, edge and cut colours: no geometry rebuild
+    this.applyOverlays() // bounds helpers and the cog are in the palette/select colours too
     this.dirty = true
   }
 
@@ -289,31 +326,32 @@ export class Viewport {
   setResult(r: EvalResult | null) {
     if (r === this.last) return
     this.last = r
-    const palette = this.colors?.palette ?? ['#f2c14e', '#5fa8d3', '#e07a5f', '#81b29a', '#b388eb', '#f4a261']
+    const palette = this.colors?.palette ?? DEFAULT_PALETTE
     const instColors = instanceColors(r?.tree ?? null), instFinishes = instanceFinishes(r?.tree ?? null)
-    // the selection highlight (in overlays) stays: a rebuild for colours or theme keeps it
+    // the selection highlight (in overlays) stays: a rebuild for a pose keeps it
     for (const c of [...this.parts.children, ...this.ghosts.children]) dispose(c)
     this.parts.clear()
     this.ghosts.clear()
     this.meshes = []
+    this.clearBoxHelpers() // they wrap the meshes that just went away
     this.dirty = true
     if (!r) return
     r.parts.forEach((p, i) => {
       const { positions, tri } = this.pose === 'print' && p.print ? p.print : p
       const geo = triGeometry(positions)
-      const base = parseColor(p.color) ?? (p.material ? parseColor(FINISHES[p.material].color) : null) ?? new THREE.Color(palette[i % palette.length])
-      const mode = this.colorMode
-      const flat = mode === 'single' ? new THREE.Color('#b9b4ad')
-        : mode === 'random' ? new THREE.Color().setHSL((hash(p.name) % 360) / 360, 0.55, 0.6)
-        : mode === 'material' ? new THREE.Color(this.materialColors.get(p.name) ?? '#9aa3ad')
-        : null
+      const ownColor = parseColor(p.color) ?? (p.material ? parseColor(FINISHES[p.material].color) : null)
+      const explicit = !!ownColor
+      const base = ownColor ?? new THREE.Color(palette[i % palette.length])
+      const flat = this.flatColor(p.name)
       const look = LOOKS[this.look]
       // PBR: a material index per triangle into `used` (0: no finish)
       const used: (string | null)[] = [null], fin = look.pbr ? new Uint8Array(tri.length) : null
       const col = new Float32Array(positions.length), own = new Float32Array(positions.length)
+      const tint = new Array<THREE.Color | null>(tri.length)
       for (let t = 0; t < tri.length; t++) {
-        const o = instColors.get(tri[t]) ?? base, c = flat ?? o
-        for (let k = 0; k < 3; k++) { col.set([c.r, c.g, c.b], 9 * t + 3 * k); own.set([o.r, o.g, o.b], 9 * t + 3 * k) }
+        const oc = instColors.get(tri[t]) ?? null, c = flat ?? oc ?? base
+        tint[t] = oc
+        for (let k = 0; k < 3; k++) { col.set([c.r, c.g, c.b], 9 * t + 3 * k); own.set([(oc ?? base).r, (oc ?? base).g, (oc ?? base).b], 9 * t + 3 * k) }
         if (fin) {
           const f = instFinishes.get(tri[t]) ?? p.material ?? null
           const at = used.indexOf(f)
@@ -337,8 +375,10 @@ export class Viewport {
       const edges = new THREE.LineSegments(edgesOf(geo), new THREE.LineBasicMaterial({ toneMapped: false, color: edgeColor, transparent: look.edgeOpacity < 1, opacity: look.edgeOpacity, clippingPlanes }))
       const cap = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ toneMapped: false, color: this.colors?.cut ?? '#c8553d', side: THREE.BackSide, clippingPlanes }))
       mesh.add(edges, cap)
+      // the inverted hull displaces along vertex normals: without any (a flat, over-SMOOTH_LIMIT part) it would vanish
+      if (look.outline && !geo.getAttribute('normal')) geo.computeVertexNormals()
       if (look.outline) mesh.add(this.silhouette(geo, this.colors?.edges ?? '#15171a'))
-      const pm: PartMesh = { mesh, edges, cap, tri, name: p.name, kind: p.kind, colors: col, own }
+      const pm: PartMesh = { mesh, edges, cap, tri, name: p.name, kind: p.kind, colors: col, own, tint, base, explicit, index: i }
       mesh.visible = this.shows(pm)
       this.parts.add(mesh)
       this.meshes.push(pm)
@@ -366,7 +406,12 @@ export class Viewport {
 
   /** Offsets for Print layout and Exploded; ghosts are in assembled pose, so both hide them. */
   private applyPose() {
-    const boxes = this.meshes.map(m => { if (this.pose === 'print' && m.kind !== 'printed') return null; const g = m.mesh.geometry; g.computeBoundingBox(); const b = g.boundingBox!; return b.isEmpty() ? null : [b.min.toArray(), b.max.toArray()] as [number[], number[]] })
+    const boxes = this.meshes.map(m => {
+      if (this.pose === 'print' && m.kind !== 'printed') return null
+      // triGeometry cached it at build time; the pose only moves the mesh, never its geometry
+      const b = m.mesh.geometry.boundingBox ?? (m.mesh.geometry.computeBoundingBox(), m.mesh.geometry.boundingBox)!
+      return b.isEmpty() ? null : [b.min.toArray(), b.max.toArray()] as [number[], number[]]
+    })
     const off = this.pose === 'print' ? bedLayout(boxes) : this.pose === 'exploded' ? explode(boxes, this.explode) : null
     this.meshes.forEach((m, i) => m.mesh.position.fromArray(off?.[i] ?? [0, 0, 0]))
     this.applyOverlays()
@@ -387,6 +432,49 @@ export class Viewport {
       attr.needsUpdate = true
     }
     this.dirty = true
+  }
+
+  /** The one colour every non-instance triangle of a part gets in the current colour mode (null for 'part'). */
+  private flatColor(name: string): THREE.Color | null {
+    switch (this.colorMode) {
+      case 'single': return new THREE.Color('#b9b4ad')
+      case 'random': return new THREE.Color().setHSL((hash(name) % 360) / 360, 0.55, 0.6)
+      case 'material': return new THREE.Color(this.materialColors.get(name) ?? '#9aa3ad')
+      default: return null
+    }
+  }
+
+  /** Rewrite every part's colours in place after the palette or colour mode changed: geometry and
+   *  materials stay, so switching themes doesn't rebuild the model. */
+  private recolor() {
+    const palette = this.colors?.palette ?? DEFAULT_PALETTE
+    const look = LOOKS[this.look]
+    const edgeTheme = this.colors?.edges ?? '#15171a'
+    for (const m of this.meshes) {
+      const base = m.explicit ? m.base : new THREE.Color(palette[m.index % palette.length])
+      m.base = base
+      for (let t = 0; t < m.tri.length; t++) {
+        const c = m.tint[t] ?? base, at = 9 * t
+        m.own[at] = m.own[at + 3] = m.own[at + 6] = c.r
+        m.own[at + 1] = m.own[at + 4] = m.own[at + 7] = c.g
+        m.own[at + 2] = m.own[at + 5] = m.own[at + 8] = c.b
+      }
+      const flat = this.flatColor(m.name)
+      if (flat) for (let v = 0; v < m.colors.length; v += 3) { m.colors[v] = flat.r; m.colors[v + 1] = flat.g; m.colors[v + 2] = flat.b }
+      else m.colors.set(m.own)
+      const edgeColor = look.edges === 'palette' ? palette[m.index % palette.length] : look.edges === 'white' ? '#ffffff' : edgeTheme
+      ;(m.edges.material as THREE.LineBasicMaterial).color.set(edgeColor)
+      for (const o of m.mesh.children) if (o.userData.silhouette) ((o as THREE.Mesh).material as THREE.MeshBasicMaterial).color.set(edgeTheme)
+    }
+    this.applyHeat() // a heat map, if one is on, is written over the new colours
+    this.applyDisplay() // material tints, cut faces and silhouettes
+    this.dirty = true
+  }
+
+  /** Drop every cached bounds helper (the meshes they wrapped are going away). */
+  private clearBoxHelpers() {
+    for (const h of this.boxHelpers.values()) { this.boxes.remove(h); dispose(h) }
+    this.boxHelpers.clear()
   }
 
   setDisplay(d: Display) {
@@ -553,7 +641,10 @@ export class Viewport {
 
   /** Local view: show only these parts (null: all) and frame them. */
   setIsolated(names: string[] | null) {
-    this.isolated = names?.length ? new Set(names) : null
+    const next = names?.length ? new Set(names) : null
+    const cur = this.isolated
+    if (next === cur || (next && cur && next.size === cur.size && [...next].every(n => cur.has(n)))) return
+    this.isolated = next
     this.applyVisibility()
     this.frame(this.bounds())
   }
@@ -597,11 +688,23 @@ export class Viewport {
     this.grid.visible = o.grid
     this.axes.visible = o.axes
     this.ghosts.visible = o.ghosts && !this.preview && this.pose === 'assembled' // ghosts stay where they were placed
-    for (const c of this.boxes.children) dispose(c)
-    this.boxes.clear()
-    if (o.bounds) for (const m of this.meshes) if (m.mesh.visible) this.boxes.add(new THREE.BoxHelper(m.mesh, this.colors?.palette[1] ?? '#5fa8d3'))
+    // bounds helpers are kept alive and re-measured: a pose moves the part, not its geometry
+    const color = this.colors?.palette[1] ?? '#5fa8d3'
+    const want = new Set<THREE.Mesh>()
+    if (o.bounds) for (const m of this.meshes) if (m.mesh.visible) want.add(m.mesh)
+    for (const [mesh, h] of this.boxHelpers) if (!want.has(mesh)) { this.boxHelpers.delete(mesh); this.boxes.remove(h); dispose(h) }
+    for (const mesh of want) {
+      let h = this.boxHelpers.get(mesh)
+      if (!h) { h = new THREE.BoxHelper(mesh, color); this.boxHelpers.set(mesh, h); this.boxes.add(h) }
+      ;(h.material as THREE.LineBasicMaterial).color.set(color)
+      h.update()
+    }
+    if (this.cogMark) { dispose(this.cogMark); this.boxes.remove(this.cogMark); this.cogMark = null }
     // the cog is of the assembly as placed: other poses move the parts away from it
-    if (o.cog && this.cog && this.pose === 'assembled') this.boxes.add(cogMarker(this.cog, 0.04 * this.bounds().getSize(new THREE.Vector3()).length(), this.colors?.select ?? '#ff9f1c'))
+    if (o.cog && this.cog && this.pose === 'assembled') {
+      this.cogMark = cogMarker(this.cog, 0.04 * this.bounds().getSize(new THREE.Vector3()).length(), this.colors?.select ?? '#ff9f1c')
+      this.boxes.add(this.cogMark)
+    }
     this.dirty = true
   }
 
@@ -614,9 +717,7 @@ export class Viewport {
     if (mode === this.colorMode && !materialColors) return
     this.colorMode = mode
     if (materialColors) this.materialColors = materialColors
-    const last = this.last
-    this.last = null
-    this.setResult(last)
+    this.recolor() // the meshes keep their geometry; only the colour attribute changes
   }
 
   setFov(deg: number) {
@@ -766,49 +867,99 @@ export class Viewport {
   /** Labeled grid of views (iso, front, top, right) as base64 PNG, for the agent. */
   snapshot(views: string[]): string | null {
     if (!this.meshes.length) return null
-    // the agent sees the model, not the user's view state: all parts, solid, uncut, own colours, no selection or preview
-    const { display, section, preview, heat, look, pose } = this
-    const rebuild = () => { const last = this.last; this.last = null; this.setResult(last) }
-    if (pose !== 'assembled') { this.pose = 'assembled'; rebuild() } // not the bed layout or exploded
+    // the agent sees the model, not the user's view state: assembled, solid, uncut, own colours, no selection or preview
+    const { preview, pose } = this
     const background = this.scene.background
-    this.setLook('standard') // the agent reads shapes best in the plain look
-    for (const m of this.meshes) m.mesh.visible = true
-    if (this.highlightMesh) this.highlightMesh.visible = false
-    const { overlayFlags } = this
-    this.overlayFlags = { ...OVERLAYS }
-    this.boxes.visible = this.measureGroup.visible = false
-    this.setDisplay('solid')
-    this.setHeat(null)
-    for (const m of this.meshes) { // the model's own colours, whatever the colour mode
-      const attr = m.mesh.geometry.getAttribute('color') as THREE.BufferAttribute
-      ;(attr.array as Float32Array).set(m.own)
-      attr.needsUpdate = true
-    }
-    this.preview = null
-    this.setSection(null)
+    const environment = this.scene.environment
+    const hemi = this.hemi.intensity
+    const clipNormal = this.clip.normal.clone(), clipConstant = this.clip.constant
+    const partsVisible = this.parts.visible, overlaysVisible = this.overlays.visible
+    const boxesVisible = this.boxes.visible, measureVisible = this.measureGroup.visible
+    const ghostsVisible = this.ghosts.visible
+    const highlightVisible = this.highlightMesh?.visible
     if (preview) { preview.visible = false; this.parts.visible = this.overlays.visible = true }
-    this.scene.background = new THREE.Color(this.darkTheme ? '#1b1d21' : '#e9ecf1')
+    this.preview = null
+    // ghosts are drawn in the assembled pose, so they belong in the snapshot whatever pose the user is in
+    this.ghosts.visible = this.overlayFlags.ghosts && !preview
+    // print pose draws other geometry, so it is the one case that needs one rebuild; exploded is only offsets
+    const swappedPose = pose === 'print'
+    if (swappedPose) { this.pose = 'assembled'; const last = this.last; this.last = null; this.setResult(last) }
+    const meshes = this.meshes
+    const saved = meshes.map(m => ({
+      material: m.mesh.material,
+      edgeMaterial: m.edges.material,
+      position: m.mesh.position.clone(),
+      visible: m.mesh.visible,
+      edges: m.edges.visible,
+      cap: m.cap.visible,
+      silhouettes: m.mesh.children.filter(o => o.userData.silhouette).map(o => [o, o.visible] as const),
+    }))
+    // one plain material for every part, instead of rebuilding each part's materials for the plain look
+    const plain = new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 0.75, metalness: 0.05, clippingPlanes: [this.clip] })
+    const edge = new THREE.LineBasicMaterial({ toneMapped: false, color: this.colors?.edges ?? '#15171a', transparent: true, opacity: 0.55, clippingPlanes: [this.clip] })
     try {
+      this.clip.set(new THREE.Vector3(0, 0, -1), OFF) // uncut
+      this.scene.environment = null // the plain look has no room environment
+      this.hemi.intensity = this.colors?.light[0] ?? 1.4
+      this.scene.background = new THREE.Color(this.darkTheme ? '#1b1d21' : '#e9ecf1')
+      if (this.highlightMesh) this.highlightMesh.visible = false
+      this.boxes.visible = this.measureGroup.visible = false
+      for (const m of meshes) {
+        m.mesh.material = plain
+        m.edges.material = edge // the standard look's feature edges, whatever the user's look
+        m.mesh.visible = true
+        m.mesh.position.set(0, 0, 0) // the assembled pose: no exploded/bed offsets
+        m.edges.visible = true
+        m.cap.visible = false
+        for (const o of m.mesh.children) if (o.userData.silhouette) o.visible = false
+        const attr = m.mesh.geometry.getAttribute('color') as THREE.BufferAttribute
+        ;(attr.array as Float32Array).set(m.own) // the model's own colours, whatever the colour mode
+        attr.needsUpdate = true
+      }
       return this.drawViews(views)
     } finally {
+      this.clip.normal.copy(clipNormal)
+      this.clip.constant = clipConstant
+      this.scene.environment = environment
+      this.hemi.intensity = hemi
       this.scene.background = background
-      this.overlayFlags = overlayFlags
-      this.boxes.visible = this.measureGroup.visible = !preview
-      for (const m of this.meshes) m.mesh.visible = this.shows(m)
-      if (this.highlightMesh) this.highlightMesh.visible = true
-      if (preview) { preview.visible = true; this.parts.visible = this.overlays.visible = false }
+      meshes.forEach((m, i) => {
+        const s = saved[i]
+        m.mesh.material = s.material
+        m.edges.material = s.edgeMaterial
+        m.mesh.position.copy(s.position)
+        m.mesh.visible = s.visible
+        m.edges.visible = s.edges
+        m.cap.visible = s.cap
+        for (const [o, visible] of s.silhouettes) o.visible = visible
+        const attr = m.mesh.geometry.getAttribute('color') as THREE.BufferAttribute
+        attr.needsUpdate = true
+      })
+      plain.dispose()
+      edge.dispose()
+      if (this.highlightMesh) this.highlightMesh.visible = highlightVisible ?? true
+      this.boxes.visible = boxesVisible
+      this.measureGroup.visible = measureVisible
       this.preview = preview
-      this.setHeat(heat)
-      this.setDisplay(display)
-      this.setSection(section)
-      this.setLook(look)
-      if (pose !== 'assembled') { this.pose = pose; rebuild() } // without setPose's frame(): the user's camera stays
+      if (preview) { preview.visible = true; this.parts.visible = partsVisible; this.overlays.visible = overlaysVisible }
+      this.applyHeat() // restore the colour attribute (a heat map, or the current colours)
+      if (swappedPose) { this.pose = pose; const last = this.last; this.last = null; this.setResult(last) } // without setPose's frame(): the user's camera stays
+      this.applyOverlays() // bounds helpers follow the restored pose
+      this.ghosts.visible = ghostsVisible
+      this.dirty = true
     }
   }
 
   private drawViews(views: string[]): string {
     const S = 512
-    const r = (this.snapRenderer ??= new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true }))
+    let r = this.snapRenderer
+    if (!r) {
+      r = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true })
+      // the same context recovery as the main canvas: allow restore, then redraw
+      r.domElement.addEventListener('webglcontextlost', e => e.preventDefault())
+      r.domElement.addEventListener('webglcontextrestored', () => { this.dirty = true })
+      this.snapRenderer = r
+    }
     r.setPixelRatio(1)
     r.setSize(S, S, false)
     r.localClippingEnabled = true

@@ -141,6 +141,15 @@ test('vias join the layers they span, and only those', () => {
   expect(connectivity(board({ pads: [tht({ net: 'GND' }), pad({ ref: 'R2', at: [20, 10], layers: ['B.Cu'], net: 'GND' })], tracks: [track([10, 10], [20, 10], 'GND', { layer: 'B.Cu' })] })).islands.GND).toBe(1)
 })
 
+test('drc and connectivity read the same cached copper: one build per board, consistent answers', () => {
+  const pads = [pad({ ref: 'R1', at: [10, 10], net: 'GND' }), pad({ ref: 'R2', at: [20, 10], net: 'GND' }), pad({ ref: 'R3', at: [30, 10], net: '/SDA' })]
+  const b = board({ pads }), c = connectivity(b), first = drc(b)
+  expect(first).toEqual(drc(b)) // the second call comes off the cache, unchanged
+  expect(only(first, 'unrouted')).toHaveLength(1)
+  expect(c.islands).toEqual({ GND: 2, '/SDA': 1 })
+  expect(c.unrouted.map(seg)).toEqual([[[10, 10], [20, 10]]])
+})
+
 test('unrouted: the minimum spanning tree between islands, from their closest anchors', () => {
   const b = board({
     pads: [pad({ at: [5, 5], net: 'GND' }), pad({ ref: 'R2', at: [15, 5], net: 'GND' }), pad({ ref: 'R3', at: [15, 8], net: 'GND' }), pad({ ref: 'R4', at: [27, 8], net: 'GND' })],

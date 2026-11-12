@@ -2,12 +2,12 @@
 // conditionals expand). Geometry happens later, in the kernel.
 import { FINISH_IDS, MATERIALS } from '../analysis/materials'
 import type { Arg, Diag, Expr, Param, Span, Stmt } from './ast'
-import { parse } from './parser'
+import { parseCached } from './parser'
 import { norm } from './defs'
 import { board, outlineArea, type Board } from './kicad'
 import * as M from './matrix'
 import {
-  FUNCTIONS, Range, type Value, add, cmp, div, eq, fmt, isFn, isNumVec, iterValues, mul, neg, sub, truthy,
+  FUNCTIONS, RANGE_LIMIT, Range, type Value, add, cmp, div, eq, fmt, isFn, isNumVec, iterValues, mul, neg, sub, truthy,
 } from './values'
 
 export type Node = {
@@ -101,7 +101,6 @@ export class Evaluator {
   private depth = 0
   private modStack: string[] = [] // user modules being instantiated, for $parent_modules / parent_module()
   private nextId = 1
-  private parsed = new Map<string, Stmt[]>()
   private used = new Map<string, Scope>()
   private lineStarts = new Map<string, number[]>()
   readonly root = new Scope(null, null)
@@ -131,14 +130,13 @@ export class Evaluator {
 
   // --- files ---------------------------------------------------------------
 
+  /** A file's statements, from the shared parse cache (lang/parser): re-evaluating an edit re-lexes
+   *  only the files whose text changed, not the whole project. */
   load(file: string): Stmt[] {
-    let stmts = this.parsed.get(file)
-    if (stmts) return stmts
     const src = this.files[file]
     if (src === undefined) throw new EvalError(`file not found: ${file}`, null)
-    const r = parse(src, file)
+    const r = parseCached(src, file)
     if (r.errors.length) { this.diags.push(...r.errors); throw new Abort() }
-    this.parsed.set(file, r.stmts)
     return r.stmts
   }
 
@@ -173,18 +171,28 @@ export class Evaluator {
     this.diags.push({ severity: 'warning', message, span })
   }
 
+  /** Splice includes in, refusing a file already being expanded: the set starts with the file itself,
+   *  so a cycle back to the entry is caught instead of the entry being spliced into itself (and the
+   *  warning names the file we refused to expand again). */
   private expandIncludes(stmts: Stmt[], seen: Set<string>): Stmt[] {
     if (!stmts.some(s => s.type === 'include')) return stmts
-    const out: Stmt[] = []
-    for (const s of stmts) {
-      if (s.type !== 'include') { out.push(s); continue }
-      if (s.path.endsWith(SHIM)) continue // the shim is for stock OpenSCAD; here these are builtins
-      const file = this.resolve(s.path, s.span.file)
-      if (!file) { this.warn(`can't find include <${s.path}>`, s.span); continue }
-      if (seen.has(file)) { this.warn(`recursive include of ${file}`, s.span); continue }
-      out.push(...this.expandIncludes(this.load(file), new Set([...seen, file])))
+    const here = stmts[0].span.file // every statement in one list comes from one file
+    const added = !seen.has(here)
+    if (added) seen.add(here)
+    try {
+      const out: Stmt[] = []
+      for (const s of stmts) {
+        if (s.type !== 'include') { out.push(s); continue }
+        if (s.path.endsWith(SHIM)) continue // the shim is for stock OpenSCAD; here these are builtins
+        const file = this.resolve(s.path, s.span.file)
+        if (!file) { this.warn(`can't find include <${s.path}>`, s.span); continue }
+        if (seen.has(file)) { this.warn(`recursive include of ${file}`, s.span); continue }
+        out.push(...this.expandIncludes(this.load(file), seen))
+      }
+      return out
+    } finally {
+      if (added) seen.delete(here)
     }
-    return out
   }
 
   private use(s: Extract<Stmt, { type: 'use' }>, scope: Scope) {
@@ -296,7 +304,7 @@ export class Evaluator {
 
   private forLoop(s: CallStmt, scope: Scope, isect: boolean): Node {
     // from source: evaluating here would run each iterable twice, and later ones outside their loop variables
-    const label = s.args.map(a => `${a.name} = ${cut(oneLine(this.source(a.value.span)))}`).join(', ')
+    const label = s.args.map(a => (a.name ? `${a.name} = ` : '') + cut(oneLine(this.source(a.value.span)))).join(', ')
     const node = this.node(isect ? 'intersection' : 'group', s, label)
     const loop = (k: number, sc: Scope) => {
       if (k === s.args.length) {
@@ -307,14 +315,28 @@ export class Evaluator {
       }
       const a = s.args[k]
       if (!a.name) { this.warn('for() needs name = values', a.span); return }
-      for (const v of iterValues(this.expr(a.value, sc))) {
+      const it = this.iterate(this.expr(a.value, sc), a.value.span)
+      for (let i = 0; i < it.n; i++) {
         const inner = sc.child()
-        inner.vars.set(a.name, v)
+        inner.vars.set(a.name, it.at(i))
         loop(k + 1, inner)
       }
     }
     loop(0, scope)
     return node
+  }
+
+  /** A loop's iterable, counted and indexed instead of materialised: a Range of a million elements
+   *  would otherwise become an array before the first iteration. The over-limit error carries the
+   *  span of the iterable, so the editor can point at the range that is too big. */
+  private iterate(v: Value, span: Span): { n: number; at: (k: number) => Value } {
+    if (v instanceof Range) {
+      const n = v.count()
+      if (n > RANGE_LIMIT) throw new EvalError(`range [${v.begin}:${v.step}:${v.end}] has more than a million elements`, span)
+      return { n, at: k => v.valueAt(k) }
+    }
+    const list = iterValues(v)
+    return { n: list.length, at: k => list[k] }
   }
 
   private childrenCall(s: CallStmt, scope: Scope): Node[] {
@@ -535,9 +557,10 @@ export class Evaluator {
   private lcFor(args: Arg[], k: number, sc: Scope, f: (s: Scope) => void) {
     if (k === args.length) return f(sc)
     const a = args[k]
-    for (const v of iterValues(this.expr(a.value, sc))) {
+    const it = this.iterate(this.expr(a.value, sc), a.value.span)
+    for (let i = 0; i < it.n; i++) {
       const s2 = sc.child()
-      if (a.name) s2.vars.set(a.name, v)
+      if (a.name) s2.vars.set(a.name, it.at(i))
       this.lcFor(args, k + 1, s2, f)
     }
   }

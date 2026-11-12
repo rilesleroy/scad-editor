@@ -9,7 +9,7 @@ import { FINISHES } from '../analysis/materials'
 import { massProperties } from '../analysis/mesh'
 import { analysisMaterial, idOf, massCentre, massOf, type Masses } from '../analysis/bom'
 import type { BomPart } from '../electronics/checks'
-import { type Kernel, type Reg, triangles } from './geometry'
+import { type Kernel, type Reg, Aborted, hashKey, triangles, type CancelCheck } from './geometry'
 
 export type TreeNode = {
   id: number; op: string; label: string; site: Span | null; mod: string
@@ -40,7 +40,8 @@ export type PartOut = {
   /** assembled pose; `print` holds the print pose only when an at= moves the part */
   positions: Float32Array; tri: Int32Array
   print?: { positions: Float32Array; tri: Int32Array }
-  /** bbox: print pose; volume and bodies: all instances, assembled */
+  /** bbox: print pose; volume and bodies: all instances, assembled. bodies is unset (undefined at
+   *  runtime) when evaluate ran with bodies:false; the worker counts it on demand. */
   bbox: [number[], number[]] | null; volume: number; bodies: number
   /** centroid of all instances, assembled pose; null without volume */
   cog: number[] | null
@@ -87,28 +88,70 @@ const hasPart = (n: Node): boolean => isPart(n) || subParts(n)
 // nodes whose geometry is just the union of their children, so a part() below can be split out
 const PASS = new Set(['group', 'module', 'union', 'color', 'material', 'transform'])
 
+/** options for evaluate(): lazy bodies and cooperative cancellation */
+export type EvalOptions = {
+  /** false: don't decompose every part for PartOut.bodies; count them on demand with the returned bodyCount() */
+  bodies?: boolean
+  /** cooperative cancellation: checked every 256 nodes, per part and per check; throws Aborted when true */
+  isCancelled?: CancelCheck
+}
+
+export type EvalReturn = EvalResult & {
+  nodes: Map<number, Node>
+  /** bodies: false only: the part's disconnected bodies, decomposing (then caching) on first call */
+  bodyCount?: (name: string) => number | undefined
+  /** bodies: false only: free the part solids kept for bodyCount() */
+  dispose?: () => void
+}
+
 /** masses: catalog mass_g by vitamin or board id, for mass() and cog() in checks (else a board is weighed from its outline, a vitamin not at all) */
-export function evaluate(kernel: Kernel, files: Record<string, string>, entry: string, masses: Masses = {}): EvalResult & { nodes: Map<number, Node> } {
+export function evaluate(kernel: Kernel, files: Record<string, string>, entry: string, masses: Masses = {}, opts: EvalOptions = {}): EvalReturn {
+  const it = evaluateSteps(kernel, files, entry, masses, opts)
+  for (;;) { const r = it.next(); if (r.done) return r.value }
+}
+
+/** evaluate(), yielding to the event loop between parts (and checks) so a superseded evaluation
+ *  stops within a frame instead of finishing work whose reply will be dropped. */
+export async function evaluateAsync(kernel: Kernel, files: Record<string, string>, entry: string, masses: Masses = {}, opts: EvalOptions = {}): Promise<EvalReturn> {
+  const it = evaluateSteps(kernel, files, entry, masses, opts)
+  const cancelled = opts.isCancelled
+  let t = performance.now()
+  for (;;) {
+    if (cancelled?.()) throw new Aborted()
+    const r = it.next()
+    if (r.done) return r.value
+    if (cancelled && performance.now() - t >= 16) {
+      await new Promise(res => setTimeout(res)) // a macrotask lets queued worker messages update isCancelled
+      t = performance.now()
+    }
+  }
+}
+
+function* evaluateSteps(kernel: Kernel, files: Record<string, string>, entry: string, masses: Masses, opts: EvalOptions): Generator<void, EvalReturn> {
   const t0 = performance.now()
   const ev = new Evaluator(files)
   const root = ev.run(entry)
   const evalMs = performance.now() - t0
-  const empty = { ok: false, diags: ev.diags, echo: ev.echo, tree: null, parts: [], ghosts: [], checks: [], nodes: new Map() }
+  const empty: Omit<EvalReturn, 'stats'> = { ok: false, diags: ev.diags, echo: ev.echo, tree: null, parts: [], ghosts: [], checks: [], nodes: new Map() }
   if (!root) return { ...empty, stats: { evalMs, geomMs: 0, nodes: 0, hits: 0, misses: 0, tris: 0 } }
+  const isCancelled = opts.isCancelled
+  const cancelled = () => { if (isCancelled?.()) throw new Aborted() }
+  cancelled()
 
   kernel.begin()
-  kernel.build(root)
+  kernel.build(root, isCancelled)
   const reg: Reg[] = []
   kernel.annotate(root, M.I4, reg)
+  yield
 
   const nodes = new Map<number, Node>()
-  walk(root, n => nodes.set(n.id, n))
+  walk(root, n => { cancelled(); nodes.set(n.id, n) })
 
   // outputs: a `!` root wins; otherwise part()s (found through union-like nodes), plus everything else as `main`.
   // A part's geometry is its own node (`whole`), or, around inner part()s, the union of its other children.
   type Out = Pick<PartOut, 'name' | 'parent' | 'kind' | 'source' | 'grams' | 'color' | 'material' | 'analysis' | 'infill' | 'board'> & { n?: Node; whole?: Node; own: Node[]; ghost?: boolean }
   let forced: Node | null = null
-  walk(root, n => { if (!forced && n.mod.includes('!')) forced = n })
+  walk(root, n => { cancelled(); if (!forced && n.mod.includes('!')) forced = n })
   const main: Out = { name: 'main', kind: 'printed', color: undefined, own: [] }
   const outs: Out[] = []
   if (forced) main.whole = forced
@@ -120,11 +163,13 @@ export function evaluate(kernel: Kernel, files: Record<string, string>, entry: s
     // a board drawn as a % ghost (% pcb(file), the usual way to place one) is still bought: tracked,
     // queried and weighed, but drawn by its ghost only. Anywhere under a %, below a part or not.
     const ghostBoards = (n: Node, under: string | undefined, ghost: boolean) => {
+      cancelled()
       if (ghost && n.op === 'vitamin' && n.args.board) return void outs.push({ ...vitamin(n, under), whole: n, ghost: true })
       const u = isPart(n) ? (under ? `${under}/${n.args.name}` : n.args.name) : under
       n.children.forEach(c => ghostBoards(c, u, ghost || c.mod.includes('%')))
     }
     const split = (n: Node, o: Out, material?: string) => {
+      cancelled()
       for (const c of n.children) {
         if (c.mod.includes('%') || c.op === 'cut') continue
         if (isPart(c)) {
@@ -151,17 +196,26 @@ export function evaluate(kernel: Kernel, files: Record<string, string>, entry: s
 
   // cut_into(name) cutters, unioned by the part they cut (assembled pose); one under a % cuts nothing
   const names = [...new Set(outs.map(o => o.name))]
-  const cutters = new Map<string, Manifold[]>()
+  const cutters = new Map<string, { ms: Manifold[]; keys: string[] }>()
   const findCuts = (n: Node) => {
+    cancelled()
     if (n.mod.includes('%')) return
     if (n.op !== 'cut') return n.children.forEach(findCuts)
     const into = n.args.into as string, hits = names.includes(into) ? [into] : names.filter(k => k.endsWith(`/${into}`))
     if (hits.length !== 1) return ev.warn(`cut_into(${fmt(into)}): ${hits.length ? `ambiguous (${hits.join(', ')})` : 'no part by that name'}`, n.site)
-    cutters.set(hits[0], [...(cutters.get(hits[0]) ?? []), ...n.children.map(c => kernel.worldSolid(c)).filter((m): m is Manifold => !!m)])
+    const prev = cutters.get(hits[0])
+    cutters.set(hits[0], {
+      ms: [...(prev?.ms ?? []), ...n.children.map(c => kernel.worldSolid(c)).filter((m): m is Manifold => !!m)],
+      // a cut's own placement matters as much as its geometry: include both
+      keys: [...(prev?.keys ?? []), ...n.children.map(c => hashKey(c.key, c.world))],
+    })
   }
   if (!forced) findCuts(root)
-  const cuts = new Map<string, Manifold>()
-  for (const [k, ms] of cutters) { cuts.set(k, kernel.w.Manifold.union(ms)); ms.forEach(m => m.delete()) }
+  const cuts = new Map<string, Manifold>(), cutKeys = new Map<string, string>()
+  for (const [k, c] of cutters) {
+    cuts.set(k, kernel.w.Manifold.union(c.ms)); c.ms.forEach(m => m.delete())
+    cutKeys.set(k, hashKey(c.keys))
+  }
 
   // magnet(d, h, pole) calls (parts/magnets.scad) by part: where each sits and which way its N face points, assembled
   const magnets: Magnet[] = []
@@ -186,22 +240,27 @@ export function evaluate(kernel: Kernel, files: Record<string, string>, entry: s
   // same-named outputs (part() in a for(), or repeated) are one part: export writes a file per name
   // ponytail: a board both ghosted and placed under one path draws all its instances solid (the ghost one twice)
   // printed and bought stay apart under one name: a bought body is never exported, a printed one always is
-  const named = new Map<string, { o: Out; ghost: boolean; asm: Manifold[]; prn: Manifold[]; transforms: number[][] }>()
+  type Named = { o: Out; ghost: boolean; asm: Manifold[]; prn: Manifold[]; transforms: number[][]; keys: string[]; cuts: string[] }
+  const named = new Map<string, Named>()
   for (const o of outs) {
+    cancelled()
     let asm = solidOf(o, false)
     if (!asm && o.kind === 'printed') continue // a vitamin without a body is still bought
     const bought = o.kind !== 'printed', key = `${bought}:${o.name}`
     let g = named.get(key)
     if (!g) {
       if (named.has(`${!bought}:${o.name}`)) ev.warn(`part ${fmt(o.name)} is both printed and bought: queries see the first`, o.n?.site ?? null)
-      named.set(key, (g = { o, ghost: true, asm: [], prn: [], transforms: [] }))
+      named.set(key, (g = { o, ghost: true, asm: [], prn: [], transforms: [], keys: [], cuts: [] }))
     }
     g.ghost &&= !!o.ghost
     g.transforms.push([...(o.n?.world ?? M.I4)])
+    // what the part's geometry is made of, for the bodies cache: node content keys + placed instances + cutters
+    g.keys.push(o.whole ? (o.whole.key ?? '') : o.own.map(c => c.key ?? '').join('+'))
+    const cut = !o.ghost && cuts.get(o.name)
+    if (cut) g.cuts.push(cutKeys.get(o.name) ?? '')
     if (!asm) continue
     const moved = (o.whole ? [o.whole] : o.own).some(c => c.print !== c.world)
     let prn = (moved && solidOf(o, true)) || asm
-    const cut = !o.ghost && cuts.get(o.name)
     if (cut && prn !== asm) {
       // the cutters sit in the assembly: move them to a part placed by at=, cut it in print pose (what export
       // writes), and move that into the assembly, so both poses keep one triangle order (heatmaps index one by the other)
@@ -213,12 +272,19 @@ export function evaluate(kernel: Kernel, files: Record<string, string>, entry: s
   }
   const solids = new Map<string, Manifold>(), prints = new Map<string, Manifold>()
   const partsOut: PartOut[] = []
+  /** bodies left to count on demand, by part name (bodies:false only) */
+  const deferred = new Map<string, Manifold>()
+  /** part name → geometry fingerprint its body count belongs to */
+  const bodyKeys = new Map<string, string>()
   let tris = 0
   const extra: Manifold[] = []
-  for (const { o, ghost, asm: as, prn: ps, transforms } of named.values()) {
+  for (const g of named.values()) {
+    cancelled()
+    const { o, ghost, asm: as, prn: ps, transforms } = g
     const { name, parent, kind, source, grams, color, material, analysis, infill, board } = o
     const meta = { name, parent, kind, source, grams, count: transforms.length, transforms, color, material, analysis, infill, board }
     if (!as.length) {
+      if (!bodyKeys.has(name)) bodyKeys.set(name, hashKey(name, g.keys, g.transforms, g.cuts))
       partsOut.push({ ...meta, positions: new Float32Array(0), tri: new Int32Array(0), bbox: null, volume: 0, bodies: 0, cog: null })
       continue
     }
@@ -235,15 +301,19 @@ export function evaluate(kernel: Kernel, files: Record<string, string>, entry: s
     const volume = asm.volume(), cog = volume > 0 ? massProperties(positions, 1).centre : null
     if (ghost) { positions = new Float32Array(0); tri = new Int32Array(0) } // the ghost draws it
     tris += tri.length
-    const pieces = asm.decompose()
+    const bk = hashKey(name, g.keys, g.transforms, g.cuts)
+    if (!bodyKeys.has(name)) bodyKeys.set(name, bk)
+    const hit = kernel.bodyCache.get(name)
+    let bodies = hit && hit.key === bk ? hit.n : undefined // a cached count is free even in lazy mode
+    if (bodies === undefined && opts.bodies !== false) bodies = kernel.countBodies(name, bk, asm)
+    if (bodies === undefined && !deferred.has(name)) deferred.set(name, asm)
     partsOut.push({
-      ...meta, positions, tri, print: prn && !ghost ? triangles(prn, reg, true) : undefined, bbox: box(prn ?? asm), volume, bodies: pieces.length, cog,
+      ...meta, positions, tri, print: prn && !ghost ? triangles(prn, reg, true) : undefined, bbox: box(prn ?? asm), volume, bodies: bodies as number, cog,
     })
-    pieces.forEach(x => x.delete())
   }
-
   const ghosts: EvalResult['ghosts'] = []
   walk(root, n => {
+    cancelled()
     if (!/[#%]/.test(n.mod)) return
     const s = kernel.worldSolid(n)
     if (!s) return
@@ -255,12 +325,39 @@ export function evaluate(kernel: Kernel, files: Record<string, string>, entry: s
   })
 
   cuts.forEach(m => m.delete())
-  const checks = runChecks(ev, solids, prints, partsOut, masses, magnets)
+  yield
+  /** a part's body count, by name, through the kernel's cache */
+  const bodiesOf = (name: string): number => {
+    const m = deferred.get(name) ?? solids.get(name) ?? null
+    const n = kernel.countBodies(name, bodyKeys.get(name) ?? '', m)
+    if (m && deferred.get(name) === m) {
+      // a check consumed the deferred solid: free it and keep cleanup from deleting it twice
+      deferred.delete(name)
+      if (solids.get(name) === m) solids.delete(name)
+      m.delete()
+    }
+    return n
+  }
+  const checks = runChecks(ev, solids, prints, partsOut, masses, magnets, bodiesOf, isCancelled)
   const geomMs = performance.now() - t0 - evalMs
+  // parts left for bodies(): keep their assembly alive, free everything else
+  if (opts.bodies === false) for (const [name, m] of deferred) if (solids.get(name) === m) solids.delete(name)
   solids.forEach(m => m.delete())
   prints.forEach(m => m.delete())
   extra.forEach(m => m.delete())
   kernel.sweep()
+
+  const bodyCount = opts.bodies === false
+    ? (name: string): number | undefined => {
+        const k = bodyKeys.get(name)
+        if (k === undefined) return undefined
+        const m = deferred.get(name) ?? null
+        const n = kernel.countBodies(name, k, m)
+        if (m) { deferred.delete(name); m.delete() }
+        return n
+      }
+    : undefined
+  const dispose = opts.bodies === false ? () => { deferred.forEach(m => m.delete()); deferred.clear() } : undefined
 
   return {
     ok: true,
@@ -271,6 +368,8 @@ export function evaluate(kernel: Kernel, files: Record<string, string>, entry: s
     ghosts,
     checks,
     nodes,
+    bodyCount,
+    dispose,
     stats: { evalMs, geomMs, nodes: nodes.size, hits: kernel.hits, misses: kernel.misses, tris },
   }
 }
@@ -291,7 +390,7 @@ export const INTERFERENCE_TOL = 0.001
  *  solids intersect by more than INTERFERENCE_TOL; [] when nothing collides.
  *  magnets_attract(a, b): each magnet() in a (with everything under it) meets the nearest one in b;
  *  true when every such pair attracts, i.e. both point their N faces the same way (N meets S). */
-function runChecks(ev: Evaluator, solids: Map<string, Manifold>, prints: Map<string, Manifold>, parts: PartOut[], masses: Masses, magnets: Magnet[]): CheckOut[] {
+function runChecks(ev: Evaluator, solids: Map<string, Manifold>, prints: Map<string, Manifold>, parts: PartOut[], masses: Masses, magnets: Magnet[], bodiesOf: (name: string) => number, isCancelled?: CancelCheck): CheckOut[] {
   let used = new Set<string>()
   const find = (names: string[], v: Value, span: Span) => {
     if (typeof v === 'string') {
@@ -322,7 +421,7 @@ function runChecks(ev: Evaluator, solids: Map<string, Manifold>, prints: Map<str
     size: ([a], s) => { const b = box(part(a, s)); return b ? [0, 1, 2].map(i => b[1][i] - b[0][i]) : undefined },
     // the same in either pose, but repeats placed by at= coincide in print pose
     volume: ([a], s) => asm(a, s).volume(),
-    bodies: ([a], s) => { const d = asm(a, s).decompose(); const n = d.length; d.forEach(x => x.delete()); return n },
+    bodies: ([a], s) => bodiesOf(path(a, s)),
     gap: ([a, b], s) => gap(asm(a, s), asm(b, s)),
     overlap: ([a, b], s) => { const i = asm(a, s).intersect(asm(b, s)); const v = i.volume(); i.delete(); return v },
     magnets_attract: ([a, b], s) => {
@@ -353,6 +452,7 @@ function runChecks(ev: Evaluator, solids: Map<string, Manifold>, prints: Map<str
     },
   }
   return ev.checks.map(c => {
+    if (isCancelled?.()) throw new Aborted()
     used = new Set()
     const done = (o: Omit<CheckOut, 'parts'>) => ({ ...o, parts: [...used] })
     try {

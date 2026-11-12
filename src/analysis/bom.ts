@@ -22,7 +22,8 @@ export type Bought = {
 export type BoardLine = Bought & { file: string; area: number; lines: BomLine[] }
 export type Bom = {
   printed: Printed[]; bought: Bought[]; boards: BoardLine[]
-  /** cost: priced lines only (unpriced counts the rest); mass g: weighed lines only (unweighed counts the rest) */
+  /** cost: priced lines only (unpriced counts the rest); mass g: weighed lines only (unweighed counts the rest);
+   *  toPrint/toBuy: units (toBuy is the same count shoppingList() gives) */
   totals: { cost: number; unpriced: number; mass: number; unweighed: number; toPrint: number; toBuy: number }
 }
 
@@ -135,7 +136,8 @@ export function partsBom(parts: PartOut[], catalog: Catalog = new Map()): Bom {
       mass: sum(printed.map(p => p.mass)) + sum(buy.map(b => b.mass ?? 0)),
       unweighed: buy.filter(b => b.mass === null).length,
       toPrint: sum(printed.map(p => p.qty)),
-      toBuy: buy.filter(toBuy).length,
+      // units, not lines: what shoppingList() asks for (the shortage, or the whole quantity when on hand is unknown)
+      toBuy: sum(buy.filter(toBuy).map(b => b.short ?? b.qty)),
     },
   }
 }

@@ -99,8 +99,12 @@ export function parseProject(file: string, text: string, files: string[], dirs: 
   }
   const lib = folders('lib') ?? []
   // no list: the folder itself is the model when it holds an entry, else every subfolder holding one
-  const models = (folders('models') ?? (entryOf(dir, files) ? [dir] : dirs.filter(d => dirOf(d) === dir && !lib.includes(d) && entryOf(d, files))))
+  const listed = folders('models') ?? (entryOf(dir, files) ? [dir] : dirs.filter(d => dirOf(d) === dir && !lib.includes(d) && entryOf(d, files)))
+  const models = listed
     .filter(m => { const ok = !!entryOf(m, files); if (!ok) warn(`models: ${m} has no ${baseOf(m)}.scad`); return ok })
+  // every listed model was dropped, but the project folder itself holds one: show that instead of nothing,
+  // so its files stay reachable (the warnings above still say what was wrong with the list)
+  if (!models.length && entryOf(dir, files)) models.push(dir)
   const electronics = fileList('electronics')
   const project: Project = { dir, name: str('name', dir), description: str('description', ''), models, lib }
   if (electronics) project.electronics = electronics

@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
-import { erc, netlist, parseSchematic } from '../src/electronics/schematic'
+import { erc, netlist, parseSchematic, type SchLabel, type SchWire, type Schematic } from '../src/electronics/schematic'
+import type { Vec2 } from '../src/lang/kicad'
 
 const sensor = readFileSync(join(import.meta.dirname, 'fixtures/sensor.kicad_sch'), 'utf8')
 const sym = (s: ReturnType<typeof parseSchematic>, ref: string) => s.symbols.find(x => x.ref === ref)!
@@ -65,6 +66,26 @@ test('netlist: the demo circuit', () => {
   expect(v6.filter(n => n.pins.length === 1).map(n => n.name)).toEqual(['unconnected-(U2-Pad3)', 'unconnected-(U2-Pad6)', 'unconnected-(U2-Pad7)'])
   expect(all.find(n => n.name === '+3V3')!.pins.find(p => p.ref === 'U1')).toEqual({ ref: 'U1', pin: '2', name: 'VO', type: 'power_out' })
   expect(all.find(n => n.name === '/LED_A')!.wires).toHaveLength(1)
+})
+
+test('the wire-segment grid finds points on a wire\'s middle, sheet-long wires included', () => {
+  // 300 one-millimetre wires make the grid's cell 1 mm, so the wire across the sheet is a "large"
+  // segment: it is tested against every point instead of filling the 58 000 cells it spans
+  const wires: Schematic['wires'] = Array.from({ length: 300 }, (_, i): SchWire => ({ points: [[5, 5 + i * 0.1], [6, 5 + i * 0.1]], bus: false }))
+  wires.push({ points: [[0, 0], [290, 200]], bus: false }) // index 300
+  const label = (text: string, at: Vec2): SchLabel => ({ text, at, rot: 0, kind: 'local', size: 1.27 })
+  const s: Schematic = {
+    version: 20231120, title: '', paper: [297, 210], symbols: [], wires, busEntries: [], junctions: [], noConnects: [],
+    // C is halfway along a normal wire (its cell), A halfway along the long one (the large list)
+    labels: [label('A', [145, 100]), label('B', [290, 200]), label('C', [5.5, 5]), label('D', [6, 5])],
+    texts: [], sheets: [], warnings: [],
+  }
+  const all = netlist(s)
+  expect(all).toHaveLength(2)
+  const byWire = (i: number) => all.find(n => n.wires.includes(i))!
+  expect(byWire(0).points).toEqual(expect.arrayContaining([[5.5, 5], [6, 5]]))
+  expect(byWire(300).points).toEqual(expect.arrayContaining([[145, 100], [290, 200]]))
+  expect(byWire(300).wires).toEqual([300])
 })
 
 test('netlist: unnamed nets take KiCad\'s driver name; crossing wires join only at a junction', () => {

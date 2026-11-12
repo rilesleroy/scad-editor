@@ -124,9 +124,9 @@ describe('zyn_node: part file plus assembly', () => {
     const b = partsBom(ev(files['zyn_node/zyn_node.scad'], 'zyn_node/zyn_node.scad').parts)
     expect(b.bought.map(x => x.id)).toEqual(expect.arrayContaining(['MagSafe magnet ring', 'Qi receiver coil', 'LiPo 403040', 'Heltec WiFi LoRa 32 V4']))
     expect(b.boards.map(x => [x.id, x.qty])).toEqual([['zyn_epd_board', 1]])
-    // the Zyn can is reused, not bought: listed, but not to buy
+    // the Zyn can is reused, not bought: listed, but not to buy. toBuy counts units (9 vitamins + the board), not lines
     expect(b.bought.find(x => x.id === 'Zyn can')?.source).toBe('reused')
-    expect(b.totals).toMatchObject({ toPrint: 1, toBuy: b.bought.length })
+    expect(b.totals).toMatchObject({ toPrint: 1, toBuy: 10 })
     expect(shoppingList(b)).not.toContain('Zyn can')
     expect(b.totals.mass).toBeGreaterThan(0)
   })

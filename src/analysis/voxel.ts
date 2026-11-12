@@ -43,7 +43,10 @@ export function voxelize(parts: { positions: Float32Array }[], opts: VoxelOption
   // (±½ cell), where centring would bias it by up to a cell depending on parity
   const origin = lo.map(l => l - pad * cell) as Vec3
   const grid: Grid = { nx, ny, nz, cell, origin, label: new Int16Array(nx * ny * nz).fill(-1) }
-  parts.forEach((p, i) => scan(grid, p.positions, i))
+  // one column buffer and used-list for the whole grid, reused by every part (scan clears them)
+  const cols: number[][] = Array.from({ length: nx }, () => [])
+  const used: number[] = []
+  parts.forEach((p, i) => scan(grid, p.positions, i, cols, used))
   return grid
 }
 
@@ -80,16 +83,17 @@ export function centre(g: Grid, gi: number): Vec3 {
   return [g.origin[0] + (i + 0.5) * g.cell, g.origin[1] + (j + 0.5) * g.cell, g.origin[2] + (k + 0.5) * g.cell]
 }
 
-// Fill one part. Each column centre (x, y) casts a ray along +z; every non-vertical
-// triangle containing (x, y) in projection is a crossing, +1 entering (normal down), −1
-// leaving. Cells are solid where the winding number is > 0: the same as parity for a clean
-// manifold, and still right for overlapping shells.
+// Fill one part into the shared column buffers. Each column centre (x, y) casts a ray along +z; every
+// non-vertical triangle containing (x, y) in projection is a crossing, +1 entering (normal down), −1
+// leaving. Cells are solid where the winding number is > 0: the same as parity for a clean manifold,
+// and still right for overlapping shells. cols (one per grid column) and used (the columns touched in
+// this row) come from voxelize, so a part doesn't allocate nx arrays of its own.
 //
 // Rays through edges and vertices: each edge function is evaluated with its endpoints in
 // a canonical (lexicographic) order, so two triangles sharing an edge compute bit-identical
 // values, and a zero belongs to the triangle on the left of the canonical direction. That is
 // a symbolic shift of the ray by (−δ, +ε), so every ray crosses each sheet exactly once.
-function scan(g: Grid, p: Float32Array, part: number) {
+function scan(g: Grid, p: Float32Array, part: number, cols: number[][], used: number[]) {
   const { nx, ny, nz, cell: c, origin: [ox, oy, oz], label } = g
   const nt = p.length / 9
   const first = (v: number, o: number) => Math.ceil((v - o) / c - 0.5) // first centre ≥ v
@@ -114,8 +118,6 @@ function scan(g: Grid, p: Float32Array, part: number) {
     }
   }
 
-  const cols: number[][] = Array.from({ length: nx }, () => [])
-  const used: number[] = []
   // per-edge canonical data: u (start), d = v − u, side = +1 if the interior is on the left of u→v
   const ux = [0, 0, 0], uy = [0, 0, 0], dx = [0, 0, 0], dy = [0, 0, 0], side = [0, 0, 0]
   for (let j = 0; j < ny; j++) {

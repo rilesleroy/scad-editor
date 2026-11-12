@@ -152,6 +152,20 @@ const rotate = ([x, y]: Vec2, deg: number): Vec2 => {
   return [x * c - y * s, x * s + y * c]
 }
 
+/** Axis-aligned bounds of a point list, in one pass: Math.min(...pts) throws a RangeError from ~125k
+ *  points on, and a board outline or a finely drawn courtyard can be that big. An empty list gives
+ *  [Infinity, Infinity]..[-Infinity, -Infinity], as the spreads did. */
+function extent(pts: Vec2[]): { lo: Vec2; hi: Vec2 } {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity
+  for (const [x, y] of pts) {
+    if (x < x0) x0 = x
+    if (x > x1) x1 = x
+    if (y < y0) y0 = y
+    if (y > y1) y1 = y
+  }
+  return { lo: [x0, y0], hi: [x1, y1] }
+}
+
 /** Segments for an arc of radius r: chords within 2 µm of it (as checks.ts flattens track arcs), so
  *  edge clearance against a round board isn't off by the sagitta. */
 const arcSegs = (r: number, sweep: number) => Math.min(512, Math.max(2, Math.ceil(Math.abs(sweep) / (2 * Math.acos(Math.max(-1, 1 - 0.002 / r))))))
@@ -426,7 +440,8 @@ export function parseBoard(text: string): Board {
     for (const layer of ['CrtYd', 'Fab']) {
       for (const g of f) if (Array.isArray(g) && /^fp_/.test(String(g[0])) && layerOf(g).endsWith(layer)) {
         const sh = shape(g)
-        local.push(...(sh?.open ?? sh?.loop ?? []))
+        // not local.push(...pts): a finely drawn courtyard passes the call-argument limit
+        for (const p of sh?.open ?? sh?.loop ?? []) local.push(p)
       }
       if (local.length) break
     }
@@ -470,8 +485,7 @@ export function parseBoard(text: string): Board {
       })
     }
     if (!local.length) local.push(...padBox)
-    const xs = local.map(p => p[0]), ys = local.map(p => p[1])
-    const lo: Vec2 = [Math.min(...xs), Math.min(...ys)], hi: Vec2 = [Math.max(...xs), Math.max(...ys)]
+    const { lo, hi } = extent(local)
     if (!local.length || /MountingHole|Fiducial/i.test(name)) continue
     const centreLocal: Vec2 = [(lo[0] + hi[0]) / 2, -(lo[1] + hi[1]) / 2] // Y-up
     const corners = [[lo[0], lo[1]], [hi[0], lo[1]], [hi[0], hi[1]], [lo[0], hi[1]]].map(p => place(p as Vec2))
@@ -496,14 +510,18 @@ export function parseBoard(text: string): Board {
   if (!all.length) throw new Error('the board has no outline on Edge.Cuts')
   all.sort((a, b) => Math.abs(area(b)) - Math.abs(area(a)))
   const outer = all[0]
-  const x0 = Math.min(...outer.map(p => p[0])), y0 = Math.min(...outer.map(p => p[1]))
+  const box = extent(outer)
+  const x0 = box.lo[0], y0 = box.lo[1]
   const shift = (p: Vec2): Vec2 => [p[0] - x0, p[1] - y0]
   const points: Vec2[] = [], paths: number[][] = []
-  for (const loop of all) { paths.push(loop.map((_, i) => points.length + i)); points.push(...loop.map(shift)) }
-  const size: Vec2 = [Math.max(...outer.map(p => p[0])) - x0, Math.max(...outer.map(p => p[1])) - y0]
+  for (const loop of all) {
+    paths.push(loop.map((_, i) => points.length + i))
+    for (const p of loop) points.push(shift(p)) // not push(...loop): same argument limit as the spreads
+  }
+  const size: Vec2 = [box.hi[0] - x0, box.hi[1] - y0]
   const components: Component[] = raws.map(({ corners, ...c }) => {
-    const cs = corners.map(shift), xs = cs.map(p => p[0]), ys = cs.map(p => p[1])
-    return { ...c, at: shift(c.at), bbox: [[Math.min(...xs), Math.min(...ys)], [Math.max(...xs), Math.max(...ys)]] }
+    const { lo, hi } = extent(corners.map(shift))
+    return { ...c, at: shift(c.at), bbox: [lo, hi] }
   })
   return {
     size, thickness, origin: [x0, -y0], outline: { points, paths },

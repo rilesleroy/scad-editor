@@ -35,9 +35,19 @@ const GIC = 1e9 // holds .ic nodes during the transient's operating point
 const MAX_STEPS = 1_000_000
 
 class Fail extends Error {
+  /** what the analysis computed before it failed, so a failed run still shows it */
+  partial?: SimResult
   constructor(message: string, public span?: Span) { super(message) }
 }
-class Stopped extends Error {}
+class Stopped extends Error {
+  /** what the analysis computed before it was abandoned */
+  partial?: SimResult
+}
+/** Attach the points an analysis recorded before it stopped or failed (undefined: none). */
+function withPartial<E extends Fail | Stopped>(e: E, partial: SimResult | undefined) {
+  if (partial) e.partial = partial
+  return e
+}
 
 // --- linear algebra ---------------------------------------------------------------------------
 
@@ -532,6 +542,7 @@ function recorder(max: number) {
       t.push(time); rows.push(row()); last = time
     },
     last: () => last,
+    count: () => t.length,
     done() {
       const idx = t.length > max ? Array.from({ length: max }, (_, i) => Math.round(i * (t.length - 1) / (max - 1))) : t.map((_, i) => i)
       const w = rows[0]?.length ?? 0
@@ -669,6 +680,10 @@ function engine(ck: Circuit, net: Netlist, maxPoints: number, stop: () => boolea
     const src = net.elements.find(e => e.name === a.source)!, unit = src.kind === 'V' ? 'V' as const : 'A' as const
     const last = Math.floor((a.stop - a.start) / a.step + 1e-9), rec = recorder(maxPoints)
     c.mode = 'dc'; c.wave = false
+    const result = (): SimResult => {
+      const { t, cols } = rec.done()
+      return { kind: 'dc', sweep: { name: src.name, unit, values: t }, traces: traces.map((d, j) => ({ name: d.name, unit: d.unit, values: cols[j] })) }
+    }
     try {
       for (let k = 0; k <= last; k++) {
         if (stop()) throw new Stopped()
@@ -679,9 +694,12 @@ function engine(ck: Circuit, net: Netlist, maxPoints: number, stop: () => boolea
         ck.accept()
         rec.push(v, row, k === last)
       }
+    } catch (e) {
+      // a stopped or failed sweep still shows the points it computed
+      if (e instanceof Stopped || e instanceof Fail) throw withPartial(e, rec.count() ? result() : undefined)
+      throw e
     } finally { c.over.delete(src.name) }
-    const { t, cols } = rec.done()
-    return { kind: 'dc', sweep: { name: src.name, unit, values: t }, traces: traces.map((d, j) => ({ name: d.name, unit: d.unit, values: cols[j] })) }
+    return result()
   }
 
   function ac(a: Ac): SimResult {
@@ -696,26 +714,39 @@ function engine(ck: Circuit, net: Netlist, maxPoints: number, stop: () => boolea
     const fs = freqs(a, maxPoints), re = traces.map(() => new Float64Array(fs.length)), im = traces.map(() => new Float64Array(fs.length))
     // its own pivots: the real LU cached for a linear circuit must keep its own
     const cpiv = new Int32Array(n), ar = new Float64Array(n * n), ai = new Float64Array(n * n), xr = new Float64Array(n), xi = new Float64Array(n)
-    fs.forEach((f, k) => {
-      if (stop()) throw new Stopped()
-      const w = 2 * Math.PI * f
-      ar.set(G)
-      for (let i = 0; i < n * n; i++) ai[i] = w * Cm[i]
-      xr.fill(0); xi.fill(0)
-      for (const { e, br } of ck.sources) {
-        if (!e.ac) continue
-        const ph = e.ac.phase * Math.PI / 180, mr = e.ac.mag * Math.cos(ph), mi = e.ac.mag * Math.sin(ph)
-        if (e.kind === 'V') { xr[br] += mr; xi[br] += mi; continue }
-        const [p, q] = e.nodes.map(idx)
-        if (p >= 0) { xr[p] -= mr; xi[p] -= mi }
-        if (q >= 0) { xr[q] += mr; xi[q] += mi }
-      }
-      const s = cfactor(ar, ai, n, cpiv)
-      if (s >= 0) throw singular(s)
-      csolve(ar, ai, n, cpiv, xr, xi)
-      traces.forEach((d, j) => { re[j][k] = xr[d.i]; im[j][k] = xi[d.i] })
+    const result = (upto = fs.length): SimResult => ({
+      kind: 'ac', freq: Float64Array.from(fs.slice(0, upto)),
+      traces: traces.map((d, j) => ({ name: d.name, unit: d.unit, re: re[j].slice(0, upto), im: im[j].slice(0, upto) })),
     })
-    return { kind: 'ac', freq: Float64Array.from(fs), traces: traces.map((d, j) => ({ name: d.name, unit: d.unit, re: re[j], im: im[j] })) }
+    let done = 0
+    try {
+      for (let k = 0; k < fs.length; k++) {
+        const f = fs[k]
+        if (stop()) throw new Stopped()
+        const w = 2 * Math.PI * f
+        ar.set(G)
+        for (let i = 0; i < n * n; i++) ai[i] = w * Cm[i]
+        xr.fill(0); xi.fill(0)
+        for (const { e, br } of ck.sources) {
+          if (!e.ac) continue
+          const ph = e.ac.phase * Math.PI / 180, mr = e.ac.mag * Math.cos(ph), mi = e.ac.mag * Math.sin(ph)
+          if (e.kind === 'V') { xr[br] += mr; xi[br] += mi; continue }
+          const [p, q] = e.nodes.map(idx)
+          if (p >= 0) { xr[p] -= mr; xi[p] -= mi }
+          if (q >= 0) { xr[q] += mr; xi[q] += mi }
+        }
+        const s = cfactor(ar, ai, n, cpiv)
+        if (s >= 0) throw singular(s)
+        csolve(ar, ai, n, cpiv, xr, xi)
+        traces.forEach((d, j) => { re[j][k] = xr[d.i]; im[j][k] = xi[d.i] })
+        done = k + 1
+      }
+    } catch (e) {
+      // a stopped or failed sweep still shows the frequencies it solved
+      if (e instanceof Stopped || e instanceof Fail) throw withPartial(e, done ? result(done) : undefined)
+      throw e
+    }
+    return result()
   }
 
   /** local truncation error of the trapezoidal step to tn, against a quadratic through the last
@@ -760,43 +791,52 @@ function engine(ck: Circuit, net: Netlist, maxPoints: number, stop: () => boolea
     const rec = recorder(maxPoints), saved = new Float64Array(n)
     if (tstart <= 0) rec.push(0, row, true)
     let t = 0, h = Math.min(hmax, tstop / 100) / 10, first = true, hist = [{ t: 0, x: c.x.slice() }]
-    for (let steps = 0; t < tstop - hmin; steps++) {
-      if (stop()) throw new Stopped()
-      if (steps > MAX_STEPS) throw new Fail(`.tran: more than ${MAX_STEPS} time steps (at t = ${eng(t, 's')}); is something oscillating?`)
-      const bp = nextBreak(t + hmin)
-      let hh = Math.min(h, hmax), land = false
-      if (t + 1.1 * hh >= bp) { hh = bp - t; land = true }
-      const tn = land ? bp : t + hh
-      // backward Euler on the first step and after corners (no trapezoidal ringing), else trapezoidal
-      c.t = tn; c.ag0 = (first ? 1 : 2) / hh; c.trap = !first
-      saved.set(c.x)
-      const it = newton(30)
-      if (it < 0) {
-        c.x.set(saved)
-        h = hh / 8; first = true
-        if (h < hmin) throw new Fail(`.tran: no convergence at t = ${eng(t, 's')} (the time step fell below ${eng(hmin, 's')})`)
-        continue
+    const result = (): SimResult => {
+      const { t: time, cols } = rec.done()
+      return { kind: 'tran', time, traces: traces.map((d, j) => ({ name: d.name, unit: d.unit, values: cols[j] })) }
+    }
+    try {
+      for (let steps = 0; t < tstop - hmin; steps++) {
+        if (stop()) throw new Stopped()
+        if (steps > MAX_STEPS) throw new Fail(`.tran: more than ${MAX_STEPS} time steps (at t = ${eng(t, 's')}); is something oscillating?`)
+        const bp = nextBreak(t + hmin)
+        let hh = Math.min(h, hmax), land = false
+        if (t + 1.1 * hh >= bp) { hh = bp - t; land = true }
+        const tn = land ? bp : t + hh
+        // backward Euler on the first step and after corners (no trapezoidal ringing), else trapezoidal
+        c.t = tn; c.ag0 = (first ? 1 : 2) / hh; c.trap = !first
+        saved.set(c.x)
+        const it = newton(30)
+        if (it < 0) {
+          c.x.set(saved)
+          h = hh / 8; first = true
+          if (h < hmin) throw new Fail(`.tran: no convergence at t = ${eng(t, 's')} (the time step fell below ${eng(hmin, 's')})`)
+          continue
+        }
+        let grow = 2
+        if (!first && hist.length >= 3) {
+          const r = lte(hist, tn)
+          grow = r > 0 ? Math.min(2, 0.9 / Math.cbrt(r)) : 2
+          if (r > 1 && hh > 4 * hmin) { c.x.set(saved); h = Math.max(hh / 8, hh * grow); continue }
+        }
+        t = tn
+        load() // charges at the accepted solution
+        ck.commit(); ck.accept()
+        hist.push({ t, x: c.x.slice() })
+        if (hist.length > 3) hist.shift()
+        if (t >= tstart) rec.push(t, row)
+        h = Math.min(hh * grow, hmax)
+        if (it > 15) h = Math.min(h, hh / 2)
+        first = false
+        if (land) { first = true; hist = [{ t, x: c.x.slice() }]; h = Math.min(h, 0.1 * (nextBreak(t + hmin) - t)) }
       }
-      let grow = 2
-      if (!first && hist.length >= 3) {
-        const r = lte(hist, tn)
-        grow = r > 0 ? Math.min(2, 0.9 / Math.cbrt(r)) : 2
-        if (r > 1 && hh > 4 * hmin) { c.x.set(saved); h = Math.max(hh / 8, hh * grow); continue }
-      }
-      t = tn
-      load() // charges at the accepted solution
-      ck.commit(); ck.accept()
-      hist.push({ t, x: c.x.slice() })
-      if (hist.length > 3) hist.shift()
-      if (t >= tstart) rec.push(t, row)
-      h = Math.min(hh * grow, hmax)
-      if (it > 15) h = Math.min(h, hh / 2)
-      first = false
-      if (land) { first = true; hist = [{ t, x: c.x.slice() }]; h = Math.min(h, 0.1 * (nextBreak(t + hmin) - t)) }
+    } catch (e) {
+      // a stopped or failed transient still shows the time points it computed
+      if (e instanceof Stopped || e instanceof Fail) throw withPartial(e, rec.count() ? result() : undefined)
+      throw e
     }
     if (rec.last() !== t) rec.push(t, row, true)
-    const { t: time, cols } = rec.done()
-    return { kind: 'tran', time, traces: traces.map((d, j) => ({ name: d.name, unit: d.unit, values: cols[j] })) }
+    return result()
   }
 
   return {
@@ -832,8 +872,13 @@ export function simulate(n: Netlist, opts: SimOptions = {}): SimOutput {
       // everything but a uic transient starts from a DC solution, which these circuits don't have
       if (topo.length && !(a.kind === 'tran' && a.uic)) { if (!reported) errors.push(...topo); reported = true; continue }
       try { results.push(sim.run(a)) } catch (e) {
-        if (e instanceof Stopped) { errors.push({ message: 'the simulation was stopped' }); break }
+        // a stopped or failed analysis still contributes the points it computed
+        if (e instanceof Stopped) {
+          if (e.partial) results.push(e.partial)
+          errors.push({ message: 'the simulation was stopped' }); break
+        }
         if (!(e instanceof Fail)) throw e
+        if (e.partial) results.push(e.partial)
         errors.push(e.span ? { message: e.message, span: e.span } : { message: e.message })
       }
     }
