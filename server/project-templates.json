@@ -1,0 +1,9 @@
+{
+  "_note": "Shared project templates quoted by the Node vite plugin (server/projects.ts) and the Rust server (server-rs, include_str!). __NAME__ is replaced with the sanitized project slug, never the raw display name. Keep both template texts valid OpenSCAD.",
+  "blank": {
+    "scad": "// __NAME__\n// Blank project scaffold. Add geometry here.\n"
+  },
+  "starter": {
+    "scad": "// __NAME__\n// Parametric box scaffold. Adjust the dimensions below.\n$fn = 48;\n\nbox_w = 60;\nbox_d = 40;\nbox_h = 25;\nwall = 2;\n\nmodule box(w = box_w, d = box_d, h = box_h) {\n  difference() {\n    cube([w, d, h]);\n    translate([wall, wall, wall])\n      cube([w - 2 * wall, d - 2 * wall, h - 2 * wall]);\n  }\n}\n\nbox();\n"
+  }
+}

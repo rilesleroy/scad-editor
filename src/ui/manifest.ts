@@ -15,6 +15,8 @@ export type Project = {
   lib: string[]
   /** explicit electronics files, root-relative; overrides the same-folder association */
   electronics?: string[]
+  /** archived (metadata-hide) state; default false when the manifest omits it */
+  archived?: boolean
 }
 /** A sidebar group of one folder's files: `key` is stable, `label` is what the user reads. */
 export type FileGroup = { key: 'model' | 'electronics' | 'docs' | 'media' | 'other'; label: string; files: string[] }
@@ -98,6 +100,10 @@ export function parseProject(file: string, text: string, files: string[], dirs: 
     return out
   }
   const lib = folders('lib') ?? []
+  const archived = j.archived === undefined ? false : (() => {
+    if (typeof j.archived !== 'boolean') throw new Error('"archived" must be a boolean')
+    return j.archived as boolean
+  })()
   // no list: the folder itself is the model when it holds an entry, else every subfolder holding one
   const listed = folders('models') ?? (entryOf(dir, files) ? [dir] : dirs.filter(d => dirOf(d) === dir && !lib.includes(d) && entryOf(d, files)))
   const models = listed
@@ -106,7 +112,7 @@ export function parseProject(file: string, text: string, files: string[], dirs: 
   // so its files stay reachable (the warnings above still say what was wrong with the list)
   if (!models.length && entryOf(dir, files)) models.push(dir)
   const electronics = fileList('electronics')
-  const project: Project = { dir, name: str('name', dir), description: str('description', ''), models, lib }
+  const project: Project = { dir, name: str('name', dir), description: str('description', ''), models, lib, archived }
   if (electronics) project.electronics = electronics
   return project
 }

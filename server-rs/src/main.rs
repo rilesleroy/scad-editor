@@ -12,6 +12,7 @@
 //! <PROVIDER>_BASE_URL, *_API_KEY.
 
 mod metrics;
+mod projects;
 
 use anyhow::{Context, anyhow, bail};
 use axum::{
@@ -89,6 +90,7 @@ type Shared = Arc<App>;
 // --- errors ------------------------------------------------------------------------
 
 /// Any failure in an /api handler: 400 with the message as text, like the Node server.
+#[derive(Debug)]
 struct ApiError(StatusCode, String);
 
 impl<E: Into<anyhow::Error>> From<E> for ApiError {
@@ -150,22 +152,7 @@ async fn main() -> anyhow::Result<()> {
 
     let _watcher = watch(app.clone())?;
 
-    let api = Router::new()
-        .route("/api/files", get(files))
-        .route("/api/file", get(read_file).put(write_file).delete(delete_path))
-        .route("/api/mkdir", post(mkdir))
-        .route("/api/move", post(move_path))
-        .route("/api/keys", get(get_keys).put(put_keys))
-        .route("/api/chats", get(list_chats))
-        .route("/api/chat", get(get_chat).put(put_chat).delete(delete_chat))
-        .route("/api/voice/session", post(voice_session))
-        .route("/api/voice/voices", get(voice_voices))
-        .route("/api/events", get(events))
-        .route("/api/metrics", get(metrics))
-        .route("/llm/{id}/{*rest}", any(llm))
-        .route_layer(middleware::from_fn_with_state(app.clone(), observe))
-        .layer(DefaultBodyLimit::max(64 << 20)) // chats and requests carry base64 renders
-        .with_state(app.clone());
+    let api = api_router(app.clone());
     let router = api.fallback_service(ServeDir::new(&dist).fallback(ServeFile::new(dist.join("index.html"))));
 
     let addr = format!("{}:{}", env("HOST", "127.0.0.1"), env("PORT", "8080"));
@@ -187,6 +174,27 @@ async fn main() -> anyhow::Result<()> {
     }
     info!("shut down");
     Ok(())
+}
+
+/// The JSON API router (shared with tests so the real routes are exercised over HTTP).
+fn api_router(app: Shared) -> Router {
+    Router::new()
+        .route("/api/files", get(files))
+        .route("/api/file", get(read_file).put(write_file).delete(delete_path))
+        .route("/api/mkdir", post(mkdir))
+        .route("/api/move", post(move_path))
+        .route("/api/project", post(projects::project_api))
+        .route("/api/keys", get(get_keys).put(put_keys))
+        .route("/api/chats", get(list_chats))
+        .route("/api/chat", get(get_chat).put(put_chat).delete(delete_chat))
+        .route("/api/voice/session", post(voice_session))
+        .route("/api/voice/voices", get(voice_voices))
+        .route("/api/events", get(events))
+        .route("/api/metrics", get(metrics))
+        .route("/llm/{id}/{*rest}", any(llm))
+        .route_layer(middleware::from_fn_with_state(app.clone(), observe))
+        .layer(DefaultBodyLimit::max(64 << 20)) // chats and requests carry base64 renders
+        .with_state(app)
 }
 
 /// Ctrl-C, or SIGTERM from a process manager (systemd, Docker, the editor's preview pane). Shutting
@@ -278,6 +286,10 @@ const PROJECT_EXTS: [&str; 6] = [".scad", ".stl", ".kicad_pcb", ".kicad_sch", ".
 const MANIFESTS: [&str; 2] = ["project.json", "part.json"];
 /// The user-preference file (src/agent/prefs.ts), root only.
 const PREFS: &str = "prefs.json";
+/// Read-only support assets: listed, readable and watched, but never writable / deletable / movable.
+const ASSET_EXTS: [&str; 12] = [
+    ".md", ".txt", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".kicad_pro", ".3mf", ".pdf", ".csv",
+];
 const TYPES: &str = ".scad, .stl, .kicad_pcb, .kicad_sch, .cir or .sp";
 
 fn is_project_file(p: &str) -> bool {
@@ -293,14 +305,20 @@ fn is_project_file(p: &str) -> bool {
     !base.starts_with("_autosave-") && PROJECT_EXTS.iter().any(|e| lower.ends_with(e))
 }
 
-/// Everything but exports: an open page re-reads these when they change on disk.
-fn is_live_file(p: &str) -> bool {
-    is_project_file(p) && !p.to_ascii_lowercase().ends_with(".stl")
+/// Read-only support assets (never writable / deletable / movable): the finite allowlist.
+fn is_asset(p: &str) -> bool {
+    let lower = p.to_ascii_lowercase();
+    ASSET_EXTS.iter().any(|e| lower.ends_with(e))
 }
 
-/// What GET /api/file may serve: everything write_file may write, plus the BOM's .csv.
+/// Everything but exports: an open page re-reads these when they change on disk.
+fn is_live_file(p: &str) -> bool {
+    (is_project_file(p) || is_asset(p)) && !p.to_ascii_lowercase().ends_with(".stl")
+}
+
+/// What GET /api/file may serve: everything write_file may write, plus the read-only assets.
 fn is_readable(p: &str) -> bool {
-    is_project_file(p) || p.to_ascii_lowercase().ends_with(".csv")
+    is_project_file(p) || is_asset(p)
 }
 
 /// Names the UI may create: no dot-files, nothing odd (same rule as the Node server).
@@ -380,7 +398,7 @@ fn list(dir: &Path, app: &App, files: &mut Vec<String>, dirs: &mut Vec<String>) 
                 list(&p, app, files, dirs);
             }
             // the relative path, not the basename: a nested prefs.json is neither listed nor writable
-            Ok(_) if is_project_file(&rel) => files.push(rel),
+            Ok(_) if is_project_file(&rel) || is_asset(&rel) => files.push(rel),
             _ => {}
         }
     }
@@ -391,7 +409,7 @@ async fn files(State(app): State<Shared>) -> ApiResult<Json<Value>> {
     list(&app.root, &app, &mut files, &mut dirs);
     files.sort();
     dirs.sort();
-    Ok(Json(json!({ "root": app.root_str, "files": files, "dirs": dirs })))
+    Ok(Json(json!({ "root": app.root_str, "files": files, "dirs": dirs, "readOnly": false })))
 }
 
 type Params = Query<HashMap<String, String>>;
@@ -399,14 +417,36 @@ fn param<'a>(q: &'a Params, k: &str) -> &'a str {
     q.get(k).map(String::as_str).unwrap_or("")
 }
 
+/// Content type for a readable path: project code is text; assets get their real type —
+/// except SVG, which is served as `text/plain` so an uploaded SVG can never execute scripts.
+fn mime_for(p: &str) -> &'static str {
+    let lower = p.to_ascii_lowercase();
+    if lower.ends_with(".png") { "image/png" }
+    else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { "image/jpeg" }
+    else if lower.ends_with(".gif") { "image/gif" }
+    else if lower.ends_with(".webp") { "image/webp" }
+    else if lower.ends_with(".pdf") { "application/pdf" }
+    else if lower.ends_with(".csv") { "text/csv; charset=utf-8" }
+    else if lower.ends_with(".kicad_pro") { "application/json" }
+    else if lower.ends_with(".svg") { "text/plain; charset=utf-8" }
+    else if lower.ends_with(".3mf") { "application/octet-stream" }
+    else { "text/plain; charset=utf-8" }
+}
+
 async fn read_file(State(app): State<Shared>, q: Params) -> ApiResult {
     let p = param(&q, "path");
-    // only project files (and the BOM's .csv), as in the Node server and site/main.go
+    // project files and read-only assets, as in the Node server and site/main.go
     if !is_readable(p) {
         bail_api("not a project file")?;
     }
     let data = tokio::fs::read(app.safe(p)?).await?;
-    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], data).into_response())
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(mime_for(p))),
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+        ],
+        data,
+    ).into_response())
 }
 
 #[instrument(skip_all, fields(path = param(&q, "path"), bytes = body.len()))]
@@ -1329,17 +1369,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_project_files_and_the_bom_csv_can_be_read() {
+    async fn reads_project_files_and_assets_with_proper_mime() {
         let root = test_dir("read");
         std::fs::create_dir(root.join("parts")).unwrap();
         std::fs::write(root.join("model.scad"), "cube(1);").unwrap();
         std::fs::write(root.join("parts/catalog.csv"), "id,name").unwrap();
         std::fs::write(root.join("notes.txt"), "secret").unwrap();
+        std::fs::write(root.join("pic.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(root.join("diagram.svg"), "<svg/>").unwrap();
         let app = test_app(root.clone());
-        assert!(read_file(State(app.clone()), query(&[("path", "model.scad")])).await.is_ok());
-        assert!(read_file(State(app.clone()), query(&[("path", "parts/catalog.csv")])).await.is_ok());
-        let err = read_file(State(app.clone()), query(&[("path", "notes.txt")])).await.err().expect("a .txt is not a project file");
+        // project code stays text
+        let r = read_file(State(app.clone()), query(&[("path", "model.scad")])).await.unwrap();
+        assert_eq!(r.headers().get(header::CONTENT_TYPE).unwrap().as_bytes(), b"text/plain; charset=utf-8");
+        // assets: real MIME, SVG flat as plain text, always nosniff
+        let cases = [
+            ("parts/catalog.csv", "text/csv; charset=utf-8"),
+            ("pic.png", "image/png"),
+            ("diagram.svg", "text/plain; charset=utf-8"),
+            ("notes.txt", "text/plain; charset=utf-8"),
+        ];
+        for (p, mime) in cases {
+            let r = read_file(State(app.clone()), query(&[("path", p)])).await.unwrap_or_else(|e| panic!("{p}: {e:?}"));
+            assert_eq!(r.headers().get(header::CONTENT_TYPE).unwrap().as_bytes(), mime.as_bytes(), "{p}");
+            assert_eq!(r.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap().as_bytes(), b"nosniff", "{p}");
+        }
+        // neither a project file nor an asset: refused
+        std::fs::write(root.join("notes.exe"), "nope").unwrap();
+        let err = read_file(State(app.clone()), query(&[("path", "notes.exe")])).await.err().expect("an .exe is readable");
         assert_eq!((err.0, err.1.as_str()), (StatusCode::BAD_REQUEST, "not a project file"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn files_lists_assets_and_is_writable() {
+        let root = test_dir("assets");
+        std::fs::create_dir(root.join("parts")).unwrap();
+        std::fs::write(root.join("model.scad"), "cube(1);").unwrap();
+        std::fs::write(root.join("parts/catalog.csv"), "id,name").unwrap();
+        std::fs::write(root.join("readme.md"), "# hi").unwrap();
+        std::fs::write(root.join("pic.webp"), b"x").unwrap();
+        std::fs::write(root.join("secret.tmp"), "x").unwrap();
+        let app = test_app(root.clone());
+        let Json(v) = files(State(app.clone())).await.unwrap();
+        assert_eq!(v["readOnly"], false);
+        assert_eq!(v["files"], json!(["model.scad", "parts/catalog.csv", "pic.webp", "readme.md"]));
+        assert_eq!(v["dirs"], json!(["parts"]));
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -32,8 +32,14 @@ const split = (dir: Split['dir'], ratio: number, a: Node, b: Node): Split => ({ 
 
 const PRESETS: () => Workspace[] = () => [
   {
+    // CAD default: code and 3D view side-by-side (the agent lives in the right sidebar)
     id: 'modeling', label: 'Modeling',
-    root: split('row', 0.66, split('col', 0.55, leaf('editor'), split('col', 0.68, leaf('viewport'), leaf('parts'))), leaf('agent')),
+    root: split('row', 0.5, leaf('editor'), leaf('viewport')),
+  },
+  {
+    // a denser CAD workspace: code beside the model, Parts under the viewport
+    id: 'design', label: 'Design',
+    root: split('row', 0.62, leaf('editor'), split('col', 0.72, leaf('viewport'), leaf('parts'))),
   },
   {
     id: 'electronics', label: 'Electronics',
@@ -59,18 +65,71 @@ function leafWith(type: string, hint: string): Leaf {
   return l
 }
 
-const STORE = 'scad.workspaces.v2'
-function loadSpaces(): { spaces: Workspace[]; active: string } {
-  try {
-    const v = JSON.parse(localStorage.getItem(STORE) ?? '')
-    if (Array.isArray(v.spaces) && v.spaces.length) {
-      for (const s of v.spaces as Workspace[]) walk(s.root, l => { if (l.kind === 'area' && (l as Leaf & { hint?: string }).hint) areaHints.set(l.id, (l as Leaf & { hint: string }).hint) })
-      // presets added since the layouts were saved
-      const have = new Set((v.spaces as Workspace[]).map(s => s.id))
-      return { ...v, spaces: [...v.spaces, ...PRESETS().filter(p => !have.has(p.id))] }
-    }
-  } catch { /* first run or corrupt: presets */ }
-  return { spaces: PRESETS(), active: 'modeling' }
+// --- workspace persistence & migration ------------------------------------------------
+// Workspaces persist under scad.workspaces.v3. Legacy v2 files (which could carry an agent
+// area leaf) are read as a fallback, migrated, and persisted as v3 — the v2 key is never
+// written or deleted.
+const STORE = 'scad.workspaces.v3'
+const LEGACY_STORE = 'scad.workspaces.v2'
+export type WorkspaceStore = Pick<Storage, 'getItem' | 'setItem'>
+const noStore: WorkspaceStore = { getItem: () => null, setItem: () => {} }
+const defaultStore = (): WorkspaceStore => { try { return typeof localStorage !== 'undefined' ? localStorage : noStore } catch { return noStore } }
+
+/** Remove every `agent` area leaf, collapsing splits that lose a child. Returns null when a
+ *  whole subtree was agent-only. Other leaves (ids, types, ratios, hints) are untouched. */
+export function pruneAgentLeaves(node: Node): Node | null {
+  if (node.kind === 'area') return node.type === 'agent' ? null : node
+  const a = pruneAgentLeaves(node.a), b = pruneAgentLeaves(node.b)
+  if (!a) return b
+  if (!b) return a
+  return a === node.a && b === node.b ? node : { ...node, a, b }
+}
+
+const hasAgent = (node: Node): boolean =>
+  node.kind === 'area' ? node.type === 'agent' : hasAgent(node.a) || hasAgent(node.b)
+
+/** Migrate one workspace root: drop agent leaves; an all-agent workspace falls back to its
+ *  preset root, or to a plain viewport when no preset exists. */
+export function migrateRoot(root: Node | null, fallback?: Node): Node {
+  return (root ? pruneAgentLeaves(root) : null) ?? fallback ?? leaf('viewport')
+}
+
+export function migrateSaved(raw: { spaces: Workspace[]; active: string }): { spaces: Workspace[]; active: string } {
+  const byId = new Map(PRESETS().map(p => [p.id, p]))
+  const spaces = raw.spaces.map(s => ({ ...s, root: migrateRoot(s.root, byId.get(s.id)?.root) }))
+  const active = raw.active && spaces.some(s => s.id === raw.active) ? raw.active : spaces[0]?.id ?? 'modeling'
+  return { spaces, active }
+}
+
+export function loadSpaces(store: WorkspaceStore = defaultStore()): { spaces: Workspace[]; active: string } {
+  const read = (key: string): { spaces: Workspace[]; active: string } | null => {
+    try {
+      const v = JSON.parse(store.getItem(key) ?? '')
+      return v && Array.isArray(v.spaces) && v.spaces.length ? v : null
+    } catch { return null }
+  }
+  const merged = (raw: { spaces: Workspace[]; active: string }) => {
+    // hints travel with their leaves so a reload keeps quad views oriented
+    for (const s of raw.spaces) walk(s.root, l => {
+      if (l.kind === 'area' && (l as Leaf & { hint?: string }).hint) areaHints.set(l.id, (l as Leaf & { hint: string }).hint)
+    })
+    // presets added since the layouts were saved
+    const have = new Set(raw.spaces.map(s => s.id))
+    const spaces = [...raw.spaces, ...PRESETS().filter(p => !have.has(p.id))]
+    const active = raw.active && spaces.some(s => s.id === raw.active) ? raw.active : raw.spaces[0]?.id ?? 'modeling'
+    return { spaces, active }
+  }
+  let raw = read(STORE)
+  let migrated = false
+  if (raw && raw.spaces.some(s => hasAgent(s.root))) { raw = migrateSaved(raw); migrated = true } // defensive: never leave an agent leaf
+  if (!raw) {
+    const legacy = read(LEGACY_STORE)
+    if (legacy) { raw = migrateSaved(legacy); migrated = true }
+  }
+  if (!raw) return { spaces: PRESETS(), active: 'modeling' }
+  const out = merged(raw)
+  if (migrated) persistSpaces(out, store) // persist the cleaned v3 once
+  return out
 }
 const initial = loadSpaces()
 export const workspaces = signal<Workspace[]>(initial.spaces)
@@ -80,13 +139,15 @@ export const maximized = signal<string | null>(null)
 /** The area under the pointer: keyboard shortcuts act on it, like in Blender. */
 export const hovered = signal<string | null>(null)
 
-function persist() {
-  // hints travel with their leaves so a reload keeps quad views oriented
+function persistSpaces(data: { spaces: Workspace[]; active: string }, store: WorkspaceStore = defaultStore()) {
   const withHints = (node: Node): Node => node.kind === 'area'
     ? { ...node, ...(areaHints.has(node.id) ? { hint: areaHints.get(node.id) } : {}) }
     : { ...node, a: withHints(node.a), b: withHints(node.b) }
-  try { localStorage.setItem(STORE, JSON.stringify({ spaces: workspaces.value.map(s => ({ ...s, root: withHints(s.root) })), active: activeId.value })) } catch { /* private mode */ }
+  try {
+    store.setItem(STORE, JSON.stringify({ spaces: data.spaces.map(s => ({ ...s, root: withHints(s.root) })), active: data.active }))
+  } catch { /* private mode */ }
 }
+function persist(store: WorkspaceStore = defaultStore()) { persistSpaces({ spaces: workspaces.value, active: activeId.value }, store) }
 
 export const active = () => workspaces.value.find(s => s.id === activeId.value) ?? workspaces.value[0]
 

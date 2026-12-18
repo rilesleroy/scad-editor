@@ -9,7 +9,9 @@ import { extractParams, formatParam, includedParams, type Param } from '../lang/
 import { parse } from '../lang/parser'
 import type { CheckOut, EvalResult, PartOut, TreeNode } from '../kernel/run'
 import { MAC, createEditor } from './editor'
-import { Agent, KeysDialog, keysOpen } from './chat'
+import { KeysDialog, keysOpen } from './chat'
+import { AgentSidebar } from './agent-sidebar'
+import { agentSidebarCollapsed, openAgentSidebar, toggleAgentSidebar } from './agent-sidebar-state'
 import { startCall } from './voice'
 import { rank } from './fuzzy'
 import {
@@ -33,7 +35,7 @@ import { CIRCUIT_TEMPLATE, CircuitArea, CircuitHeader, circuitDiags, circuitRun 
 import { sampleWith, track } from './usage'
 import { AnalyticsArea } from './insights'
 import {
-  Areas, areaHints, defineArea, findAreas, hovered, leafExists, maximized, resetWorkspace, setWorkspace, splitArea, toggleArea, toggleMaximize,
+  Areas, areaHints, defineArea, hovered, leafExists, maximized, resetWorkspace, setWorkspace, splitArea, toggleArea, toggleMaximize,
   workspaces, activeId, active as activeSpace, type Leaf,
 } from './areas'
 import { THEMES, motion, setMotion, setTheme, theme, type Motion } from './themes'
@@ -42,6 +44,9 @@ import { analysisMaterial, catalogMasses, idOf, massCentre, massOf } from '../an
 import { activateOnKey, download, loadLS, saveLS } from './util'
 import './style.css'
 import './themes.css'
+import './workbench.css' // shell chrome: imported last so it can tighten the toolbar/statusbar
+import { ProjectSidebar, openCreateProject } from './projects' // worker E
+import { AssetPreview, openAssetPreview } from './asset-preview' // worker E
 
 /** Every open 3D view, by area id. The first one renders the agent's snapshots. */
 const viewports = new Map<string, Viewport>()
@@ -102,8 +107,11 @@ function goToDef(name: string, pos: number) {
   void open(def.file).then(ok => { if (ok && active.value === def.file) select() })
 }
 
+/** Read-only supporting assets (worker E previews these; the editor must never open them). */
+const ASSET_FILE = /\.(md|txt|png|jpe?g|gif|webp|svg|kicad_pro|3mf|pdf|csv)$/i
+
 /** Open a project file: .scad/.cir in the editor, .stl as a preview in the viewport, KiCad boards
- *  and schematics in the PCB and Schematic areas. */
+ *  and schematics in the PCB and Schematic areas, and read-only assets in the asset preview. */
 function showFile(f: string) {
   const ext = f.toLowerCase().split('.').pop()
   track(ext === 'stl' ? 'open:stl preview' : ext === 'kicad_pcb' ? 'open:board' : ext === 'kicad_sch' ? 'open:schematic' : 'open:file')
@@ -111,7 +119,10 @@ function showFile(f: string) {
   if (ext === 'kicad_pcb') return showBoard(f)
   if (ext === 'kicad_sch') return showSchematic(f)
   if (isManifest(f)) return flash(manifestNote(f))
-  // .jpg, .md, .csv, .py … don't open in the editor (an empty buffer would autosave over them)
+  // .md, .png, .pdf, .kicad_pro … are read-only previews, never editor buffers (an empty buffer
+  // would autosave over them)
+  if (ASSET_FILE.test(f)) return openAssetPreview(f)
+  // .jpg, .csv, .py … don't open in the editor (an empty buffer would autosave over them)
   if (!TEXT_FILE.test(f)) return flash(`${f}: not a text file`)
   clearPreview()
   void open(f)
@@ -165,10 +176,15 @@ function App() {
     return () => { removeEventListener('keydown', global, true); removeEventListener('keydown', local) }
   }, [])
   return (
-    <div class="shell">
-      <TopBar />
-      <Areas />
-      <StatusBar />
+    <div class="workspace-shell">
+      <ProjectSidebar><FileList /></ProjectSidebar>
+      <main class="workspace-center">
+        <TopBar />
+        <Areas />
+        <StatusBar />
+      </main>
+      <AgentSidebar />
+      <AssetPreview />
       {toast.value && <div class="toast" role="status">{toast.value}</div>}
       {palette.value && <Palette mode={palette.value} close={() => { palette.value = null }} />}
       {helpOpen.value && <Shortcuts close={() => { helpOpen.value = false }} />}
@@ -182,51 +198,52 @@ function TopBar() {
   return (
     <header class="topbar">
       <b class="brand">scad-editor</b>
-      <ProjectPicker />
-      <nav class="workspaces" aria-label="workspaces">
-        {workspaces.value.map(w => (
-          <button key={w.id} class={w.id === activeId.value ? 'on' : ''} onClick={() => setWorkspace(w.id)}>{w.label}</button>
-        ))}
-      </nav>
+      <WorkspaceSwitcher />
+      <button class="reset-layout" title="reset this workspace to its recommended layout (⌘K → Workspace: reset layout)"
+        onClick={() => { resetWorkspace(); track('workspace:reset') }}>Reset layout</button>
+      <ManifestWarn />
       <span class="file" title={active.value ?? ''}>{active.value ?? 'no file'}{dirty.value && <span class="dot" title="unsaved">●</span>}</span>
-      <button disabled={!dirty.value} onClick={() => save().catch(e => flash(e.message))} title="save (⌘S)">Save</button>
-      <label class="check-label" title="save automatically a moment after you stop typing, and when switching files">
-        <input type="checkbox" checked={autosave.value} onChange={e => setAutosave((e.target as HTMLInputElement).checked)} /> autosave
-      </label>
-      <button disabled={isModel(active.value) && !result.value?.ok} title="download the project as a zip (all source files, print-pose STLs, BOM, shopping list)"
-        onClick={act(async () => { track('export:zip'); const z = await exportProjectZip(); flash(`downloaded ${z}`) })}>Export Project Zip</button>
+      <span class="topbar-group">
+        <button disabled={!dirty.value} onClick={() => save().catch(e => flash(e.message))} title="save (⌘S)">Save</button>
+        <label class="check-label" title="save automatically a moment after you stop typing, and when switching files">
+          <input type="checkbox" checked={autosave.value} onChange={e => setAutosave((e.target as HTMLInputElement).checked)} /> autosave
+        </label>
+        <button class="export-zip" disabled={isModel(active.value) && !result.value?.ok} title="download the project as a zip (all source files, print-pose STLs, BOM, shopping list)"
+          onClick={act(async () => { track('export:zip'); const z = await exportProjectZip(); flash(`downloaded ${z}`) })}>Export Project Zip</button>
+      </span>
       <span class="grow" />
-      <ThemePicker />
-      <button class={findAreas('agent').length ? 'on' : ''} onClick={() => toggleArea('agent')} title="open or close the agent panel (chat + voice)">Agent</button>
-      <button onClick={() => { keysOpen.value = true }} title="paste or remove API keys (Claude, OpenAI, ElevenLabs …)" aria-label="API keys">🔑</button>
-      <button onClick={() => openPalette('commands')} title="command palette (⌘K)" aria-label="command palette">⌘K</button>
-      <button onClick={() => { helpOpen.value = true }} title="keyboard shortcuts (?)" aria-label="keyboard shortcuts">?</button>
+      <span class="topbar-group">
+        <ThemePicker />
+        <button class={agentSidebarCollapsed.value ? '' : 'on'} onClick={() => toggleAgentSidebar()} title="open or close the agent panel (chat + voice)" aria-pressed={!agentSidebarCollapsed.value}>Agent</button>
+        <button onClick={() => { keysOpen.value = true }} title="paste or remove API keys (Claude, OpenAI, ElevenLabs …)" aria-label="API keys">Keys</button>
+        <button onClick={() => openPalette('commands')} title="command palette (⌘K)" aria-label="command palette">⌘K</button>
+        <button onClick={() => { helpOpen.value = true }} title="keyboard shortcuts (?)" aria-label="keyboard shortcuts">?</button>
+      </span>
     </header>
   )
 }
 
-/** With a project.json somewhere: picks which project the file list, quick open and agent see. */
-function ProjectPicker() {
-  const list = projects.value, errs = manifestErrors.value
-  const cur = list.some(p => p.dir === activeProject.value) ? activeProject.value! : ''
+/** Broken project.json/part.json rows: shown in the topbar so they stay visible with the sidebar. */
+function ManifestWarn() {
+  const errs = manifestErrors.value
+  if (!errs.length) return null
   return (
-    <>
-      {list.length > 0 && (
-        <label class="theme-picker" title="project: scopes the file list, quick open and the agent (new conversations)">
-          <span aria-hidden="true">▣</span>
-          <select value={cur} aria-label="project" onChange={e => act(() => setActiveProject((e.target as HTMLSelectElement).value || null))()}>
-            <option value="">All files</option>
-            {list.map(p => <option key={p.dir} value={p.dir} title={p.description}>{p.name}</option>)}
-          </select>
-        </label>
-      )}
-      <button title="create a project: a folder with project.json and its own model" onClick={newProject}>+ Project</button>
-      {errs.length > 0 && (
-        <button class="bad" title={errs.map(e => `${e.file}: ${e.message}`).join('\n')} onClick={() => flash(`${errs[0].file}: ${errs[0].message}${errs.length > 1 ? ` (+${errs.length - 1} more)` : ''}`)}>
-          ⚠ {errs.length} manifest problem{errs.length === 1 ? '' : 's'}
-        </button>
-      )}
-    </>
+    <button class="bad" title={errs.map(e => `${e.file}: ${e.message}`).join('\n')} onClick={() => flash(`${errs[0].file}: ${errs[0].message}${errs.length > 1 ? ` (+${errs.length - 1} more)` : ''}`)}>
+      ⚠ {errs.length} manifest problem{errs.length === 1 ? '' : 's'}
+    </button>
+  )
+}
+
+/** A compact, always-accessible workspace selector: dense topbars clip a row of tabs, a select
+ *  never does (every workspace stays reachable at any width). */
+function WorkspaceSwitcher() {
+  return (
+    <label class="theme-picker" title="workspace (the area layout for the current task)">
+      <span aria-hidden="true">▦</span>
+      <select value={activeId.value} aria-label="workspace" onChange={e => setWorkspace((e.target as HTMLSelectElement).value)}>
+        {workspaces.value.map(w => <option key={w.id} value={w.id}>{w.label}</option>)}
+      </select>
+    </label>
   )
 }
 
@@ -308,18 +325,19 @@ function commands(): Command[] {
     ...(['auto', 'full', 'reduced', 'off'] as Motion[]).map(m => ({ label: `Animations: ${m}`, hint: motion.value === m ? 'current' : '', run: () => setMotion(m) })),
     ...workspaces.value.map(w => ({ label: `Workspace: ${w.label}`, run: () => setWorkspace(w.id) })),
     { label: 'Workspace: reset layout', hint: activeSpace().label, run: () => resetWorkspace() },
+    { label: 'Project: new project…', run: () => openCreateProject() },
     { label: 'Area: split vertically', hint: 'area under the pointer', run: () => target && splitArea(target, 'row') },
     { label: 'Area: split horizontally', hint: 'area under the pointer', run: () => target && splitArea(target, 'col') },
     { label: 'Area: maximize / restore', hint: 'Ctrl Space', run: () => toggleMaximize(target ?? maximized.value) },
     { label: '3D view: fullscreen (Esc to exit)', hint: '⌘⇧F', run: () => toggleFullscreen() },
-    { label: 'Toggle agent panel (chat + voice)', run: () => toggleArea('agent') },
+    { label: 'Toggle agent panel (chat + voice)', run: () => toggleAgentSidebar() },
     { label: 'Toggle PCB area', run: () => toggleArea('pcb', 0.55) },
     { label: 'Toggle schematic area', run: () => toggleArea('schematic', 0.55) },
     { label: 'Toggle board checks & BOM', run: () => toggleArea('boardchecks', 0.68) },
     { label: 'Toggle circuit simulator', run: () => toggleArea('circuit', 0.6) },
     { label: 'Toggle calculators', run: () => toggleArea('calculators', 0.72) },
     { label: 'New circuit (.cir)', run: () => newFile(active.value ? parentOf(active.value) : '', 'circuit.cir') },
-    { label: 'Agent: start a voice call', run: () => { if (!findAreas('agent').length) toggleArea('agent'); startCall() } },
+    { label: 'Agent: start a voice call', run: () => { openAgentSidebar(); startCall() } },
     { label: 'Toggle analysis area', run: () => toggleArea('analysis', 0.7) },
     { label: 'File: save', hint: '⌘S', run: () => { save().catch(e => flash(e.message)) } },
     { label: 'File: export project zip', run: act(async () => flash(`downloaded ${await exportProjectZip()}`)) },
@@ -451,25 +469,8 @@ const parentOf = (p: string) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')
 const baseName = (p: string) => p.slice(p.lastIndexOf('/') + 1)
 const join = (dir: string, name: string) => (dir ? `${dir}/${name}` : name)
 
-/** A project name as a folder name: Chair Macropad → chair_macropad. */
-const slugOf = (name: string) => name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')
 /** The manifest a new project gets; parseProject works its model folders out from the files. */
 const projectJson = (name: string) => `${JSON.stringify({ name }, null, 2)}\n`
-
-/** Ask for a name, then create <slug>/project.json and its <slug>/<slug>.scad and switch to it. */
-function newProject() {
-  const name = prompt('New project name:', 'my_project')?.trim()
-  if (!name) return
-  const slug = slugOf(name)
-  if (!slug) return flash('a project name needs a letter or digit')
-  if (dirs.value.includes(slug)) return flash(`${slug}/ already exists — choose another name, or use "Make this a project" on its folder`)
-  act(async () => {
-    await createFile(join(slug, 'project.json'), projectJson(name))
-    await createFile(join(slug, `${slug}.scad`))
-    await refreshTree()
-    await setActiveProject(slug)
-  }, `created project ${slug}`)()
-}
 
 /** The active file's top-level folder, when it has no project.json yet (project.json only works there). */
 function makeProjectDir(): string | null {
@@ -638,17 +639,22 @@ function FileNode({ file, depth, label = baseName(file) }: { file: string; depth
   const board = lower.endsWith('.kicad_pcb')
   const kicad = board || lower.endsWith('.kicad_sch')
   const manifest = isManifest(file)
+  // read-only supporting assets (md/png/svg/…): open in the asset preview, but the server refuses
+  // to move/delete them, so those actions (and dragging) are hidden — model and KiCad files keep them
+  const asset = ASSET_FILE.test(file)
   return (
     <div class={`file-row tree-row ${on ? 'on' : ''} ${stl ? 'stl' : ''} ${kicad || manifest ? 'kicad' : ''}`}
       style={{ paddingLeft: 18 + depth * 12 }}
       onClick={() => showFile(file)} title={stl ? `${file} (click to preview)` : kicad ? `${file} (KiCad, read-only: click to view)` : manifest ? `${file} (manifest: edit it in a text editor)` : file}
-      {...draggable(file)} {...pressable(() => showFile(file))}>
+      {...(asset ? {} : draggable(file))} {...pressable(() => showFile(file))}>
       <span class="grow">{label}</span>
       <span class="row-actions" onClick={e => e.stopPropagation()}>
         {board && <button title="open or make an enclosure model for this board" onClick={act(() => openEnclosure(file))}>⧈</button>}
         {TEXT_FILE.test(file) && <button title="duplicate" onClick={() => dup(file)}>⧉</button>}
-        <button title="rename / move" onClick={() => rename(file)}>✎</button>
-        <button title="delete" onClick={() => del(file, false)}>✕</button>
+        {!asset && <>
+          <button title="rename / move" onClick={() => rename(file)}>✎</button>
+          <button title="delete" onClick={() => del(file, false)}>✕</button>
+        </>}
       </span>
     </div>
   )
@@ -678,16 +684,19 @@ function FlatFiles() {
             {inside.map(f => {
               const stl = f.toLowerCase().endsWith('.stl')
               const board = /\.kicad_pcb$/i.test(f), kicad = board || /\.kicad_sch$/i.test(f), manifest = isManifest(f)
+              const asset = ASSET_FILE.test(f) // read-only supporting asset: preview only, no mutate actions/drag
               return (
                 <div key={f} class={`file-row tree-row ${f === (preview.value?.path ?? active.value) ? 'on' : ''} ${stl ? 'stl' : ''} ${kicad || manifest ? 'kicad' : ''}`}
                   style={{ paddingLeft: 18 + Math.max(0, depth(dir)) * 12 }}
-                  onClick={() => showFile(f)} title={stl ? `${f} (click to preview)` : kicad ? `${f} (KiCad, read-only: click to view)` : manifest ? `${f} (manifest: edit it in a text editor)` : f} {...draggable(f)} {...pressable(() => showFile(f))}>
+                  onClick={() => showFile(f)} title={stl ? `${f} (click to preview)` : kicad ? `${f} (KiCad, read-only: click to view)` : manifest ? `${f} (manifest: edit it in a text editor)` : f} {...(asset ? {} : draggable(f))} {...pressable(() => showFile(f))}>
                   <span class="grow">{f.split('/').pop()}</span>
                   <span class="row-actions" onClick={e => e.stopPropagation()}>
                     {board && <button title="open or make an enclosure model for this board" onClick={act(() => openEnclosure(f))}>⧈</button>}
                     {TEXT_FILE.test(f) && <button title="duplicate" onClick={() => dup(f)}>⧉</button>}
-                    <button title="rename / move" onClick={() => rename(f)}>✎</button>
-                    <button title="delete" onClick={() => del(f, false)}>✕</button>
+                    {!asset && <>
+                      <button title="rename / move" onClick={() => rename(f)}>✎</button>
+                      <button title="delete" onClick={() => del(f, false)}>✕</button>
+                    </>}
                   </span>
                 </div>
               )
@@ -1668,7 +1677,6 @@ defineArea('instances', { label: 'Instances', icon: '⌥', render: () => <div cl
 defineArea('ast', { label: 'AST', icon: '⟨⟩', render: () => <div class="tab-body"><AstPanel /></div> })
 defineArea('parts', { label: 'Parts & Checks', icon: '✓', render: () => <div class="tab-body"><PartsPanel /></div> })
 defineArea('console', { label: 'Console', icon: '›_', render: () => <div class="tab-body"><ConsolePanel /></div> })
-defineArea('agent', { label: 'Agent', icon: '✦', single: true, render: () => <Agent /> })
 defineArea('analysis', { label: 'Analysis', icon: '∿', render: () => <AnalysisPanel /> })
 defineArea('outliner', { label: 'Outliner', icon: '☷', render: () => <Outliner /> })
 defineArea('bom', { label: 'BOM', icon: '≡', render: () => <BomArea /> })

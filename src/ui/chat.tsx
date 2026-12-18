@@ -1,10 +1,12 @@
 import { effect, signal } from '@preact/signals'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import {
-  answerProposal, chatError, chatId, chats, deleteChat, keys, lastEdit, loadChat, messages, model, modelList, modelListError,
-  newChat, proposal, providerId, refreshChats, refreshKeys, refreshModels, running, saveKey, send, setModel, setProvider, stop,
+  answerProposal, chatError, chatId, chats, chosenModels, deleteChat, keys, lastEdit, loadChat, messages, model, modelList, modelListError,
+  newChat, proposal, providerId, refreshChats, refreshKeys, refreshModels, running, runVerification, saveKey, send, setModel, setProvider, stop,
   streaming, undoLast, working,
 } from '../agent/chat'
+import { getAgentSetupStatus } from '../agent/setup'
+import type { ApprovalPlan } from '../agent/approval'
 import { DEFAULT_PREFS, loadPrefs, prefs, savePrefs, type Prefs } from '../agent/prefs'
 import { inputTokens, tally, type Call, type Msg, type Result } from '../agent/llm'
 import { KEYED, PROVIDERS, provider, type Provider } from '../agent/providers'
@@ -12,97 +14,248 @@ import { subAgents } from '../agent/harness'
 import { voiceError } from '../agent/voice'
 import { condensing, plan, stopVoice, voiceStatus } from '../agent/voice'
 import { startCall, VoiceSettings } from './voice'
+import { toggleAgentSidebar } from './agent-sidebar-state'
 import { flash, project, projects } from './store'
 import { track } from './usage'
 import { shortK } from './util'
 
 export function Agent() {
-  const [settingsOpen, setSettingsOpen] = useState(false)
   const [draft, setDraft] = useState('')
-  useEffect(() => { refreshKeys().then(refreshModels).catch(() => {}); refreshChats().catch(() => {}) }, [])
+  const [view, setView] = useState<'chat' | 'sessions' | 'settings'>('chat')
+  const [sessionsErr, setSessionsErr] = useState<string | null>(null)
+  const loadSessions = async () => {
+    try { await refreshChats(); setSessionsErr(null) }
+    catch (e) { setSessionsErr((e as Error).message) }
+  }
+  useEffect(() => { refreshKeys().then(refreshModels).catch(() => {}); void loadSessions() }, [])
   useEffect(() => { if (prefs.value === null) loadPrefs() }, [])
-  // a finished voice call hands its condensed plan to the composer so it joins the same thread
-  effect(() => {
+  // a finished voice call hands its condensed plan to the composer so it joins the same thread.
+  // Registered inside useEffect (with its dispose as cleanup) so each render doesn't add another
+  // global effect — the old top-level `effect(...)` leaked one per render.
+  useEffect(() => effect(() => {
     if (plan.value !== null && voiceStatus.value === 'off') {
       const p = plan.value
       plan.value = null
       if (p) { setDraft(p); flash('voice plan ready — edit, then Send') }
     }
-  })
-  const p = provider(providerId.value)!
+  }), [])
+  // a stale localStorage provider id falls back to the first real provider, never a crash
+  const p = provider(providerId.value) ?? PROVIDERS[0]
   const k = keys.value.find(x => x.id === p.id)
   const needsKey = p.needsKey && !k?.hasKey
-  // a key that exists but is rejected (e.g. a stale one from the environment) also needs fixing
-  const keyRejected = /401|403|api.?key|unauthori[sz]ed|authentication/i.test(`${modelListError.value ?? ''} ${chatError.value ?? ''}`)
-  // surface settings automatically when a key is missing or rejected
-  useEffect(() => { if (needsKey || keyRejected) setSettingsOpen(true) }, [needsKey, keyRejected])
+  const status = getAgentSetupStatus({ providerId: p.id, model: model(), needsKey, hasKey: !!k?.hasKey, modelListError: modelListError.value, chatError: chatError.value })
   const talking = voiceStatus.value !== 'off'
+  const openSessions = () => {
+    const next = view !== 'sessions'
+    setView(next ? 'sessions' : 'chat')
+    if (next) { setSessionsErr(null); void loadSessions() }
+  }
   return (
     <div class="chat-pane">
       <header class="chat-head">
-        <button onClick={newChat} disabled={running.value} title="start a new conversation">New</button>
+        <b class="agent-title">Agent</b>
+        <button onClick={() => { newChat(); setView('chat') }} disabled={running.value} title="start a new conversation">New</button>
+        <button class={`sessions-toggle ${view === 'sessions' ? 'on' : ''}`} onClick={openSessions} disabled={running.value} title="past conversations (saved automatically)">
+          Sessions ({chats.value.length})
+        </button>
+        <button class={`gear ${view === 'settings' ? 'on' : ''}`} onClick={() => setView(view === 'settings' ? 'chat' : 'settings')} title="agent settings — keys, voice, preferences" aria-label="agent settings">⚙</button>
         <span class="grow" />
-        <button class={settingsOpen ? 'on' : ''} onClick={() => setSettingsOpen(!settingsOpen)} title="agent settings — model, keys, voice" aria-label="agent settings">⚙</button>
+        <button class="collapse-btn" onClick={toggleAgentSidebar} title="collapse the agent sidebar (your draft and state stay)" aria-label="collapse agent sidebar">»</button>
       </header>
-      <History />
-      {settingsOpen && (
-        <div class="agent-settings">
-          <label class="row">provider
-            <select value={p.id} onChange={e => setProvider((e.target as HTMLSelectElement).value)}>
-              {PROVIDERS.map(x => {
-                const has = keys.value.find(y => y.id === x.id)?.hasKey
-                return <option key={x.id} value={x.id}>{x.label}{x.needsKey && !has ? ' (no key)' : ''}</option>
-              })}
-            </select>
-          </label>
-          <label class="row">model
-            <input list="models" key={p.id} defaultValue={model()} placeholder="pick or type a model id" onChange={e => setModel((e.target as HTMLInputElement).value.trim())} />
-            <datalist id="models">{modelList.value.map(m => <option key={m} value={m} />)}</datalist>
-          </label>
-          {(needsKey || keyRejected)
-            ? <KeyPanel p={p} rejected={keyRejected} compact />
-            : <div class="row"><button class="link" onClick={() => { keysOpen.value = true }}>API keys…</button></div>}
-          {modelListError.value && <div class="chat-note bad">couldn't list models: {modelListError.value}</div>}
-          {projects.value.length > 0 && (
-            <div class="row dim" title="pick the project in the top bar; a new conversation sees its files">
-              project: {project.value ? `${project.value.name} (${project.value.dir}/)` : 'all files'}
-            </div>
+      <ProviderModelBar />
+      {status.kind !== 'ready' && <AuthBanner status={status} current={p} />}
+      {view === 'sessions'
+        ? <SessionsView onDone={() => setView('chat')} err={sessionsErr} onRetry={() => void loadSessions()} />
+        : view === 'settings'
+          ? <SettingsView p={p} needsKey={needsKey} />
+          : (
+            <>
+              <Messages />
+              <VerifyCard />
+              <Footer />
+            </>
           )}
-          <VoiceSettings open={false} />
-          <Preferences />
-        </div>
-      )}
-      <Messages />
-      <Footer />
-      {talking && <VoiceBar />}
-      {condensing.value && <div class="chat-note dim">condensing the conversation into a plan…</div>}
       {proposal.value && (
         <div class="proposal">
           <span class="grow">{proposal.value.summary}</span>
+          {proposal.value.preview && <ProposalPreview preview={proposal.value.preview} />}
           <button onClick={() => answerProposal(proposal.value!.id, true)}>Approve</button>
           <button onClick={() => answerProposal(proposal.value!.id, false)}>Deny</button>
         </div>
       )}
-      <Composer disabled={needsKey} draft={draft} setDraft={setDraft} micActive={talking} />
+      {condensing.value && <div class="chat-note dim">condensing the conversation into a plan…</div>}
+      {talking && <VoiceBar />}
+      {view === 'chat' && (
+        <div class="agent-sel-line">using <b>{p.label}</b> · <b>{model() || p.defaultModel || 'pick a model'}</b></div>
+      )}
+      <Composer disabled={status.kind !== 'ready'} draft={draft} setDraft={setDraft} micActive={talking} />
     </div>
   )
 }
 
 const fail = (e: unknown) => { chatError.value = (e as Error).message }
 
-function History() {
-  const id = chatId.value
-  const list = chats.value
-  if (!list.length) return null
+type SetupStatus = ReturnType<typeof getAgentSetupStatus>
+
+const AUTH_RE = /401|403|api.?key|unauthori[sz]ed|authentication/i
+
+/** Always-visible provider + model controls (never buried in the gear), with a manual model id
+ *  field that stays usable even when the provider's model listing fails. */
+function ProviderModelBar() {
+  const p = provider(providerId.value) ?? PROVIDERS[0]
+  const busy = running.value
   return (
-    <div class="chat-hist">
-      <select value={id ?? ''} disabled={running.value} title="past conversations (saved automatically)"
-        onChange={e => { const v = (e.target as HTMLSelectElement).value; if (v) loadChat(v).catch(fail); else newChat() }}>
-        <option value="">{id ? '— new conversation —' : `history (${list.length})`}</option>
-        {list.map(c => <option key={c.id} value={c.id}>{new Date(c.updated).toLocaleDateString()} · {c.title}</option>)}
-      </select>
-      {id && <button disabled={running.value} title="delete this conversation"
-        onClick={() => { if (confirm('Delete this conversation? This cannot be undone.')) deleteChat(id).catch(fail) }}>Delete</button>}
+    <div class="agent-pm-bar">
+      <div class="agent-pm-row">
+        <label class="pm-provider">
+          <span class="pm-label">provider</span>
+          <select value={p.id} disabled={busy} aria-label="model provider" title="which provider routes this chat"
+            onChange={e => setProvider((e.target as HTMLSelectElement).value)}>
+            {PROVIDERS.map(x => {
+              const has = keys.value.find(y => y.id === x.id)?.hasKey
+              return <option key={x.id} value={x.id}>{x.label}{x.needsKey && !has ? ' (no key)' : ''}</option>
+            })}
+          </select>
+        </label>
+        <label class="pm-model">
+          <span class="pm-label">model</span>
+          <ModelInput disabled={busy} />
+        </label>
+        <button class="pm-refresh" disabled={busy} title="refresh the model list" aria-label="refresh model list"
+          onClick={() => void refreshModels()}>⟳</button>
+      </div>
+      {modelListError.value && !AUTH_RE.test(modelListError.value) && (
+        <div class="pm-note bad">couldn't list models: {modelListError.value} — you can still type a model id</div>
+      )}
+    </div>
+  )
+}
+
+function ModelInput({ disabled }: { disabled: boolean }) {
+  const ref = useRef<HTMLInputElement>(null)
+  const pid = providerId.value
+  const [text, setText] = useState(() => model())
+  // follow provider switches and restored sessions, but never clobber the field while editing it
+  useEffect(() => {
+    if (document.activeElement !== ref.current) setText(model())
+  }, [pid, chosenModels.value[pid]])
+  return (
+    <>
+      <input id="agent-model-input" ref={ref} list="agent-models" value={text} disabled={disabled}
+        placeholder="pick or type a model id" aria-label="model"
+        onInput={e => {
+          const v = (e.target as HTMLInputElement).value
+          setText(v)
+          setModel(v.trim())
+        }} />
+      <datalist id="agent-models">{modelList.value.map(m => <option key={m} value={m} />)}</datalist>
+    </>
+  )
+}
+
+/** Missing-key / missing-model / auth failure, with a route to the Key dialog and explicit,
+ *  selectable configured alternatives (never a silent provider switch). */
+function AuthBanner({ status, current }: { status: SetupStatus; current: Provider }) {
+  const busy = running.value
+  const alternatives = PROVIDERS.filter(o => o.id !== current.id && (!o.needsKey || keys.value.find(x => x.id === o.id)?.hasKey))
+  const switchTo = (o: Provider) => {
+    setProvider(o.id)
+    if (o.defaultModel) setModel(o.defaultModel)
+  }
+  return (
+    <div class={`agent-auth-banner ${status.kind === 'auth-error' ? 'bad' : 'warn'}`} role="status">
+      <span class="banner-msg">{status.message}</span>
+      {(status.kind === 'missing-key' || status.kind === 'auth-error') && (
+        <button onClick={() => { keysOpen.value = true }} disabled={busy}>
+          {status.kind === 'auth-error' ? 'Fix key…' : 'Add a key…'}
+        </button>
+      )}
+      {alternatives.map(o => (
+        <button key={o.id} onClick={() => switchTo(o)} disabled={busy} title={`switch to ${o.label}`}>
+          Use {o.label.split(' (')[0]}{o.defaultModel ? ` (${o.defaultModel})` : ''}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+/** Sessions: searchable list of saved chats with current indication and load/new/delete (with
+ *  confirmation and an inline error). Uses the existing server chat APIs — nothing invented. */
+function SessionsView({ onDone, err, onRetry }: { onDone: () => void; err: string | null; onRetry: () => void }) {
+  const [q, setQ] = useState('')
+  const [loadErr, setLoadErr] = useState<string | null>(null)
+  const [busy, setBusy] = useState('')
+  const needle = q.trim().toLowerCase()
+  const list = chats.value.filter(c => c.title.toLowerCase().includes(needle))
+  const doLoad = (id: string) => {
+    if (running.value) return
+    setLoadErr(null)
+    loadChat(id).then(onDone).catch(e => setLoadErr((e as Error).message))
+  }
+  const doDelete = (id: string) => {
+    if (running.value || busy === id) return
+    setLoadErr(null)
+    if (!confirm('Delete this conversation? This cannot be undone.')) return
+    setBusy(id)
+    deleteChat(id).catch(e => setLoadErr((e as Error).message)).finally(() => setBusy(''))
+  }
+  const doNew = () => {
+    if (running.value) return
+    newChat()
+    onDone()
+  }
+  return (
+    <div class="agent-sessions">
+      {!err && (
+        <div class="sessions-search">
+          <input placeholder="search sessions…" aria-label="search sessions" value={q} onInput={e => setQ((e.target as HTMLInputElement).value)} />
+        </div>
+      )}
+      {err ? (
+        <div class="sessions-list sessions-err-row">
+          <span class="sessions-err">couldn't load sessions: {err}</span>
+          <button onClick={onRetry} title="try loading sessions again">Retry</button>
+        </div>
+      ) : (
+        <div class="sessions-list">
+          {list.map(c => (
+            <div key={c.id} class={`session-row ${c.id === chatId.value ? 'current' : ''}`}>
+              <button class="session-load" disabled={running.value} onClick={() => doLoad(c.id)} title="open this conversation">
+                <span class="session-title">{c.title}</span>
+                <span class="session-date">{c.id === chatId.value ? 'current · ' : ''}{new Date(c.updated).toLocaleString()}</span>
+              </button>
+              <button class="session-delete" disabled={running.value || busy === c.id} onClick={() => doDelete(c.id)} title="delete this conversation" aria-label={`delete session ${c.title}`}>✕</button>
+            </div>
+          ))}
+          {!list.length && <div class="chat-note dim">{chats.value.length ? 'no matching sessions' : 'no saved sessions yet'}</div>}
+        </div>
+      )}
+      <div class="sessions-foot">
+        <button onClick={doNew} disabled={running.value}>New session</button>
+        {loadErr && <span class="sessions-err">{loadErr}</span>}
+      </div>
+    </div>
+  )
+}
+
+/** Settings: keys, voice and preferences only — provider/model live in the always-visible bar. */
+function SettingsView({ p, needsKey }: { p: Provider; needsKey: boolean }) {
+  const keyRejected = AUTH_RE.test(`${modelListError.value ?? ''} ${chatError.value ?? ''}`)
+  return (
+    <div class="agent-settings-view">
+      <div class="agent-settings">
+        {(needsKey || keyRejected)
+          ? <KeyPanel p={p} rejected={keyRejected} compact />
+          : <div class="row"><button class="link" onClick={() => { keysOpen.value = true }}>API keys…</button></div>}
+        {modelListError.value && <div class="chat-note bad">couldn't list models: {modelListError.value}</div>}
+        {projects.value.length > 0 && (
+          <div class="row dim" title="pick the project in the top bar; a new conversation sees its files">
+            project: {project.value ? `${project.value.name} (${project.value.dir}/)` : 'all files'}
+          </div>
+        )}
+        <VoiceSettings open={false} />
+        <Preferences />
+      </div>
     </div>
   )
 }
@@ -311,6 +464,73 @@ function ToolCard({ call, result }: { call: Call; result?: Result }) {
   )
 }
 
+/** Diffs and delegation plans shown inside the approval gate: what the user approves is what
+ *  gets written (or, for a delegation, which workers touch which files). */
+function ProposalPreview({ preview }: { preview: ApprovalPlan }) {
+  return (
+    <div class="prop-preview">
+      {preview.edits && preview.edits.files.map(f => (
+        <div class="prop-file" key={f.path}>
+          <b>{f.created ? 'new file' : 'edit'} {f.path}</b>{f.sequential ? ' · sequential edits' : ''}
+          <pre class="prop-diff">{f.diff}</pre>
+          {/* the bounded diff above clips huge files, so the complete content is always one
+              click away: no clipped/large diff can hide what is about to be written */}
+          <details class="prop-full">
+            <summary>{f.created ? 'show full new content' : 'show full before / after'}</summary>
+            {!f.created && f.before !== null && (
+              <>
+                <div class="prop-full-label">before ({f.before.split('\n').length} lines)</div>
+                <pre class="prop-full-body">{f.before}</pre>
+              </>
+            )}
+            <div class="prop-full-label">after ({f.after.split('\n').length} lines)</div>
+            <pre class="prop-full-body">{f.after}</pre>
+          </details>
+        </div>
+      ))}
+      {preview.delegation && (
+        <div class="prop-deleg">
+          <div class="dim">delegate to {preview.delegation.agents} agent{preview.delegation.agents === 1 ? '' : 's'}</div>
+          {preview.delegation.groups.map((g, i) => (
+            <div class="prop-group" key={i}>
+              <b>{g.task}</b>
+              <span class="prop-files">{g.files.map(f => <span key={f}>{f}</span>)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** Verified completion card: the verdict, per-file details and repair count of the last run. */
+function VerifyCard() {
+  const v = runVerification.value
+  if (!v) return null
+  return (
+    <div class={`verify-card ${v.status}`}>
+      <div class="verify-head">
+        <span class="verify-status">{v.status}</span>
+        {v.repairs > 0 && <span class="dim small">· {v.repairs}/2 repairs</span>}
+        <span class="grow" />
+        <span class="dim small">files checked this run</span>
+      </div>
+      {v.files.length > 0 ? (
+        <div class="verify-files">
+          {v.files.map(f => (
+            <details class={`verify-file ${f.status}`} key={f.path}>
+              <summary>{f.status} {f.path}</summary>
+              {f.details.length > 0 && <ul>{f.details.map((d, i) => <li key={i}>{d}</li>)}</ul>}
+            </details>
+          ))}
+        </div>
+      ) : (
+        <div class="dim small">no files changed this run</div>
+      )}
+    </div>
+  )
+}
+
 function Thinking({ what }: { what: string }) {
   const subs = subAgents.value
   return (
@@ -347,7 +567,7 @@ function Composer({ disabled, draft, setDraft, micActive }: {
   return (
     <div class="composer">
       <textarea
-        placeholder={disabled ? 'add an API key above to start' : 'Message the CAD agent (Enter to send, Shift+Enter for a new line)'}
+        placeholder={disabled ? 'finish the setup step above to start' : 'Message the CAD agent (Enter to send, Shift+Enter for a new line)'}
         disabled={disabled}
         value={draft}
         onInput={e => setDraft((e.target as HTMLTextAreaElement).value)}
@@ -361,4 +581,3 @@ function Composer({ disabled, draft, setDraft, micActive }: {
     </div>
   )
 }
-

@@ -1,0 +1,77 @@
+/* Workbench shell (worker C): dense CAD chrome around the area engine. This file is imported
+ * last, after style.css/themes.css/agent-sidebar.css, so it can tighten and group the toolbar
+ * without touching the theme system. It owns the shell layout, the agent sidebar's positioning
+ * (docked right sibling vs. <=1050px overlay) and the topbar/statusbar density only — worker B
+ * owns the agent sidebar's internals (./agent-sidebar.css); here it is only positioned and sized. */
+.workspace-shell { display: flex; flex-direction: row; align-items: stretch; height: 100dvh; overflow: hidden; background: var(--bg); }
+.workspace-shell > .project-sidebar { flex: 0 0 auto; min-width: 0; width: var(--project-sidebar-width, 264px); height: 100%; }
+.workspace-center { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; overflow: hidden; container-type: inline-size; }
+.workspace-center > .areas { flex: 1 1 auto; min-height: 0; margin: 3px 4px 4px; }
+
+/* --- agent sidebar (right) ---------------------------------------------------- */
+/* Shell positioning only; the panel's internals (chat chrome, rail, resizer) are worker B's. */
+.workspace-shell > .agent-sidebar {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 620px;
+  transition: width 160ms ease, box-shadow 160ms ease;
+}
+/* Docked: it is the rightmost flex child of the shell, beside workspace-center. */
+.workspace-shell > .workspace-center + .agent-sidebar { order: 1; }
+/* Below 1050px the sidebar overlays the center area instead of squeezing it; the rail stays
+ * reachable at the right edge and the body never causes horizontal overflow. */
+@media (max-width: 1050px) {
+  .workspace-shell > .agent-sidebar {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    height: auto;
+    z-index: 31;
+    box-shadow: -6px 0 20px rgb(0 0 0 / 0.22);
+  }
+}
+
+/* --- dense topbar ------------------------------------------------------------ */
+.topbar { height: 34px; gap: 6px; padding: 0 8px; }
+.topbar .brand { font-weight: 600; letter-spacing: 0.02em; white-space: nowrap; color: var(--text); }
+.topbar .workspace-select, .topbar .theme-picker select { max-width: 140px; padding: 1px 4px; }
+/* stable groups instead of a flat series of buttons: project/file actions, then tools/theme */
+.topbar-group { display: flex; align-items: center; gap: 6px; border-left: 1px solid var(--line); padding-left: 8px; margin-left: 2px; }
+.topbar .topbar-group:first-of-type { border-left: none; padding-left: 0; margin-left: 0; }
+.topbar .topbar-group button, .topbar .topbar-group label { white-space: nowrap; }
+.topbar .reset-layout { color: var(--dim); border-color: transparent; background: transparent; padding: 1px 6px; font-size: 12px; }
+.topbar .reset-layout:hover { border-color: var(--line); color: var(--text); }
+.topbar .grow { flex: 1 1 0; }
+
+/* Narrow center (agent + project sidebars docked): keep every action reachable by compacting
+ * groups first, then wrapping the topbar onto a second row — never clipping. */
+@container (max-width: 900px) {
+  .topbar { gap: 4px; padding: 0 6px; flex-wrap: wrap; height: auto; min-height: 34px; row-gap: 2px; }
+  .topbar-group { flex-wrap: wrap; max-width: 100%; }
+  .topbar .brand { display: none; }
+  .topbar .theme-picker select, .topbar .workspace-select { max-width: 120px; }
+}
+@container (max-width: 760px) {
+  .topbar { flex-wrap: wrap; height: auto; min-height: 34px; row-gap: 2px; }
+  .topbar .grow { display: none; }
+  .topbar .file, .topbar .export-zip, .topbar .reset-layout { display: none; }
+}
+
+/* --- statusbar --------------------------------------------------------------- */
+.statusbar { height: 23px; font-size: 11px; gap: 8px; padding: 0 8px; }
+.statusbar .grow { flex: 1 1 0; }
+
+/* --- narrow: collapse the sidebar instead of squeezing the workspaces ---------- */
+@media (max-width: 980px) {
+  .workspace-shell > .project-sidebar { position: fixed; z-index: 30; top: 0; bottom: 0; left: 0; box-shadow: var(--area-shadow, none); }
+  .workspace-center { margin-left: 0; }
+  .topbar { gap: 4px; padding: 0 6px; }
+  .topbar .brand { display: none; }
+}
+@media (max-width: 720px) {
+  .topbar .file, .topbar .export-zip { display: none; }
+}
+
+/* An app shell: never let the page itself scroll (overlays are fixed inside it). */
+html, body { overflow: hidden; }

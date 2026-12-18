@@ -154,3 +154,24 @@ export function ideContext(): string {
   }
   return `\n\n[IDE · ${parts.join(' · ')}]`
 }
+
+/** Compact, data-framed worker context: the active project (name/desc/models/libs), the files this
+ *  worker may edit, and prefs — never the full systemPrompt, and never raw project text. */
+export function workerContext(files: string[]): string {
+  const p = project.value
+  const about = p
+    ? `Active project: ${oneLine(p.name, 80)} (${oneLine(p.dir, 120)}/)${p.description ? ` — ${oneLine(p.description, 200)}` : ''}\n` +
+      `Models: ${p.models.map(m => oneLine(m, 120)).join(', ') || 'none'}\n` +
+      `Libraries: ${p.lib.map(l => oneLine(l, 120)).join(', ') || 'none'}`
+    : ''
+  const listing = files.length
+    ? files.map(f => `- ${oneLine(f, 200)}`).join('\n')
+    : 'None. This is a read-only delegation: do not call edit_file or write any file; reason about the task and propose exact edits in your report.'
+  return [
+    DATA_HEAD,
+    DATA_NOTE,
+    about && `## Project\n${about}`,
+    `# Your files (the only files you may edit)\n${listing}`,
+    prefsBlock(prefs.value),
+  ].filter(Boolean).join('\n\n')
+}

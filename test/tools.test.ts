@@ -33,14 +33,17 @@ vi.mock('../src/ui/store', () => ({
   exportProjectZip: async () => { st.exports.push('zip'); return 'chair_case_project.zip' },
 }))
 vi.mock('../src/agent/prompt', () => ({ systemPrompt: () => 'SYS', ideContext: () => '' }))
+vi.mock('../src/agent/harness', () => ({ delegate: vi.fn(async (_task: string, _n: number, _scope?: string[], _assignments?: unknown[]) => 'ok') }))
 
 import { EDIT } from '../src/agent/llm'
-import { report, resetReports, runTool, setReportOwner } from '../src/agent/tools'
+import { beginVerificationRun, changedPathsSinceRun, report, resetReports, runTool, setReportOwner } from '../src/agent/tools'
+import { delegate } from '../src/agent/harness'
 
 beforeEach(() => {
   st.files.clear(); st.boards.clear(); st.opened.length = 0; st.parts = []; st.exports.length = 0; st.scope = () => true
   st.active.value = null; st.dirty.value = false; st.project.value = null
-  setReportOwner(null); resetReports()
+  setReportOwner(null); resetReports(); beginVerificationRun()
+  vi.mocked(delegate).mockClear()
 })
 
 describe('board_info paging', () => {
@@ -179,5 +182,69 @@ describe('report dedupe per owner', () => {
     expect(report(res(), true)).toContain('check ✓ one body') // nor has agent 2
     setReportOwner('agent-1')
     expect(report(res(), true)).not.toContain('one body') // agent 1's state survived the others
+  })
+})
+
+describe('verification tracking', () => {
+  test('edit_file writes are tracked; views and failed writes are not', async () => {
+    st.files.set('a.scad', 'cube(1);')
+    await runTool(EDIT, { command: 'create', path: 'b.scad', file_text: 'cube(2);' })
+    expect(changedPathsSinceRun()).toEqual(['b.scad'])
+    await runTool(EDIT, { command: 'view', path: 'a.scad' })
+    expect(changedPathsSinceRun()).toEqual(['b.scad'])
+    await runTool(EDIT, { command: 'str_replace', path: 'a.scad', old_str: 'nope', new_str: 'x' })
+    expect(changedPathsSinceRun()).toEqual(['b.scad'])
+    beginVerificationRun()
+    expect(changedPathsSinceRun()).toEqual([])
+  })
+
+  test('a successful write is tracked before any reporting, so a later report error cannot hide it', async () => {
+    st.files.set('a.scad', 'cube(1);')
+    await runTool(EDIT, { command: 'str_replace', path: 'a.scad', old_str: 'cube(1);', new_str: 'cube(2);' })
+    expect(st.files.get('a.scad')).toBe('cube(2);')
+    expect(changedPathsSinceRun()).toEqual(['a.scad'])
+  })
+
+  test('edit output attaches verification metadata when evaluated', async () => {
+    st.files.set('a.scad', 'cube(1);')
+    const out = await runTool(EDIT, { command: 'str_replace', path: 'a.scad', old_str: 'cube(1);', new_str: 'cube(2);' })
+    expect(out.verification).toMatchObject({ path: 'a.scad', status: 'passed' })
+  })
+
+  test('no verification metadata when saved but not evaluated (dirty other file open)', async () => {
+    st.files.set('psu.cir', 'psu\n.end\n').set('case.scad', 'cube(2);')
+    st.active.value = 'psu.cir'; st.dirty.value = true
+    const out = await runTool(EDIT, { command: 'str_replace', path: 'case.scad', old_str: 'cube(2);', new_str: 'cube(2' })
+    expect(out.verification).toBeUndefined()
+    expect(st.files.get('case.scad')).toBe('cube(2')
+  })
+
+  test('netlist edits attach a simulation verdict', async () => {
+    const out = await runTool(EDIT, { command: 'create', path: 'div.cir', file_text: 'divider\nV1 in 0 10\nR1 in out 1k\nR2 out 0 3k\n.op\n.end\n' })
+    expect(out.verification).toMatchObject({ path: 'div.cir', status: 'passed' })
+  })
+})
+
+describe('delegate assignments', () => {
+  test('legacy calls keep the 3-arg shape', async () => {
+    await runTool('delegate', { task: 'split it', agents: 2, scope: ['chair'] })
+    expect(delegate).toHaveBeenCalledWith('split it', 2, ['chair'], undefined)
+  })
+
+  test('assignments are forwarded as the 4th argument', async () => {
+    const assignments = [{ task: 'w1', scope: ['chair/seat.scad'] }, { task: 'w2', scope: ['chair/lid.scad'] }]
+    await runTool('delegate', { task: 'split it', agents: 2, assignments })
+    expect(delegate).toHaveBeenCalledWith('split it', 2, undefined, assignments)
+  })
+
+  test('an explicit empty assignments array is forwarded as [] for the harness to reject', async () => {
+    await runTool('delegate', { task: 't', agents: 1, assignments: [] })
+    expect(delegate).toHaveBeenCalledWith('t', 1, undefined, [])
+  })
+
+  test('malformed assignments are forwarded verbatim, not silently defaulted', async () => {
+    const assignments = [{ task: 'w1', scope: ['a'] }, 'junk', null]
+    await runTool('delegate', { task: 't', agents: 1, assignments })
+    expect(delegate).toHaveBeenCalledWith('t', 1, undefined, assignments)
   })
 })

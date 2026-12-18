@@ -6,15 +6,18 @@ import { board, type Board } from '../lang/kicad'
 import { eng } from '../electronics/calc'
 import { boardRules, bom, connectivity, DEFAULT_RULES, drc, traceCapacity, type Rules } from '../electronics/checks'
 import { erc, netlist, parseSchematic } from '../electronics/schematic'
-import { simulate, type SimResult } from '../electronics/sim'
+import { simulate, type SimOutput, type SimResult } from '../electronics/sim'
 import { parseNetlist, type Problem } from '../electronics/spice'
-import { active, applyFile, boards, CATALOG, dirty, disk, evalNow, exportProjectZip, fileText, files, isModel, open, project, readFile, result, schematics, scopedFiles, shown, view } from '../ui/store'
-import { inScope } from '../ui/manifest'
+import { active, applyFile, boards, CATALOG, dirty, disk, evaluateForVerification, evalNow, exportProjectZip, fileText, files, isModel, open, project, readFile, result, schematics, scopedFiles, shown, view } from '../ui/store'
+import { entryOf, inScope } from '../ui/manifest'
+import { parse } from '../lang/parser'
 import { bomText, parseCatalog, partsBom } from '../analysis/bom'
 
 import { EDIT, type ToolSpec } from './llm'
+import { norm, planEdit, type PlannedEdit } from './edits'
+import type { FileVerification } from './verification'
 
-export type ToolOutput = { text: string; image?: string; isError?: boolean }
+export type ToolOutput = { text: string; image?: string; isError?: boolean; verification?: FileVerification }
 
 export const TOOLS: ToolSpec[] = [
   {
@@ -161,14 +164,31 @@ export const TOOLS: ToolSpec[] = [
     name: 'delegate',
     description:
       'Split a task among N parallel sub-agents. Use it when the task has independent parts that can be worked on ' +
-      'in separate files at the same time (e.g. different models, or different sections of a project). Each sub-agent ' +
-      'gets its own conversation and a disjoint set of files it may edit. Returns each agent\'s summary and which files it changed.',
+      'in separate files at the same time (e.g. different models, or different sections of a project). You may pass ' +
+      'assignments: one {task, scope} per worker describing exactly what that worker should do and which files it owns; ' +
+      'prefer this whenever you can split the work, so each worker gets a focused task and the approval preview shows the ' +
+      'per-worker tasks. Without assignments, the task and scope are split automatically among the agents (legacy behaviour). ' +
+      'Returns each agent\'s summary and which files it changed.',
     schema: {
       type: 'object',
       properties: {
         task: { type: 'string', description: 'what the sub-agents should do, broken into independent parts' },
         agents: { type: 'integer', description: 'how many sub-agents to spawn (1–6; default 2)' },
         scope: { type: 'array', items: { type: 'string' }, description: 'files/folders to split among the agents (default: the active project\'s files)' },
+        assignments: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 6,
+          description: 'optional explicit per-worker task/ownership: one entry per sub-agent (1–6), each with its own task and the files it may edit; overrides the automatic split',
+          items: {
+            type: 'object',
+            properties: {
+              task: { type: 'string', description: 'this worker\'s part of the task' },
+              scope: { type: 'array', items: { type: 'string' }, description: 'the files/folders this worker may edit' },
+            },
+            required: ['task', 'scope'],
+          },
+        },
       },
       required: ['task'],
     },
@@ -177,16 +197,6 @@ export const TOOLS: ToolSpec[] = [
 
 // --- helpers -------------------------------------------------------------------
 
-/** Canonical project-relative path, resolved the way the server resolves it. A leading ".." is
- *  kept so the server still refuses paths outside the project. */
-const norm = (p: unknown) => {
-  const out: string[] = []
-  for (const seg of String(p ?? '').trim().split('/')) {
-    if (seg === '..') out.length && out[out.length - 1] !== '..' ? out.pop() : out.push(seg)
-    else if (seg && seg !== '.') out.push(seg)
-  }
-  return out.join('/')
-}
 const VIEW_MAX = 100_000
 const r3 = (x: number) => +x.toFixed(3)
 const box = (b: [number[], number[]] | null) => (b ? `[${b[0].map(r3).join(', ')}]..[${b[1].map(r3).join(', ')}]` : 'empty')
@@ -276,7 +286,209 @@ function listing(prefix: string) {
   return all.length ? all.map(f => (KICAD.test(f) ? `${f} (KiCad, read-only)` : f)).join('\n') : `no design files under "${prefix}"`
 }
 
+// --- verification ----------------------------------------------------------------
+
+/** Bounds for a single file's evaluation during verification. Exported as a mutable object so
+ *  tests can shrink the timeout; the browser path never touches it. */
+export const verificationLimits = { evalMs: 30_000 }
+
+/** Is `path` inside a library folder of the active project? Library files are not standalone
+ *  models: they are verified through the models that include them, or left unverified. */
+function isLibrary(path: string): boolean {
+  const p = project.value
+  return !!p && p.lib.some(dir => path === dir || path.startsWith(dir + '/'))
+}
+
+/** A snapshot of the project identity: changes to the active project (or its model/library set)
+ *  during verification invalidate verdicts, so they are compared before trusting a result. */
+const projectKey = () => { const p = project.value; return p ? `${p.dir}|${p.models.join(',')}|${p.lib.join(',')}` : '' }
+
+/** Does `root` reach `libPath` through its include/use graph (transitively)? The whole reachable
+ *  graph is traversed either way, so every unresolved include still marks coverage false even when
+ *  the target was found early. Includes resolve the way the kernel does: relative to the including
+ *  file's folder, with a root-relative fallback. Any model that cannot be read/parsed, or any
+ *  include that cannot be resolved, sets coverage false — we cannot claim complete coverage. */
+function reachesLib(root: string, libPath: string, coverage: { ok: boolean }): boolean {
+  const seen = new Set<string>()
+  const stack = [root]
+  let reached = false
+  while (stack.length) {
+    const f = stack.pop()!
+    if (seen.has(f)) continue
+    seen.add(f)
+    const src = fileText(f)
+    if (src === undefined) { coverage.ok = false; continue }
+    let stmts: ReturnType<typeof parse>['stmts']
+    try {
+      const parsed = parse(src, f)
+      // parse returns errors rather than throwing: an unparseable model sets coverage false
+      // (we cannot claim complete coverage), but its recovered statements are still traversed.
+      if (parsed.errors.length) coverage.ok = false
+      stmts = parsed.stmts
+    } catch { coverage.ok = false; continue }
+    for (const s of stmts) {
+      if (s.type !== 'include' && s.type !== 'use') continue
+      const dir = f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : ''
+      const resolved = [norm(dir ? `${dir}/${s.path}` : s.path), norm(s.path)].find(c => disk.has(c))
+      if (!resolved) { coverage.ok = false; continue }
+      if (resolved === libPath) reached = true
+      stack.push(resolved)
+    }
+  }
+  return reached
+}
+
+/** The active project's model entries that reach `libPath` through the include/use graph, plus
+ *  whether the whole graph resolved (false = some model or include was unreadable, so coverage of
+ *  every affected model cannot be guaranteed). */
+function dependentModels(libPath: string): { models: string[]; coverage: boolean } {
+  const p = project.value
+  if (!p) return { models: [], coverage: true }
+  const coverage = { ok: true }
+  const impacted: string[] = []
+  for (const m of p.models) {
+    const entry = entryOf(m, files.value)
+    if (!entry) { coverage.ok = false; continue }
+    if (reachesLib(entry, libPath, coverage)) impacted.push(entry)
+  }
+  return { models: impacted, coverage: coverage.ok }
+}
+
+/** Race a side evaluation against the abort signal and a bound. Verification never switches the
+ *  editor (side requests resolve only their own promise), never hangs, and never leaks an
+ *  unhandled rejection or a dangling side waiter. */
+async function verifyEval(path: string, signal?: AbortSignal): Promise<EvalResult | null | 'timeout' | 'aborted' | 'blocked'> {
+  if (signal?.aborted) return 'aborted'
+  const ctrl = new AbortController()
+  const onParentAbort = () => ctrl.abort()
+  signal?.addEventListener('abort', onParentAbort)
+  let timedOut = false
+  const evalP = evaluateForVerification(path, ctrl.signal)
+  return new Promise(resolve => {
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const finish = (v: EvalResult | null | 'timeout' | 'aborted' | 'blocked') => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      signal?.removeEventListener('abort', onParentAbort)
+      ctrl.signal.removeEventListener('abort', onAbort)
+      resolve(v)
+    }
+    const onAbort = () => finish(timedOut ? 'timeout' : 'aborted')
+    timer = setTimeout(() => { timedOut = true; ctrl.abort() }, verificationLimits.evalMs)
+    ctrl.signal.addEventListener('abort', onAbort)
+    evalP.then(r => finish(r), () => finish('blocked'))
+  })
+}
+
+/** Verification verdict for one evaluated .scad model. Errors and failing checks fail it;
+ *  warnings alone pass with details; null (not evaluated) is unverified. */
+function scadVerification(path: string, r: EvalResult | null): FileVerification {
+  if (!r) return { path, status: 'unverified', details: ['not evaluated'] }
+  const errs = r.diags.filter(d => d.severity === 'error')
+  const warns = r.diags.filter(d => d.severity === 'warning')
+  const failing = r.checks.filter(c => !c.pass)
+  if (!r.ok || errs.length) {
+    return {
+      path, status: 'failed',
+      details: [
+        ...errs.slice(0, 20).map(d => `error ${where(d.span)}: ${d.message}`),
+        ...(errs.length > 20 ? [`… ${errs.length - 20} more errors`] : []),
+      ],
+    }
+  }
+  const details = [
+    ...warns.slice(0, 10).map(d => `warning ${where(d.span)}: ${d.message}`),
+    ...(warns.length > 10 ? [`… ${warns.length - 10} more warnings`] : []),
+    ...failing.slice(0, 10).map(c => `check ✗ ${c.label}${c.detail ? ` (${c.detail})` : ''}`),
+  ]
+  return { path, status: failing.length ? 'failed' : 'passed', details }
+}
+
+/** Evaluate one .scad file through the side seam (never opening it or touching the editor) and
+ *  classify the result. A dirty other file keeps it conservative-unverified; the file text and
+ *  project identity are re-checked after evaluation so a verdict never lands on different text. */
+async function verifyScadModel(path: string, signal?: AbortSignal): Promise<FileVerification> {
+  const before = { src: fileText(path), project: projectKey() }
+  if (before.src === undefined) return { path, status: 'unverified', details: ['no file text'] }
+  if (active.value !== path && dirty.value) {
+    return { path, status: 'unverified', details: [`blocked: ${active.value} has unsaved edits; cannot switch to ${path}`] }
+  }
+  let r: EvalResult | null | 'timeout' | 'aborted' | 'blocked'
+  try {
+    r = await verifyEval(path, signal)
+  } catch (e) {
+    return { path, status: 'unverified', details: [`evaluation failed: ${(e as Error).message}`] }
+  }
+  if (fileText(path) !== before.src || projectKey() !== before.project) {
+    return { path, status: 'unverified', details: ['the file or project changed while verifying; re-run'] }
+  }
+  if (r === 'aborted') return { path, status: 'unverified', details: ['stopped: verification aborted'] }
+  if (r === 'timeout') return { path, status: 'unverified', details: ['evaluation timed out'] }
+  if (r === 'blocked' || r === null) return { path, status: 'unverified', details: ['not evaluated'] }
+  return scadVerification(path, r)
+}
+
+/** Verify a changed library file through the models that reach it — transitively, through its own
+ *  includes — so a broken consumer two hops away is still caught. Nothing references it, or the
+ *  project graph cannot be fully resolved, is unverified rather than a false pass. */
+async function verifyLibraryFile(path: string, signal?: AbortSignal): Promise<FileVerification> {
+  const src = fileText(path)
+  if (src === undefined) return { path, status: 'unverified', details: ['no file text'] }
+  const parsed = parse(src, path)
+  if (parsed.errors.length) return { path, status: 'failed', details: parsed.errors.slice(0, 10).map(d => `parse error: ${d.message}`) }
+  const { models, coverage } = dependentModels(path)
+  if (!models.length) return { path, status: 'unverified', details: ['library file: no model in the project reaches it; not evaluated standalone'] }
+  let unverified: string | null = null
+  for (const dep of models) {
+    if (signal?.aborted) return { path, status: 'unverified', details: ['stopped: verification aborted'] }
+    const v = await verifyScadModel(dep, signal)
+    if (v.status === 'failed') return { path, status: 'failed', details: [`via ${dep}: ${v.details[0] ?? 'failed'}`] }
+    if (v.status === 'unverified') { unverified ??= dep }
+  }
+  if (unverified) return { path, status: 'unverified', details: [`could not fully verify through ${unverified}`] }
+  if (!coverage) return { path, status: 'unverified', details: ['could not resolve every include in the project; cannot guarantee coverage'] }
+  return { path, status: 'passed', details: [`evaluated through ${models.join(', ')}`] }
+}
+
+/** Validate each changed file against the active buffer and current project. .scad models are
+ *  evaluated through the side seam (never switching the editor), netlists via the simulator.
+ *  Blocked, timed-out, aborted, missing or unsupported files are unverified; evaluation errors and
+ *  failing checks are failed. Nothing is written. */
+export async function verifyFiles(paths: string[], signal?: AbortSignal): Promise<FileVerification[]> {
+  const out: FileVerification[] = []
+  const p = project.value
+  for (const raw of paths) {
+    if (signal?.aborted) {
+      out.push({ path: norm(raw), status: 'unverified', details: ['stopped: verification aborted'] })
+      continue
+    }
+    const path = norm(raw)
+    const src = path ? fileText(path) : undefined
+    if (KICAD.test(path)) { out.push({ path, status: 'unverified', details: ['KiCad file: read-only, not verified'] }); continue }
+    if (src === undefined) { out.push({ path, status: 'unverified', details: ['no such file or no file text'] }); continue }
+    if (p && !inScope(path, p)) { out.push({ path, status: 'unverified', details: ['outside the active project'] }); continue }
+    if (NETLIST.test(path)) { out.push(netlistVerificationFromRun(path, src, runNetlist(src, signal))); continue }
+    if (!isModel(path)) { out.push({ path, status: 'unverified', details: ['unsupported file type'] }); continue }
+    out.push(isLibrary(path) ? await verifyLibraryFile(path, signal) : await verifyScadModel(path, signal))
+  }
+  return out
+}
+
 // --- the tools -----------------------------------------------------------------
+
+/** Paths written successfully by the edit_file tool since the last verification run began.
+ *  Includes sub-agent writes (they go through runTool); never views. Cleared by
+ *  beginVerificationRun(). The store journal still owns Undo — this is only for final
+ *  verification, so a partial tool error never hides a path that did land. */
+const changedPaths = new Set<string>()
+export function changedPathsSinceRun(): string[] {
+  return [...changedPaths].sort()
+}
+export function beginVerificationRun(): void {
+  changedPaths.clear()
+}
 
 async function edit(input: Record<string, any>): Promise<ToolOutput> {
   const path = norm(input.path)
@@ -299,45 +511,32 @@ async function edit(input: Record<string, any>): Promise<ToolOutput> {
     const at = first + text.slice(0, VIEW_MAX).split('\n').length - 1
     return { text: `${text.slice(0, VIEW_MAX)}\n… cut at ${VIEW_MAX} characters, in line ${at} of ${lines.length}; use view_range to see more` }
   }
-  if (!isModel(path) && !NETLIST.test(path)) return { text: 'only .scad models and .cir/.sp netlists can be written', isError: true }
   // Writes stay inside the active project (its folder, model folders and libraries); reads may reach anywhere.
   const p = project.value
   if (p && !inScope(path, p)) return { text: `refused: ${path || '(no path)'} is outside the active project`, isError: true }
-  let next: string
-  let span: { span: Span; text: string } | undefined
-  if (cmd === 'create') {
-    if (typeof input.file_text !== 'string') return { text: 'create needs file_text', isError: true }
-    next = input.file_text
-  } else if (current === undefined) {
-    return { text: `no such file: ${path}. Files:\n${listing('')}`, isError: true }
-  } else if (cmd === 'str_replace') {
-    const old = input.old_str
-    if (typeof old !== 'string' || !old) return { text: 'str_replace needs old_str', isError: true }
-    const at: number[] = []
-    for (let i = current.indexOf(old); i >= 0; i = current.indexOf(old, i + 1)) at.push(i)
-    if (!at.length) return { text: `old_str was not found in ${path}; view the file and copy the text exactly (including whitespace)`, isError: true }
-    if (at.length > 1) return { text: `old_str occurs ${at.length} times (lines ${at.map(i => current.slice(0, i).split('\n').length).join(', ')}); include more context so it is unique`, isError: true }
-    const neu = String(input.new_str ?? '')
-    next = current.slice(0, at[0]) + neu + current.slice(at[0] + old.length)
-    span = { span: { file: path, start: at[0], end: at[0] + old.length }, text: neu }
-  } else if (cmd === 'insert') {
-    const lines = current.split('\n')
-    const n = Number(input.insert_line)
-    const ins = String(input.insert_text ?? input.new_str ?? '').replace(/\n$/, '')
-    if (!Number.isInteger(n) || n < 0 || n > lines.length) return { text: `insert_line must be between 0 and ${lines.length}`, isError: true }
-    lines.splice(n, 0, ...ins.split('\n'))
-    next = lines.join('\n')
-  } else {
-    return { text: `unknown command ${cmd}`, isError: true }
+  let planned: PlannedEdit
+  try {
+    planned = planEdit(input, current)
+  } catch (e) {
+    // the plan's "no such file" is enriched with the listing, as before
+    if (e instanceof Error && e.message.startsWith('no such file:') && current === undefined && cmd !== 'create') {
+      return { text: `no such file: ${path}. Files:\n${listing('')}`, isError: true }
+    }
+    return { text: (e as Error).message, isError: true }
   }
-  await applyFile(path, next, span)
+  await applyFile(path, planned.after, planned.span)
+  changedPaths.add(path)
   const done = `${cmd === 'create' ? 'created' : 'edited'} ${path}\n\n`
   // show the file that was just written (switching only if that's safe), and evaluate it so its errors come back
   if (path !== active.value && !dirty.value) open(path)
-  if (NETLIST.test(path)) return { text: done + simSummary(path, next) }
+  if (NETLIST.test(path)) {
+    const sim = runNetlist(planned.after)
+    return { text: done + simReportText(path, planned.after, sim), verification: netlistVerificationFromRun(path, planned.after, sim) }
+  }
   // the user's unsaved edits kept another file open: evaluating now would report that file, not this one
   if (path !== active.value) return { text: `${done}saved, not evaluated: ${active.value} is open with unsaved edits; ask the user to save it, then call status with path "${path}"` }
-  return { text: done + report(await evalNow(), true) }
+  const r = await evalNow()
+  return { text: done + report(r, true), verification: scadVerification(path, r) }
 }
 
 // --- electronics -------------------------------------------------------------------
@@ -466,20 +665,56 @@ function schematicInfo(input: Record<string, any>): ToolOutput {
 
 const SIM_MAX_MS = 10_000
 
-/** Simulate a netlist and summarise it in a few lines per analysis. */
-export function simSummary(path: string, src: string, probes?: unknown, at?: unknown): string {
-  const line = (p: Problem) => (p.span ? `L${src.slice(0, p.span.start).split('\n').length}: ` : '')
+/** Parse and simulate a netlist once, with the shared time bound. Both the simulate tool's
+ *  summary and verification use this, so an edit is never simulated twice. */
+type NetlistRun = {
+  n: ReturnType<typeof parseNetlist>
+  r: SimOutput | null
+  errors: Problem[]
+  warnings: Problem[]
+  timedOut: boolean
+  aborted: boolean
+}
+function runNetlist(src: string, signal?: AbortSignal): NetlistRun {
   const n = parseNetlist(src)
   const t0 = performance.now()
-  // simulate() never yields, so a slow circuit would hang the page: give up after a while
-  const r = n.errors.length ? null : simulate(n, { maxPoints: 2000, shouldStop: () => performance.now() - t0 > SIM_MAX_MS })
-  const errors = r ? r.errors : n.errors, warnings = [...n.warnings, ...(r?.warnings ?? [])]
+  // simulate() never yields, so a slow circuit would hang the page: give up after a while (and
+  // stop on an abort — synchronous code cannot observe browser events mid-run, but a signal that
+  // is already aborted is still visible).
+  const r = n.errors.length ? null : simulate(n, { maxPoints: 2000, shouldStop: () => performance.now() - t0 > SIM_MAX_MS || !!signal?.aborted })
+  return { n, r, errors: r ? r.errors : n.errors, warnings: [...n.warnings, ...(r?.warnings ?? [])], timedOut: performance.now() - t0 > SIM_MAX_MS, aborted: !!signal?.aborted }
+}
+
+const netlistLine = (src: string, p: Problem) => (p.span ? `L${src.slice(0, p.span.start).split('\n').length}: ` : '')
+
+/** Format one netlist run as a summary. Shared by the simulate tool and the edit report, so a
+ *  circuit is never parsed or simulated twice for one call. */
+function simReportText(path: string, src: string, run: NetlistRun, probes?: unknown, at?: unknown): string {
+  const { n, r, errors, warnings } = run
   const out = [`${path}${n.title ? ` "${n.title}"` : ''}${r ? `: simulated in ${r.ms.toFixed(0)} ms` : ': not simulated'}`]
-  out.push(...list(errors, 20, p => `error ${line(p)}${p.message}`, 'fix these first'))
-  out.push(...list(warnings, 10, p => `warning ${line(p)}${p.message}`, 'see the editor'))
+  out.push(...list(errors, 20, p => `error ${netlistLine(src, p)}${p.message}`, 'fix these first'))
+  out.push(...list(warnings, 10, p => `warning ${netlistLine(src, p)}${p.message}`, 'see the editor'))
   const xs = Array.isArray(at) ? at.map(Number).filter(Number.isFinite) : []
   for (const res of r?.results ?? []) out.push('', ...analysis(res, Array.isArray(probes) ? probes.map(String) : [], xs))
   return bounded(out, 'pass fewer probes or at points')
+}
+
+/** Simulate a netlist and summarise it in a few lines per analysis. */
+export function simSummary(path: string, src: string, probes?: unknown, at?: unknown): string {
+  return simReportText(path, src, runNetlist(src), probes, at)
+}
+
+/** Verification status of a netlist run: simulation errors fail it; a run over the time bound or
+ *  stopped by an abort is unverified, not a pass. */
+function netlistVerificationFromRun(path: string, src: string, run: NetlistRun): FileVerification {
+  if (run.aborted) return { path, status: 'unverified', details: ['stopped: verification aborted'] }
+  if (run.timedOut) return { path, status: 'unverified', details: ['simulation exceeded the time bound'] }
+  const details = [
+    ...run.errors.slice(0, 20).map(p => `error ${netlistLine(src, p)}${p.message}`),
+    ...(run.errors.length > 20 ? [`… ${run.errors.length - 20} more errors`] : []),
+    ...run.warnings.slice(0, 10).map(p => `warning ${netlistLine(src, p)}${p.message}`),
+  ]
+  return { path, status: run.errors.length ? 'failed' : 'passed', details }
 }
 
 /** "out" → "v(out)"; matched case-insensitively against the traces. */
@@ -630,7 +865,11 @@ export async function runTool(name: string, input: Record<string, any>): Promise
     }
     if (name === 'delegate') {
       const { delegate } = await import('./harness')
-      return { text: await delegate(String(input.task ?? ''), Number(input.agents) || 2, Array.isArray(input.scope) ? input.scope.map(String) : undefined) }
+      // explicit per-worker assignments (optional; the harness validates them). Forwarded
+      // verbatim — including an explicit empty array or malformed entries — so the harness
+      // rejects them instead of us silently defaulting. Keep old 3-arg callers working.
+      const assignments = Array.isArray(input.assignments) ? input.assignments as { task: string; scope: string[] }[] : undefined
+      return { text: await delegate(String(input.task ?? ''), Number(input.agents) || 2, Array.isArray(input.scope) ? input.scope.map(String) : undefined, assignments) }
     }
     if (name === 'grep') {
       const rx = input.regex === true

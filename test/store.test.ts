@@ -1,4 +1,4 @@
-import { beforeAll, expect, test, vi } from 'vitest'
+import { beforeAll, describe, expect, test, vi } from 'vitest'
 
 // the real store, against a fake Rust server: SSE events, the file API, no worker or DOM
 const fsys = new Map<string, string>()
@@ -12,6 +12,8 @@ const downloads: { name: string }[] = []
 let putGate: Promise<void> | null = null
 const failPuts = new Set<string>()
 let filesGate: Promise<void> | null = null
+// the server's /api/files readOnly flag: undefined = an old server that doesn't send it
+let serverReadOnly: boolean | undefined
 
 beforeAll(async () => {
   vi.stubGlobal('Worker', class { onmessage = null; constructor() { workers.push(this) } postMessage(m: { seq: number; type?: string }) { if (m.type === 'bodies') return; posted.push(m) } })
@@ -37,7 +39,8 @@ beforeAll(async () => {
     const url = new URL(u, 'http://x')
     if (url.pathname === '/api/files') {
       const dirs = new Set([...fsys.keys()].flatMap(f => f.split('/').slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join('/'))))
-      const snapshot = { files: [...fsys.keys()].sort(), dirs: [...dirs].sort() }
+      const snapshot: { files: string[]; dirs: string[]; readOnly?: boolean } = { files: [...fsys.keys()].sort(), dirs: [...dirs].sort() }
+      if (serverReadOnly !== undefined) snapshot.readOnly = serverReadOnly
       if (filesGate) await filesGate // a slow answer, for the out-of-order test
       return Response.json(snapshot)
     }
@@ -153,6 +156,43 @@ test('no manifests: no projects or declared parts, and the scoped file list is t
   expect(store.projectTree.value).toEqual([]) // no project: no tree and no libraries
   expect(store.projectLibs.value).toEqual([])
   expect(store.declaredParts('m.scad', null)).toBeNull()
+})
+
+test('projectActionsAvailable follows the server readOnly flag; a missing flag means unavailable', async () => {
+  serverReadOnly = undefined // an old server that doesn't send the flag
+  await store.refreshTree()
+  expect(store.projectActionsAvailable.value).toBe(false)
+  serverReadOnly = false // Node/Rust servers
+  await store.refreshTree()
+  expect(store.projectActionsAvailable.value).toBe(true)
+  serverReadOnly = true // Go read-only demo
+  await store.refreshTree()
+  expect(store.projectActionsAvailable.value).toBe(false)
+  serverReadOnly = undefined
+  await store.refreshTree()
+  expect(store.projectActionsAvailable.value).toBe(false)
+})
+
+test('refreshTree({reloadManifests}) re-reads cached manifests, so lifecycle changes never show stale names or archive flags', async () => {
+  serverReadOnly = false
+  fsys.set('ren/project.json', '{"name": "Before", "archived": false}')
+  fsys.set('ren/ren.scad', 'cube(1);')
+  await store.refreshTree({ reloadManifests: true })
+  expect(store.projects.value.map(p => [p.dir, p.name, p.archived])).toEqual([['ren', 'Before', false]])
+  // the server rewrites project.json; a plain refresh keeps the cached manifest
+  fsys.set('ren/project.json', '{"name": "After", "archived": false}')
+  await store.refreshTree()
+  expect(store.projects.value[0].name).toBe('Before') // stale cache
+  await store.refreshTree({ reloadManifests: true })
+  expect(store.projects.value[0].name).toBe('After')
+  expect(store.projects.value[0].archived).toBe(false)
+  // archive flags reload too
+  fsys.set('ren/project.json', '{"name": "After", "archived": true}')
+  await store.refreshTree({ reloadManifests: true })
+  expect(store.projects.value[0].archived).toBe(true)
+  fsys.delete('ren/project.json'); fsys.delete('ren/ren.scad')
+  serverReadOnly = undefined
+  await store.refreshTree()
 })
 
 test('project.json scopes the file list; a file of another project brings it along, a shared one does not', async () => {
@@ -357,4 +397,78 @@ test('the editor refuses to write text over a non-text file', async () => {
   await expect(store.save()).rejects.toThrow(/not a text file/)
   store.active.value = null
   expect(fsys.has('model.stl')).toBe(false) // nothing reached the server
+})
+
+describe('evaluateForVerification (side seam)', () => {
+  const sideReq = () => posted.at(-1) as unknown as { side: boolean; seq: number; entry: string; files: Record<string, string> }
+
+  test('evaluates without touching the editor, hash, busy state or viewport', async () => {
+    fsys.set('ver.scad', 'cube(1);')
+    await store.refreshTree()
+    await store.open('ver.scad')
+    const mainSeq = (posted.at(-1) as { seq: number }).seq
+    const shownBefore = store.shown.value, resultBefore = store.result.value, activeBefore = store.active.value, busyBefore = store.busy.value
+    const logBefore = store.evalLog.value.length, hlBefore = store.highlight.value
+    const hashBefore = (globalThis as unknown as { location: { hash: string } }).location.hash
+    const before = posted.length
+    const p = store.evaluateForVerification('ver.scad')
+    expect(posted.length).toBe(before + 1)
+    const side = sideReq()
+    expect(side.side).toBe(true)
+    expect(side.entry).toBe('ver.scad')
+    expect(side.files['ver.scad']).toBe('cube(1);')
+    answer('side', side.seq, [printed('main')])
+    const r = await p
+    expect(r?.ok).toBe(true)
+    expect(store.active.value).toBe(activeBefore) // no switching
+    expect(store.shown.value).toBe(shownBefore) // no new shown model
+    expect(store.result.value).toBe(resultBefore)
+    expect(store.busy.value).toBe(busyBefore)
+    expect(store.evalLog.value.length).toBe(logBefore) // no main eval log appended
+    expect(store.highlight.value).toEqual(hlBefore) // selection untouched
+    expect((globalThis as unknown as { location: { hash: string } }).location.hash).toBe(hashBefore) // hash untouched
+    answer('result', mainSeq, [printed('main')]) // clear the open() eval's waiter
+    await settle()
+  })
+
+  test('uses the active buffer snapshot for the open file, disk for every other dependency', async () => {
+    fsys.set('buf.scad', 'cube(1);').set('lib/dep.scad', 'module l() cube(1);')
+    await store.refreshTree()
+    await store.open('buf.scad')
+    const mainSeq = (posted.at(-1) as { seq: number }).seq
+    store.text.value = 'cube(99);'
+    store.dirty.value = true
+    const p = store.evaluateForVerification('buf.scad')
+    const side = sideReq()
+    expect(side.files['buf.scad']).toBe('cube(99);') // buffer, not disk
+    expect(side.files['lib/dep.scad']).toBe('module l() cube(1);') // disk
+    store.dirty.value = false
+    answer('side', side.seq, [])
+    await p
+    answer('result', mainSeq, [])
+    await settle()
+  })
+
+  test('a non-model or missing entry resolves null without asking the worker', async () => {
+    const before = posted.length
+    expect(await store.evaluateForVerification('nope.cir')).toBeNull()
+    expect(await store.evaluateForVerification('missing.scad')).toBeNull()
+    expect(posted.length).toBe(before)
+  })
+
+  test('aborting removes the side waiter: a late reply is ignored', async () => {
+    fsys.set('abort.scad', 'cube(1);')
+    await store.refreshTree()
+    await store.open('abort.scad')
+    const mainSeq = (posted.at(-1) as { seq: number }).seq
+    const ctrl = new AbortController()
+    const p = store.evaluateForVerification('abort.scad', ctrl.signal)
+    const seq = (posted.at(-1) as { seq: number }).seq
+    ctrl.abort()
+    expect(await p).toBeNull()
+    answer('side', seq, [printed('main')]) // lands after the abort: must not throw or hang
+    await settle()
+    answer('result', mainSeq, [])
+    await settle()
+  })
 })

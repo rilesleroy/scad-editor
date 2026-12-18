@@ -1,7 +1,9 @@
 // Vite plugin: serves the CAD project folder to the browser, pushes file changes, stores
 // LLM API keys, and proxies LLM requests so keys never reach the browser.
-//   GET /api/files · GET|PUT|DELETE /api/file?path= (project files only, GET also reads .csv; PUT &create=1 won't overwrite)
-//   POST /api/mkdir?path= · POST /api/move?from=&to=
+//   GET /api/files (readOnly:false) · GET|PUT|DELETE /api/file?path= (project files are writable;
+//   GET also serves read-only assets — .md/.txt/.png/.jpg/.jpeg/.gif/.webp/.svg/.kicad_pro/.3mf/.pdf/.csv
+//   — with real MIME; PUT &create=1 won't overwrite)
+//   POST /api/mkdir?path= · POST /api/move?from=&to= · POST /api/project (create/rename/duplicate/archive)
 //   GET /api/chats · GET|PUT|DELETE /api/chat?id=  (chat history, kept beside the keys)
 //   POST /api/voice/session {settings} → { signed_url }  (ElevenLabs brainstorm agent, created on first use)
 //   GET /api/voice/voices → [{ id, name, category, preview, labels }]
@@ -14,6 +16,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Plugin } from 'vite'
 import { KEYED, VOICE, provider, type KeyStatus } from '../src/agent/providers.ts'
 import { applyVoiceSettings } from '../src/agent/voice-agent.ts'
+import { handleProject } from './projects'
 
 const LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/
 /** Extra Host names this server answers to, comma separated, as in server-rs (ALLOWED_HOSTS). */
@@ -115,23 +118,39 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
       const p = path.join(dir, e.name)
       const r = rel(p)
       if (e.isDirectory()) { out.dirs.push(r); list(p, out) }
-      else if (projectFile(r)) out.files.push(r)
+      else if (projectFile(r) || isAsset(r)) out.files.push(r)
     }
     return out
   }
   // models, their exports, the KiCad boards/schematics they're built around, and SPICE netlists
   // (not KiCad's _autosave-<name> copies, which would show up as a second board or schematic)
   const PROJECT_FILE = /^(?!.*(?:^|[/\\])_autosave-[^/\\]*$).*\.(scad|stl|kicad_pcb|kicad_sch|cir|sp)$/i
-  // everything but exports: an open page re-reads these when they change on disk
-  const LIVE_FILE = /^(?!.*(?:^|[/\\])_autosave-[^/\\]*$).*\.(scad|kicad_pcb|kicad_sch|cir|sp)$/i
+  // everything but exports: an open page re-reads these when they change on disk (assets included)
+  const LIVE_FILE = /^(?!.*(?:^|[/\\])_autosave-[^/\\]*$).*\.(scad|kicad_pcb|kicad_sch|cir|sp|md|txt|png|jpg|jpeg|gif|webp|svg|kicad_pro|3mf|pdf|csv)$/i
   // optional project / part manifests (src/ui/manifest.ts): listed, written and watched like models
   const MANIFEST = /(?:^|[/\\])(?:project|part)\.json$/
   const PREFS = /^prefs[.]json$/
   // one relative-path predicate for listing, reading, writing, deleting, moving and watching (as site/main.go)
   const projectFile = (p: string) => PROJECT_FILE.test(p) || MANIFEST.test(p) || PREFS.test(p)
-  // what GET /api/file may serve: everything it may write, plus the BOM's .csv
-  const readable = (p: string) => projectFile(p) || /\.csv$/i.test(p)
+  // Read-only support assets: listed, readable and watched, but never writable / deletable / movable.
+  const ASSET_FILE = /\.(md|txt|png|jpg|jpeg|gif|webp|svg|kicad_pro|3mf|pdf|csv)$/i
+  const isAsset = (p: string) => ASSET_FILE.test(p)
+  // what GET /api/file may serve: everything it may write, plus the read-only assets
+  const readable = (p: string) => projectFile(p) || isAsset(p)
   const TYPES = '.scad, .stl, .kicad_pcb, .kicad_sch, .cir or .sp'
+  // MIME for a served file: project code stays plain text; assets get their real type — SVG is
+  // flat text (never executed) and, with PDF/3MF, is downloaded rather than rendered inline.
+  const serveAs = (p: string): { type: string; download: boolean } => {
+    switch (path.extname(p).toLowerCase()) {
+      case '.png': return { type: 'image/png', download: false }
+      case '.jpg': case '.jpeg': return { type: 'image/jpeg', download: false }
+      case '.gif': return { type: 'image/gif', download: false }
+      case '.webp': return { type: 'image/webp', download: false }
+      case '.3mf': case '.pdf': return { type: 'application/octet-stream', download: true }
+      case '.svg': return { type: 'text/plain; charset=utf-8', download: true }
+      default: return { type: 'text/plain; charset=utf-8', download: false }
+    }
+  }
   // names the UI may create: no dot-files, no separators beyond '/', nothing odd
   const validName = (p: string) => p.split('/').every(seg => /^[\w][\w .()+-]*$/.test(seg))
 
@@ -311,7 +330,7 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
           const url = new URL(req.url ?? '/', 'http://local')
           if (url.pathname === '/files' && req.method === 'GET') {
             const t = list(ROOT)
-            return json(res, 200, { root: ROOT, files: t.files.sort(), dirs: t.dirs.sort() })
+            return json(res, 200, { root: ROOT, files: t.files.sort(), dirs: t.dirs.sort(), readOnly: false })
           }
           if (url.pathname === '/mkdir' && req.method === 'POST') {
             const p = url.searchParams.get('path') ?? ''
@@ -346,6 +365,10 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
               throw e
             }
             return res.end('ok')
+          }
+          if (url.pathname === '/project' && req.method === 'POST') {
+            const data = JSON.parse(String(await body(req)))
+            return json(res, 200, handleProject(ROOT, data))
           }
           if (url.pathname === '/chats' && req.method === 'GET') {
             let names: string[] = []
@@ -402,7 +425,10 @@ export function scadFiles(rootDir: string, keyFile: string): Plugin {
             const p = url.searchParams.get('path') ?? ''
             if (req.method === 'GET') {
               if (!readable(p)) throw new HttpError(400, 'not a project file')
-              res.setHeader('content-type', 'text/plain; charset=utf-8')
+              const { type, download } = serveAs(p)
+              res.setHeader('content-type', type)
+              res.setHeader('x-content-type-options', 'nosniff')
+              if (download) res.setHeader('content-disposition', 'attachment')
               return res.end(fs.readFileSync(safe(p)))
             }
             const abs = req.method === 'DELETE' ? '' : safe(p) // delete checks the entry itself (safeEntry)

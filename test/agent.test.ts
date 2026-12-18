@@ -9,6 +9,7 @@ const st = vi.hoisted(() => ({
   boards: new Map<string, string>(),
   schematics: new Map<string, string>(),
   evalNow: null as null | (() => Promise<unknown>),
+  readFileImpl: null as null | ((p: string) => Promise<string>),
   // the agent's write journal, like store.ts: open while a run records what it wrote
   journal: { open: false, wrote: [] as string[] },
 }))
@@ -24,15 +25,36 @@ vi.mock('../src/ui/store', () => ({
   endJournal: () => { st.journal.open = false; return new Map(st.journal.wrote.map(p => [p, null])) },
   revert: async () => {}, holdFileEvents: () => () => {},
   evalNow: () => st.evalNow?.() ?? Promise.resolve(st.result.value),
+  readFile: async (p: string) => st.readFileImpl ? st.readFileImpl(p) : (st.files.get(p) ?? (() => { throw new Error(`no such file: ${p}`) })()),
 }))
-vi.mock('../src/agent/prompt', () => ({ systemPrompt: () => 'SYS', ideContext: () => '' }))
+vi.mock('../src/agent/prompt', () => ({
+  systemPrompt: () => 'SYS',
+  ideContext: () => '',
+  workerContext: (files: string[]) => `worker context for: ${files.join(', ')}`,
+}))
+vi.mock('../src/agent/verification', () => ({
+  summarizeVerification: (files: { path: string; status: string; details: string[] }[], repairs: number) => {
+    if (!files.length) return { status: 'unverified', files: [], repairs }
+    const status = files.some(f => f.status === 'failed') ? 'failed' : files.some(f => f.status === 'unverified') ? 'unverified' : 'passed'
+    return { status, files, repairs }
+  },
+}))
+vi.mock('../src/agent/tools', async orig => {
+  const real = await orig<typeof import('../src/agent/tools')>()
+  return {
+    ...real,
+    beginVerificationRun: vi.fn(),
+    changedPathsSinceRun: vi.fn(() => []),
+    verifyFiles: vi.fn(async () => []),
+  }
+})
 vi.mock('../src/agent/llm', async orig => ({ ...(await orig<object>()), callModel: vi.fn() }))
 vi.mock('@elevenlabs/client', () => ({ Conversation: { startSession: vi.fn() } }))
 
 import { Conversation } from '@elevenlabs/client'
 import { callModel, EDIT, type AssistantMsg } from '../src/agent/llm'
-import { chatId, chats, deleteChat, isRisky, lastEdit, loadChat, messages, newChat, proposal, running, send, stop } from '../src/agent/chat'
-import { report, resetReports, runTool } from '../src/agent/tools'
+import { answerProposal, chatError, chatId, chats, deleteChat, isRisky, lastEdit, loadChat, messages, newChat, proposal, running, runVerification, send, stop } from '../src/agent/chat'
+import { beginVerificationRun, changedPathsSinceRun, report, resetReports, runTool, verifyFiles } from '../src/agent/tools'
 import { plan, refreshVoiceContext, startVoice, stopVoice, transcript, voiceError, voiceStatus } from '../src/agent/voice'
 
 const startSession = vi.mocked(Conversation.startSession)
@@ -61,11 +83,17 @@ beforeEach(() => {
   st.evalNow = null
   st.journal.open = false
   st.journal.wrote = []
+  st.readFileImpl = null
   vi.mocked(callModel).mockReset()
+  vi.mocked(beginVerificationRun).mockClear()
+  vi.mocked(changedPathsSinceRun).mockReturnValue([])
+  vi.mocked(verifyFiles).mockReset()
+  vi.mocked(verifyFiles).mockResolvedValue([])
   messages.value = []
   chats.value = []
   chatId.value = null
   lastEdit.value = null
+  runVerification.value = null
   running.value = false
 })
 afterEach(async () => {
@@ -214,14 +242,16 @@ describe('tool output limits', () => {
     let done = false
     void sent.then(() => { done = true })
     await new Promise(res => setTimeout(res, 10))
-    // the run is no longer running, but it still holds the journal open for the stopped tool
-    expect(running.value).toBe(false)
+    // the run is no longer running, but it still holds the journal and verification open for the stopped tool
+    expect(running.value).toBe(true)
     expect(done).toBe(false)
     expect(st.journal.open).toBe(true)
     ev.resolve(evalResult(1))
     await sent
     expect(st.journal.open).toBe(false)
+    expect(running.value).toBe(false)
     expect([...(lastEdit.value ?? new Map<string, string | null>()).keys()]).toEqual(['a.scad'])
+    expect(runVerification.value?.status).toBe('unverified') // a stop never claims a pass
   })
 })
 
@@ -386,5 +416,265 @@ describe('electronics tools', () => {
     expect(out.text).toContain('board_info')
     expect((await runTool(EDIT, { command: 'view', path: '' })).text).toContain('sensor/sensor.kicad_pcb (KiCad, read-only)')
     expect((await runTool(EDIT, { command: 'create', path: 'x.kicad_sch', file_text: '' })).isError).toBe(true)
+  })
+})
+
+describe('verified completion', () => {
+  const editTurn = (input: Record<string, unknown>) => ({ role: 'assistant' as const, text: '', calls: [{ id: 'c1', name: EDIT, input }], stop: 'tool_use', model: 'm' })
+  const endTurn = (text = 'ok') => ({ role: 'assistant' as const, text, calls: [], stop: 'end_turn', model: 'm' })
+  const repairMsgs = () => messages.value.filter(m => m.role === 'user' && m.shown === 'verification repair request')
+
+  test('a run whose edits pass verification signals passed', async () => {
+    vi.mocked(changedPathsSinceRun).mockReturnValue(['a.scad'])
+    vi.mocked(verifyFiles).mockResolvedValue([{ path: 'a.scad', status: 'passed', details: [] }])
+    vi.mocked(callModel).mockResolvedValueOnce(editTurn({ command: 'str_replace', path: 'a.scad', old_str: 'cube(10);', new_str: 'cube(11);' }))
+      .mockResolvedValueOnce(endTurn())
+    await send('make it')
+    expect(runVerification.value?.status).toBe('passed')
+    expect(runVerification.value?.files).toEqual([{ path: 'a.scad', status: 'passed', details: [] }])
+    expect(runVerification.value?.repairs).toBe(0)
+  })
+
+  test('a failing check sends one repair round and reverifies', async () => {
+    vi.mocked(changedPathsSinceRun).mockReturnValue(['a.scad'])
+    vi.mocked(verifyFiles)
+      .mockResolvedValueOnce([{ path: 'a.scad', status: 'failed', details: ['wall too thin'] }])
+      .mockResolvedValueOnce([{ path: 'a.scad', status: 'passed', details: [] }])
+    vi.mocked(callModel)
+      .mockResolvedValueOnce(editTurn({ command: 'str_replace', path: 'a.scad', old_str: 'cube(10);', new_str: 'cube(12);' }))
+      .mockResolvedValueOnce(endTurn()) // verify #1 fails → repair
+      .mockResolvedValueOnce(editTurn({ command: 'str_replace', path: 'a.scad', old_str: 'cube(12);', new_str: 'cube(14);' }))
+      .mockResolvedValueOnce(endTurn()) // verify #2 passes
+    await send('make it sturdy')
+    expect(callModel).toHaveBeenCalledTimes(4)
+    expect(runVerification.value?.status).toBe('passed')
+    expect(runVerification.value?.repairs).toBe(1)
+    expect(repairMsgs()).toHaveLength(1)
+    expect((repairMsgs()[0] as { text: string }).text).toContain('wall too thin')
+  })
+
+  test('two failed rounds end failed even though the model says done', async () => {
+    vi.mocked(changedPathsSinceRun).mockReturnValue(['a.scad'])
+    vi.mocked(verifyFiles).mockResolvedValue([{ path: 'a.scad', status: 'failed', details: ['still broken'] }])
+    vi.mocked(callModel)
+      .mockResolvedValueOnce(editTurn({ command: 'str_replace', path: 'a.scad', old_str: 'cube(10);', new_str: 'cube(15);' }))
+      .mockResolvedValueOnce(endTurn()) // fail → repair 1
+      .mockResolvedValueOnce(editTurn({ command: 'str_replace', path: 'a.scad', old_str: 'cube(15);', new_str: 'cube(16);' }))
+      .mockResolvedValueOnce(endTurn()) // fail → repair 2
+      .mockResolvedValueOnce(endTurn('done')) // verify #3 still fails; no repairs left
+    await send('fix it')
+    expect(runVerification.value?.status).toBe('failed')
+    expect(runVerification.value?.repairs).toBe(2)
+    expect(repairMsgs()).toHaveLength(2)
+  })
+
+  test('no changed files ends unverified without a repair or an extra model call', async () => {
+    vi.mocked(changedPathsSinceRun).mockReturnValue([])
+    vi.mocked(callModel).mockResolvedValueOnce(endTurn('ok'))
+    await send('hi')
+    expect(callModel).toHaveBeenCalledTimes(1)
+    expect(runVerification.value?.status).toBe('unverified')
+    expect(runVerification.value?.files).toEqual([])
+    expect(repairMsgs()).toHaveLength(0)
+  })
+
+  test('unverified-only never triggers a repair', async () => {
+    vi.mocked(changedPathsSinceRun).mockReturnValue(['a.scad'])
+    vi.mocked(verifyFiles).mockResolvedValue([{ path: 'a.scad', status: 'unverified', details: ['did not evaluate'] }])
+    vi.mocked(callModel).mockResolvedValueOnce(endTurn())
+    await send('hi')
+    expect(callModel).toHaveBeenCalledTimes(1)
+    expect(runVerification.value?.status).toBe('unverified')
+    expect(repairMsgs()).toHaveLength(0)
+  })
+
+  test('a stop never leaves a stale pass', async () => {
+    vi.mocked(changedPathsSinceRun).mockReturnValue(['a.scad'])
+    vi.mocked(verifyFiles).mockResolvedValue([{ path: 'a.scad', status: 'passed', details: [] }])
+    vi.mocked(callModel).mockResolvedValueOnce(editTurn({ command: 'str_replace', path: 'a.scad', old_str: 'cube(10);', new_str: 'cube(20);' }))
+    const sent = send('edit it')
+    await vi.waitFor(() => expect(st.files.get('a.scad')).toBe('cube(20);'))
+    stop()
+    await sent
+    expect(runVerification.value?.status).not.toBe('passed')
+  })
+
+  test('a new or loaded chat resets the verification card', async () => {
+    runVerification.value = { status: 'passed', files: [], repairs: 1 }
+    newChat()
+    expect(runVerification.value).toBeNull()
+    runVerification.value = { status: 'failed', files: [], repairs: 0 }
+    route = () => json({ system: 'SYS', messages: [{ role: 'user', text: 'x', shown: 'x' }] })
+    await loadChat('some')
+    expect(runVerification.value).toBeNull()
+  })
+})
+
+describe('approval gate', () => {
+  const createTurn = { role: 'assistant' as const, text: '', calls: [{ id: 'c1', name: EDIT, input: { command: 'create', path: 'new.scad', file_text: 'cube(1);' } }], stop: 'tool_use', model: 'm' }
+  const endTurn = { role: 'assistant' as const, text: 'ok', calls: [], stop: 'end_turn', model: 'm' }
+
+  test('an approved batch shows real diffs and executes', async () => {
+    vi.mocked(changedPathsSinceRun).mockReturnValue(['new.scad'])
+    vi.mocked(verifyFiles).mockResolvedValue([{ path: 'new.scad', status: 'passed', details: [] }])
+    vi.mocked(callModel).mockResolvedValueOnce(createTurn).mockResolvedValueOnce(endTurn)
+    const sent = send('make a new file')
+    await vi.waitFor(() => expect(proposal.value).not.toBeNull())
+    expect(proposal.value!.preview.edits?.files[0].created).toBe(true)
+    expect(proposal.value!.preview.edits?.files[0].diff).toContain('+ cube(1);')
+    answerProposal(proposal.value!.id, true)
+    await sent
+    expect(st.files.get('new.scad')).toBe('cube(1);')
+    expect(runVerification.value?.status).toBe('passed')
+  })
+
+  test('approval rejects a batch when a file changed on disk while deciding', async () => {
+    vi.mocked(changedPathsSinceRun).mockReturnValue([])
+    vi.mocked(callModel).mockResolvedValueOnce(createTurn).mockResolvedValueOnce(endTurn)
+    const sent = send('make a new file')
+    await vi.waitFor(() => expect(proposal.value).not.toBeNull())
+    st.files.set('new.scad', 'cube(99);') // an outside writer creates it while the user decides
+    answerProposal(proposal.value!.id, true)
+    await sent
+    const tool = messages.value.find(m => m.role === 'tool')
+    expect(tool?.role === 'tool' && tool.results[0].isError).toBe(true)
+    expect(tool?.role === 'tool' && tool.results[0].text).toContain('changed on disk')
+    expect(st.files.get('new.scad')).toBe('cube(99);') // untouched by the agent
+  })
+
+  test('sequential edits to one file apply in order', async () => {
+    vi.mocked(changedPathsSinceRun).mockReturnValue(['a.scad'])
+    vi.mocked(verifyFiles).mockResolvedValue([{ path: 'a.scad', status: 'passed', details: [] }])
+    vi.mocked(callModel)
+      .mockResolvedValueOnce({
+        role: 'assistant', text: '', calls: [
+          { id: 'c1', name: EDIT, input: { command: 'str_replace', path: 'a.scad', old_str: 'cube(10);', new_str: 'cube(20);' } },
+          { id: 'c2', name: EDIT, input: { command: 'str_replace', path: 'a.scad', old_str: 'cube(20);', new_str: 'cube(30);' } },
+        ], stop: 'tool_use', model: 'm',
+      })
+      .mockResolvedValueOnce(endTurn)
+    await send('edit it twice')
+    expect(st.files.get('a.scad')).toBe('cube(30);')
+  })
+})
+
+describe('partial chat termination paths', () => {
+  const endTurn = { role: 'assistant' as const, text: 'ok', calls: [], stop: 'end_turn', model: 'm' }
+
+  test('a refusal ends the run unverified without running tools', async () => {
+    vi.mocked(callModel).mockResolvedValueOnce({ role: 'assistant', text: 'I decline', calls: [], stop: 'refusal', model: 'm' })
+    await send('do it')
+    expect(chatError.value).toBe('The model declined this request.')
+    expect(runVerification.value?.status).toBe('unverified')
+    expect(messages.value.filter(m => m.role === 'tool')).toHaveLength(0)
+  })
+
+  test('a truncated reply with calls runs nothing and reports incomplete arguments', async () => {
+    vi.mocked(callModel)
+      .mockResolvedValueOnce({ role: 'assistant', text: '', calls: [{ id: 'c1', name: EDIT, input: { command: 'str_replace', path: 'a.scad', old_str: 'cube(10);', new_str: 'cube(11);' } }], stop: 'max_tokens', model: 'm' })
+      .mockResolvedValueOnce(endTurn)
+    await send('frobnicate')
+    const tool = messages.value.find(m => m.role === 'tool')
+    expect(tool?.role === 'tool' && tool.results[0].text).toContain('not run: the reply was cut off')
+    expect(st.files.get('a.scad')).toBe('cube(10);') // nothing was applied
+  })
+
+  test('a truncated final reply sets the cut-off error and never passes', async () => {
+    vi.mocked(callModel).mockResolvedValueOnce({ role: 'assistant', text: 'abc', calls: [], stop: 'max_tokens', model: 'm' })
+    await send('hi')
+    expect(chatError.value).toContain('cut off')
+    expect(runVerification.value?.status).toBe('unverified')
+  })
+
+  test('hitting the step budget stops and never claims a pass', async () => {
+    const viewTurn = { role: 'assistant' as const, text: '', calls: [{ id: 'v', name: EDIT, input: { command: 'view', path: 'a.scad' } }], stop: 'tool_use', model: 'm' }
+    vi.mocked(callModel).mockResolvedValue(viewTurn)
+    await send('loop')
+    expect(callModel).toHaveBeenCalledTimes(30)
+    expect(chatError.value).toContain('Stopped after 30 steps')
+    expect(runVerification.value?.status).toBe('unverified')
+  })
+})
+
+describe('per-call approved edit drift', () => {
+  test('drift on a later approved call blocks the rest of the batch', async () => {
+    const ev = deferred<unknown>()
+    st.files.set('a.scad', 'AA')
+    st.files.set('b.scad', 'BB')
+    st.files.set('c.scad', 'CC')
+    const end = { role: 'assistant' as const, text: 'ok', calls: [], stop: 'end_turn', model: 'm' }
+    const turn = { role: 'assistant' as const, text: '', calls: [
+      { id: 'c1', name: EDIT, input: { command: 'str_replace', path: 'a.scad', old_str: 'AA', new_str: 'A2' } },
+      { id: 'c2', name: EDIT, input: { command: 'str_replace', path: 'b.scad', old_str: 'BB', new_str: 'B2' } },
+      { id: 'c3', name: EDIT, input: { command: 'str_replace', path: 'c.scad', old_str: 'CC', new_str: 'C2' } },
+    ], stop: 'tool_use', model: 'm' }
+    st.evalNow = vi.fn(async () => ev.promise)
+    vi.mocked(callModel).mockResolvedValueOnce(turn).mockResolvedValueOnce(end)
+    const sent = send('edit three files')
+    await vi.waitFor(() => expect(proposal.value).not.toBeNull())
+    answerProposal(proposal.value!.id, true)
+    // the first edit has landed and is waiting on its eval; drift B's buffer while it hangs
+    await vi.waitFor(() => expect(st.files.get('a.scad')).toBe('A2'))
+    st.files.set('b.scad', 'MUTATED')
+    ev.resolve(evalResult(1))
+    await sent
+    expect(st.files.get('a.scad')).toBe('A2')
+    expect(st.files.get('b.scad')).toBe('MUTATED') // never overwritten
+    expect(st.files.get('c.scad')).toBe('CC') // rest of the batch blocked
+    const tool = messages.value.filter(m => m.role === 'tool').at(-1)!
+    const texts = tool.role === 'tool' ? tool.results.map(r => r.text) : []
+    expect(texts[1]).toContain('this file changed in the editor')
+    expect(texts[2]).toContain('not run: an earlier call')
+  })
+
+  test('a view between edits does not shift the per-call drift guard', async () => {
+    const ev = deferred<unknown>()
+    st.evalNow = vi.fn(async () => ev.promise)
+    const end = { role: 'assistant' as const, text: 'ok', calls: [], stop: 'end_turn', model: 'm' }
+    const turn = { role: 'assistant' as const, text: '', calls: [
+      { id: 'c1', name: EDIT, input: { command: 'str_replace', path: 'a.scad', old_str: 'cube(10);', new_str: 'cube(20);' } },
+      { id: 'v', name: EDIT, input: { command: 'view', path: 'a.scad' } },
+      { id: 'c2', name: EDIT, input: { command: 'create', path: 'n.scad', file_text: 'cube(1);' } },
+    ], stop: 'tool_use', model: 'm' }
+    vi.mocked(callModel).mockResolvedValueOnce(turn).mockResolvedValueOnce(end)
+    const sent = send('make a file')
+    await vi.waitFor(() => expect(proposal.value).not.toBeNull())
+    answerProposal(proposal.value!.id, true)
+    // the first (slow) edit has landed and is waiting on its eval; n appears meanwhile — the
+    // create (after a view) must still be blocked by its own guard, not a shifted index
+    await vi.waitFor(() => expect(st.files.get('a.scad')).toBe('cube(20);'))
+    st.files.set('n.scad', 'X')
+    ev.resolve(evalResult(1))
+    await sent
+    expect(st.files.get('n.scad')).toBe('X') // create did not overwrite the drifted file
+    const tool = messages.value.filter(m => m.role === 'tool').at(-1)!
+    const texts = tool.role === 'tool' ? tool.results.map(r => r.text) : []
+    expect(texts[0]).not.toContain('not run')
+    expect(texts[2]).toContain('this file changed in the editor')
+  })
+})
+
+describe('approved delegation', () => {
+  test('a delegate+view batch is gated, approved and runs both', async () => {
+    vi.mocked(changedPathsSinceRun).mockReturnValue([])
+    const turn = { role: 'assistant' as const, text: '', calls: [
+      { id: 'v', name: EDIT, input: { command: 'view', path: 'a.scad' } },
+      { id: 'd', name: 'delegate', input: { task: 'split it', agents: 1 } },
+    ], stop: 'tool_use', model: 'm' }
+    vi.mocked(callModel)
+      .mockResolvedValueOnce(turn)
+      .mockResolvedValueOnce({ role: 'assistant', text: 'worker done', calls: [], stop: 'end_turn', model: 'm' }) // the sub-agent
+      .mockResolvedValueOnce({ role: 'assistant', text: 'ok', calls: [], stop: 'end_turn', model: 'm' }) // orchestrator final
+    const sent = send('delegate it')
+    await vi.waitFor(() => expect(proposal.value).not.toBeNull())
+    expect(proposal.value!.preview.delegation!.agents).toBe(1)
+    answerProposal(proposal.value!.id, true)
+    await sent
+    const tool = messages.value.filter(m => m.role === 'tool').at(-1)!
+    const results = tool.role === 'tool' ? tool.results : []
+    expect(results.map(r => r.name)).toEqual(['edit_file', 'delegate'])
+    expect(results[0].isError).toBeFalsy()
+    expect(results[1].text).toContain('Delegated to 1 agent')
+    expect(results[1].text).toContain('worker done')
   })
 })

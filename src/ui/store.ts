@@ -19,6 +19,10 @@ import {
 
 export const files = signal<string[]>([])
 export const dirs = signal<string[]>([])
+/** The server's readOnly flag: undefined when the server doesn't send it (an old server), true on read-only demos. */
+export const filesReadOnly = signal<boolean | undefined>(undefined)
+/** Whether the project lifecycle API (/api/project) is available: only when the server says readOnly === false. */
+export const projectActionsAvailable = computed(() => filesReadOnly.value === false)
 export const active = signal<string | null>(null)
 export const text = signal('') // editor buffer of the active file
 export const dirty = signal(false)
@@ -226,6 +230,27 @@ function evalSide(entry: string, src: string): Promise<EvalResult> {
   })
 }
 
+/** Evaluate one file as a side request: the result resolves only this promise, and nothing about
+ *  the editor or viewport changes — no open(), no hash/history, no autosave or confirm, no
+ *  busy/result/shown update. `entry` is evaluated from its active buffer when it is the open file,
+ *  else from disk; every other dependency comes from disk. Passing an AbortSignal drops the waiter
+ *  immediately, so a cancelled or timed-out verification never leaks a callback. */
+export function evaluateForVerification(entry: string, signal?: AbortSignal): Promise<EvalResult | null> {
+  if (!isModel(entry)) return Promise.resolve(null)
+  const src = fileText(entry)
+  if (src === undefined) return Promise.resolve(null)
+  const s = ++sideSeq
+  const req: EvalRequest = { type: 'eval', side: true, seq: s, files: { ...Object.fromEntries(boards), ...Object.fromEntries(disk), [entry]: src }, entry, masses: catalogMasses(catalog.value ?? new Map()) }
+  return new Promise(res => {
+    const cleanup = () => { sideWaiters.delete(s); signal?.removeEventListener('abort', onAbort) }
+    const onAbort = () => { cleanup(); res(null) }
+    if (signal?.aborted) { res(null); return }
+    signal?.addEventListener('abort', onAbort)
+    sideWaiters.set(s, r => { cleanup(); res(r) })
+    kernel().postMessage(req)
+  })
+}
+
 /** Evaluate now and wait for the result. */
 export function evalNow(): Promise<EvalResult | null> {
   if (!isModel(active.value)) return Promise.resolve(null)
@@ -291,17 +316,21 @@ export async function writeFile(p: string, body: string | Blob, create = false) 
 /** The newest refreshTree call; responses that come back after a later call are dropped. */
 let treeSeq = 0
 
-/** Re-read the file tree; load new text files, forget deleted ones. */
-export async function refreshTree() {
+/** Re-read the file tree; load new text files, forget deleted ones. With `reloadManifests`, force
+ *  a re-read of every manifest even ones already cached (after a project lifecycle change, so stale
+ *  names and archive flags never survive). */
+export async function refreshTree(opts?: { reloadManifests?: boolean }) {
   const s = ++treeSeq // a slow answer must not overwrite a newer tree
-  const r: { files: string[]; dirs: string[] } = await fetch('/api/files').then(x => x.json())
+  const r: { files: string[]; dirs: string[]; readOnly?: boolean } = await fetch('/api/files').then(x => x.json())
   if (s !== treeSeq) return // a newer refresh is in flight or landed first: this answer is stale
   files.value = r.files
   dirs.value = r.dirs
+  filesReadOnly.value = r.readOnly ?? undefined
   const found = r.files.filter(isManifest)
   if (found.length || manifests.size) {
     for (const f of [...manifests.keys()]) if (!found.includes(f)) manifests.delete(f)
-    await Promise.all(found.filter(f => !manifests.has(f)).map(async f => { try { manifests.set(f, await readFile(f)) } catch { manifests.delete(f) } }))
+    const load = opts?.reloadManifests ? found : found.filter(f => !manifests.has(f))
+    await Promise.all(load.map(async f => { try { manifests.set(f, await readFile(f)) } catch { manifests.delete(f) } }))
     reindex()
   }
   const scad = new Set(r.files.filter(f => TEXT_FILE.test(f)))

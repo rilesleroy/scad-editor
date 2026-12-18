@@ -39,13 +39,13 @@ describe('project.json', () => {
   test('folders resolve from the project folder; missing ones and escapes are reported and dropped', () => {
     const warns: string[] = []
     const p = parseProject('chair/project.json', JSON.stringify({ name: 'Chair', description: 'a chair', models: ['seat', 'seat/', '../chair_macropad', 'nope', '../../x'], lib: ['lib/', '../lib'] }), FILES, DIRS, w => warns.push(w))
-    expect(p).toEqual({ dir: 'chair', name: 'Chair', description: 'a chair', models: ['chair/seat', 'chair_macropad'], lib: ['chair/lib', 'lib'] })
+    expect(p).toEqual({ dir: 'chair', name: 'Chair', description: 'a chair', models: ['chair/seat', 'chair_macropad'], lib: ['chair/lib', 'lib'], archived: false })
     expect(warns).toEqual(['models: "nope" is not a folder', 'models: "../../x" is outside the project root'])
   })
 
   test('defaults: name is the folder, models are its subfolders holding a model, except libraries', () => {
     expect(parseProject('chair/project.json', '{"lib": ["lib"]}', FILES, DIRS)).toEqual({
-      dir: 'chair', name: 'chair', description: '', models: ['chair/back', 'chair/docs', 'chair/seat'], lib: ['chair/lib'],
+      dir: 'chair', name: 'chair', description: '', models: ['chair/back', 'chair/docs', 'chair/seat'], lib: ['chair/lib'], archived: false,
     })
   })
 
@@ -53,7 +53,7 @@ describe('project.json', () => {
     const files = ['chair_macropad/project.json', 'chair_macropad/chair_macropad.scad', 'chair_macropad/keycaps.scad', 'chair_macropad/case/case.scad']
     const dirs = ['chair_macropad', 'chair_macropad/case']
     expect(parseProject('chair_macropad/project.json', '{}', files, dirs)).toEqual({
-      dir: 'chair_macropad', name: 'chair_macropad', description: '', models: ['chair_macropad'], lib: [],
+      dir: 'chair_macropad', name: 'chair_macropad', description: '', models: ['chair_macropad'], lib: [], archived: false,
     })
     // an explicit list still wins; with several .scad files and none named after the folder there is no entry
     expect(parseProject('chair_macropad/project.json', '{"models": ["case"]}', files, dirs).models).toEqual(['chair_macropad/case'])
@@ -91,6 +91,20 @@ describe('project.json', () => {
     expect(() => parseProject('chair/project.json', '{"name": 3}', FILES, DIRS)).toThrow(/"name" must be a string/)
     expect(() => parseProject('chair/project.json', '{"models": "seat"}', FILES, DIRS)).toThrow(/"models" must be a list/)
     expect(() => parseProject('chair/project.json', '{"electronics": "board.kicad_pcb"}', FILES, DIRS)).toThrow(/"electronics" must be a list/)
+    expect(() => parseProject('chair/project.json', '{"archived": "yes"}', FILES, DIRS)).toThrow(/"archived" must be a boolean/)
+    expect(() => parseProject('chair/project.json', '{"archived": 0}', FILES, DIRS)).toThrow(/"archived" must be a boolean/)
+  })
+
+  test('archived: default false; explicit true/false parsed; unknown fields preserved', () => {
+    expect(parseProject('chair/project.json', '{}', FILES, DIRS).archived).toBe(false)
+    expect(parseProject('chair/project.json', '{"archived": true}', FILES, DIRS).archived).toBe(true)
+    expect(parseProject('chair/project.json', '{"archived": false}', FILES, DIRS).archived).toBe(false)
+    const p = parseProject('chair/project.json', '{"name": "Chair", "archived": true, "custom": 42}', FILES, DIRS)
+    expect(p.archived).toBe(true)
+    // an archived project still parses as a project: it is hidden by the UI, not dropped
+    expect(readManifests(new Map([['chair/project.json', '{"archived": true}']]), FILES, DIRS).projects).toEqual([{
+      dir: 'chair', name: 'chair', description: '', models: ['chair/back', 'chair/docs', 'chair/lib', 'chair/seat'], lib: [], archived: true,
+    }])
   })
 })
 

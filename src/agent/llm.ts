@@ -3,6 +3,7 @@
 import Anthropic from '@anthropic-ai/sdk'
 import OpenAI from 'openai'
 import { provider } from './providers'
+import { CLEAR_AT, CLEARED, KEEP_RESULTS, callResponses, clearBefore, isResponsesModel } from './openai-responses'
 
 export const EDIT = 'edit_file'
 export type ToolSpec = { name: string; description: string; schema: Record<string, unknown> }
@@ -23,6 +24,8 @@ export type AssistantMsg = {
   usage?: Usage
   /** Claude's own content blocks (incl. thinking), echoed back verbatim on the next Claude request */
   raw?: unknown[]
+  /** OpenAI Responses output items (verbatim, incl. opaque encrypted reasoning), replayed on the next Responses request */
+  responseOutput?: OpenAI.Responses.ResponseOutputItem[]
 }
 export type Msg =
   | { role: 'user'; text: string; shown: string }
@@ -77,28 +80,9 @@ export function toAnthropic(history: Msg[]): AParam[] {
 }
 
 // --- clearing old tool results ---------------------------------------------------------
-// Past CLEAR_AT tokens, tool results older than the last KEEP_RESULTS are swapped for a stub. Claude
-// does it server-side (context editing: the client history stays append-only, as preserved thinking
-// needs); other providers get it here in toOpenAI, moving the cut CLEAR_STEP results at a time so the
-// cached prefix only breaks once per step. 60k keeps xAI far from its 200k double-price line.
-export const CLEAR_AT = 60_000
-export const KEEP_RESULTS = 10
-const CLEAR_STEP = 10
-const CLEARED = '[cleared to save context: an old tool result; run the tool again if you need it]'
-
-/** Tool results before this index (counting every result in the history) are cleared. A pure
- *  function of the history that only grows with it, so earlier requests' prefixes stay stable. */
-export function clearBefore(history: Msg[]): number {
-  let chars = 0
-  let results = 0
-  for (const m of history) {
-    if (m.role === 'user') chars += m.text.length
-    else if (m.role === 'assistant') chars += m.text.length + m.calls.reduce((s, c) => s + JSON.stringify(c.input).length, 0)
-    else for (const r of m.results) { results++; chars += r.text.length + (r.image ? 6000 : 0) } // ≈1.5k tokens per render
-  }
-  if (chars / 4 < CLEAR_AT) return 0 // ponytail: 4 chars per token, no tokenizer; it only picks when to start clearing
-  return Math.max(0, Math.floor((results - KEEP_RESULTS) / CLEAR_STEP) * CLEAR_STEP)
-}
+// The pure clearBefore/stub policy lives in the Responses adapter (openai-responses.ts) and is
+// shared by the chat adapter here; re-exported so callers keep importing from ./llm.
+export { CLEAR_AT, KEEP_RESULTS, CLEARED, clearBefore }
 
 // effort and server-side refusal fallback are only accepted by some models
 const EFFORT = /^claude-(opus-5|opus-4-[5-8]|sonnet-5|sonnet-4-6|fable-5|mythos-5)/
@@ -254,7 +238,9 @@ export async function callOpenAI(providerId: string, model: string, system: stri
 export function callModel(providerId: string, model: string, system: string, history: Msg[], tools: ToolSpec[], signal: AbortSignal, onText: (d: string) => void) {
   return provider(providerId)?.kind === 'anthropic'
     ? callClaude(model, system, history, tools, signal, onText)
-    : callOpenAI(providerId, model, system, history, tools, signal, onText)
+    : providerId === 'openai' && isResponsesModel(model)
+      ? callResponses(providerId, model, system, history, tools, signal, onText)
+      : callOpenAI(providerId, model, system, history, tools, signal, onText)
 }
 
 /** Model ids the provider offers, newest first where the API says. */

@@ -1,4 +1,5 @@
 import { beforeEach, expect, test, vi } from 'vitest'
+import type { Project } from '../src/ui/manifest'
 
 // The harness against a scripted model: scopes, empty groups, truncated/refused turns, failure
 // isolation and the worker cost knobs.
@@ -8,6 +9,7 @@ const h = vi.hoisted(() => {
   const owners: (string | null)[] = []
   return {
     scoped: { value: [] as string[] },
+    project: { value: null as Project | null },
     calls: [] as { system: string; history: unknown[]; tools: string[] }[],
     owners,
     runTool: vi.fn(async (_name: string, _input: Record<string, unknown>) => ({ text: 'ok' })),
@@ -16,7 +18,7 @@ const h = vi.hoisted(() => {
   }
 })
 
-vi.mock('../src/ui/store', () => ({ scopedFiles: h.scoped }))
+vi.mock('../src/ui/store', () => ({ scopedFiles: h.scoped, project: h.project }))
 vi.mock('../src/agent/providers', () => ({ provider: () => ({ id: 'test', defaultModel: 'test-model' }) }))
 vi.mock('../src/agent/llm', () => ({
   EDIT: 'edit_file',
@@ -34,7 +36,7 @@ vi.mock('../src/agent/tools', () => ({
   setReportOwner: h.setReportOwner,
 }))
 
-import { delegate, inScope, scopePath, subAgents } from '../src/agent/harness'
+import { delegate, inScope, planDelegation, scopePath, subAgents } from '../src/agent/harness'
 
 type ToolMsg = { role: 'tool'; results: { id: string; name: string; text: string; isError?: boolean }[] }
 const toolMsg = (history: unknown[]): ToolMsg | undefined =>
@@ -45,6 +47,7 @@ const assistant = (text: string, calls: unknown[] = [], stop = 'end_turn') =>
 
 beforeEach(() => {
   h.scoped.value = []
+  h.project.value = null
   h.calls.length = 0
   h.owners.length = 0
   h.runTool.mockClear()
@@ -199,4 +202,168 @@ test('the step budget is shared across the whole delegation', async () => {
   await delegate('loop everywhere', 4)
   expect(h.calls.length).toBeLessThanOrEqual(24)
   expect(h.calls.length).toBe(24)
+})
+
+const chair = { dir: 'chair', name: 'Chair', description: 'a chair', models: ['chair/seat', 'chair/back'], lib: ['chair/lib'] } as Project
+
+test('planDelegation with assignments: per-worker task, canonical disjoint files, new files allowed', () => {
+  h.scoped.value = ['chair/seat/seat.scad', 'chair/back/back.scad', 'chair/lib/shapes.scad']
+  const plan = planDelegation('build the chair', 2, undefined, [
+    { task: 'make the seat', scope: ['chair/seat/seat.scad'] },
+    { task: 'make the back', scope: ['chair/back/', 'chair/new.scad'] },
+  ])
+  expect(plan).toEqual([
+    { task: 'make the seat', files: ['chair/seat/seat.scad'] },
+    { task: 'make the back', files: ['chair/back/back.scad', 'chair/new.scad'] },
+  ])
+})
+
+test('planDelegation without assignments preserves the legacy split', () => {
+  h.scoped.value = ['a.scad', 'b.scad']
+  const plan = planDelegation('do both', 2)
+  expect(plan.map(p => p.task)).toEqual(['do both', 'do both'])
+  expect(plan.map(p => [...p.files].sort())).toEqual([['a.scad'], ['b.scad']])
+})
+
+test('planDelegation rejects overlapping files across assignments', () => {
+  h.scoped.value = ['chair/seat/seat.scad']
+  expect(() => planDelegation('t', 1, undefined, [
+    { task: 'a', scope: ['chair/seat/seat.scad'] },
+    { task: 'b', scope: ['chair/seat/seat.scad'] },
+  ])).toThrow(/more than one/)
+})
+
+test('planDelegation rejects more than six assignments', () => {
+  const many = Array.from({ length: 7 }, (_, i) => ({ task: `t${i}`, scope: ['a/a.scad'] }))
+  expect(() => planDelegation('t', 7, undefined, many)).toThrow(/6/)
+})
+
+test('planDelegation rejects empty assignment tasks', () => {
+  expect(() => planDelegation('t', 1, undefined, [{ task: '   ', scope: [] }])).toThrow(/empty/)
+})
+
+test('planDelegation rejects unsafe scope paths', () => {
+  expect(() => planDelegation('t', 1, undefined, [{ task: 'a', scope: ['../etc/x.scad'] }])).toThrow(/invalid scope path/)
+  expect(() => planDelegation('t', 1, undefined, [{ task: 'a', scope: ['/etc/x.scad'] }])).toThrow(/invalid scope path/)
+})
+
+test('planDelegation rejects a writable file outside the active project', () => {
+  h.scoped.value = ['chair/seat/seat.scad']
+  h.project.value = chair
+  expect(() => planDelegation('t', 1, undefined, [
+    { task: 'nope', scope: ['desk/desk.scad'] },
+  ])).toThrow(/outside the active project/)
+})
+
+test('planDelegation allows a new writable file inside the active project', () => {
+  h.scoped.value = ['chair/seat/seat.scad']
+  h.project.value = chair
+  const plan = planDelegation('t', 1, undefined, [
+    { task: 'add a part', scope: ['chair/library.scad'] },
+  ])
+  expect(plan).toEqual([{ task: 'add a part', files: ['chair/library.scad'] }])
+})
+
+test('planDelegation rejects a non-writable existing file as a scope entry', () => {
+  h.scoped.value = ['chair/readme.md', 'chair/seat/seat.scad']
+  expect(() => planDelegation('t', 1, undefined, [
+    { task: 'a', scope: ['chair/readme.md'] },
+  ])).toThrow(/not a writable file/)
+})
+
+test('delegate runs task-aware workers with their own worker context', async () => {
+  h.scoped.value = ['chair/seat/seat.scad', 'chair/back/back.scad']
+  h.project.value = chair
+  h.script = call => {
+    if (call === 0) return assistant('', [{ id: 'c1', name: 'edit_file', input: { command: 'str_replace', path: 'chair/seat/seat.scad', old_str: 'x', new_str: 'y' } }], 'tool_use')
+    if (call === 1) return assistant('', [{ id: 'c2', name: 'edit_file', input: { command: 'str_replace', path: 'chair/back/back.scad', old_str: 'x', new_str: 'y' } }], 'tool_use')
+    return assistant('done')
+  }
+  const out = await delegate('build the chair', 2, undefined, [
+    { task: 'make the seat', scope: ['chair/seat/seat.scad'] },
+    { task: 'make the back', scope: ['chair/back/back.scad'] },
+  ])
+  expect(h.calls).toHaveLength(4)
+  expect(h.calls[0].system).toContain('# Task\nmake the seat')
+  expect(h.calls[1].system).toContain('# Task\nmake the back')
+  expect(h.calls[0].system).toContain('- chair/seat/seat.scad')
+  expect(h.calls[0].system).not.toContain('- chair/back/back.scad')
+  expect(h.calls[0].system).toContain('Active project: Chair (chair/) — a chair')
+  expect(h.calls[1].system).toContain('- chair/back/back.scad')
+  expect(h.calls[1].system).not.toContain('- chair/seat/seat.scad')
+  expect(h.calls[0].system).not.toContain('# Language') // never the full systemPrompt()
+  expect(out).toContain('files changed: chair/seat/seat.scad')
+  expect(out).toContain('files changed: chair/back/back.scad')
+})
+
+test('delegate reports an invalid assignment plan without running any model', async () => {
+  h.scoped.value = ['chair/seat/seat.scad']
+  h.script = () => { throw new Error('should never be called') }
+  const out = await delegate('t', 2, undefined, [
+    { task: 'a', scope: ['chair/seat/seat.scad'] },
+    { task: 'b', scope: ['chair/seat/seat.scad'] },
+  ])
+  expect(h.calls).toHaveLength(0)
+  expect(out).toContain('Invalid delegation')
+  expect(out).toContain('more than one')
+})
+
+test('runtime edit ownership is exact: a child path under an owned file is blocked', async () => {
+  h.scoped.value = ['chair/seat/seat.scad']
+  let n = 0
+  h.script = () => {
+    n++
+    return n === 1
+      ? assistant('', [{ id: 'c1', name: 'edit_file', input: { command: 'str_replace', path: 'chair/seat/seat.scad/child.scad', old_str: 'x', new_str: 'y' } }], 'tool_use')
+      : assistant('done')
+  }
+  await delegate('edit seat', 1)
+  expect(h.runTool).not.toHaveBeenCalled()
+  expect(toolMsg(h.calls[1].history)?.results[0].text).toContain('outside this agent')
+})
+
+test('an ambiguously cased scope path is rejected against the existing file', () => {
+  h.scoped.value = ['chair/Seat.scad']
+  expect(() => planDelegation('t', 1, undefined, [{ task: 'a', scope: ['chair/seat.scad'] }])).toThrow(/ambiguously cased/)
+})
+
+test('case-insensitive duplicate ownership across assignments is rejected', () => {
+  h.scoped.value = ['chair/Seat.scad', 'chair/seat.scad']
+  expect(() => planDelegation('t', 2, undefined, [
+    { task: 'a', scope: ['chair/Seat.scad'] },
+    { task: 'b', scope: ['chair/seat.scad'] },
+  ])).toThrow(/case-insensitive duplicate/)
+})
+
+test('explicit assignment scope entries must be path strings', () => {
+  expect(() => planDelegation('t', 1, undefined, [{ task: 'a', scope: [42 as unknown as string] }])).toThrow(/expected a path string/)
+})
+
+test('an unknown folder in an explicit scope errors instead of going read-only', () => {
+  h.scoped.value = ['chair/seat/seat.scad']
+  expect(() => planDelegation('t', 1, undefined, [{ task: 'a', scope: ['chair/zzz'] }])).toThrow(/known folder/)
+})
+
+test('legacy scope rejects a file outside the active project', () => {
+  h.scoped.value = ['chair/seat/seat.scad']
+  h.project.value = chair
+  expect(() => planDelegation('t', 1, ['desk/desk.scad'])).toThrow(/outside the active project/)
+})
+
+test('legacy scope expands a valid folder and round-robins its files', () => {
+  h.scoped.value = ['chair/a.scad', 'chair/b.scad', 'desk/c.scad']
+  const plan = planDelegation('do chairs', 2, ['chair'])
+  expect(plan.map(p => [...p.files].sort())).toEqual([['chair/a.scad'], ['chair/b.scad']])
+})
+
+test('a failing worker still reports the edits it already applied', async () => {
+  h.scoped.value = ['a.scad']
+  h.script = call => {
+    if (call === 0) return assistant('', [{ id: 'c1', name: 'edit_file', input: { command: 'str_replace', path: 'a.scad', old_str: 'x', new_str: 'y' } }], 'tool_use')
+    return Promise.reject(new Error('boom'))
+  }
+  const out = await delegate('work', 1)
+  expect(out).toContain('files changed: a.scad')
+  expect(out).toContain('boom')
+  expect(out).toContain('stopped after the first failure')
 })
