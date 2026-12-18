@@ -10,6 +10,28 @@ npm run dev     # http://127.0.0.1:5173. Edits ../hardware (set CAD_ROOT to chan
 npm test        # language semantics, corpus vs. exported STLs, chat message formats
 ```
 
+## Screenshots
+
+Modeling workspace: OpenSCAD source beside the live 3D view of a parametric enclosure.
+
+![Modeling workspace with OpenSCAD source and a rendered enclosure](docs/screenshots/modeling-workspace.png)
+
+Customizer parameters: grouped sliders rewrite the model and the 3D view updates.
+
+![Parameters panel with Customizer sliders next to the 3D view](docs/screenshots/parameters.png)
+
+Design workspace: code, 3D view, and Parts & Checks with sizes, volumes, and passing checks.
+
+![Design workspace showing the model, parts table, and checks](docs/screenshots/design-parts-checks.png)
+
+Analysis workspace: per-part mass, volume, centre of mass, and print estimates.
+
+![Analysis workspace with part properties and print estimates](docs/screenshots/analysis.png)
+
+A board-aware enclosure: the case is built from a KiCad PCB, with the board shown as a ghost.
+
+![Sensor enclosure modeled around a KiCad board](docs/screenshots/sensor-enclosure.png)
+
 - Edits from any editor (Claude Code, VS Code) hot-reload. ⌘S saves; **autosave** (header) saves
   shortly after you stop typing and when you switch files.
 - ⌘P opens any file by fuzzy name. ⌘-click or F12 on a module, function or variable jumps to its
