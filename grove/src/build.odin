@@ -340,6 +340,7 @@ run_tests :: proc(db: ^DB) -> (results: []Test_Result, probs: []Problem) {
 
 content_hash :: proc(db: ^DB) -> u64 {
 	v := view_make(db, false, context.temp_allocator)
+	v.plain = true // moving things around on screen is not a change to the program
 	print_module(&v)
 	return hash.fnv64a(transmute([]u8)view_text(&v, context.temp_allocator))
 }

@@ -239,6 +239,19 @@ def test_failing_tests_are_reported():
     c.close()
 
 
+def test_layout_is_data():
+    """An agent can rearrange a subtree; the program it means stays the same."""
+    path, c = project("layout")
+    c.ok("define", source="add :: proc(a: int, b: int) -> int { return a + b }")
+    params = int(re.search(r"#(\d+) params: Params", c.ok("read", id="add", format="tree"))[1])
+    before = c.ok("read", id="add")
+    out = c.ok("edit", ops=[{"op": "toggle", "id": params, "source": "stack"}])
+    assert re.search(r"proc\(\n[^\n]*a: int,\n[^\n]*b: int,\n", out), out
+    c.ok("undo")
+    assert c.ok("read", id="add") == before
+    c.close()
+
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in list(globals().items()) if n.startswith("test_")]
     results = {}

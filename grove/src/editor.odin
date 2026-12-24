@@ -5,6 +5,7 @@ package grove
 // same file.
 
 import "core:fmt"
+import "core:hash"
 import "core:math"
 import "core:mem"
 import "core:mem/virtual"
@@ -37,7 +38,15 @@ Editor :: struct {
 	path:       string,
 	db:         ^DB,
 	view:       View,
-	arena:      virtual.Arena,
+	view_arena: virtual.Arena,
+	style:      Style,
+	keys:       []u64, // per piece: which token of which node it is
+	pos:        []Vec, // per piece: where it is drawn now, in columns and rows
+	alpha:      []f32,
+	sel_box:    Rect,  // drawn selection, relative to the top left of the code
+	line_h:     f32,
+	drawn_at:   f64,   // when the view was last rebuilt
+	arena:      virtual.Arena, // problems and completions
 	bytes:      []u8, // the file as it is on disk, for the byte view
 	sel:        Id,
 	hover:      Id,
@@ -63,6 +72,7 @@ Editor :: struct {
 	paused:     bool,
 	play_focus: bool,
 	reloads:    int,
+	loaded:     u64, // hash of the build that is running
 	reload_at:  f64,
 
 	flash:      map[Id]f64, // nodes changed by someone else, and when
@@ -89,6 +99,7 @@ editor_main :: proc(path: string, shot := "", frames := 0, script := "") -> int 
 	}
 	ed.path = path
 	ed.left, ed.right, ed.bottom = 250, 420, 190
+	ed.line_h = LINE_H
 	if !reload() { return 1 }
 	rl.SetTraceLogLevel(.WARNING)
 	rl.SetConfigFlags({.WINDOW_HIGHDPI, .WINDOW_RESIZABLE, .MSAA_4X_HINT, .VSYNC_HINT})
@@ -109,7 +120,7 @@ editor_main :: proc(path: string, shot := "", frames := 0, script := "") -> int 
 		if ed.checked_at + 0.15 < rl.GetTime() { ed.checked_at = rl.GetTime(); watch_file() }
 		pump_builds()
 		rl.BeginDrawing()
-		rl.ClearBackground(BG)
+		rl.ClearBackground(BLACK)
 		ui_begin()
 		frame()
 		ui_end()
@@ -147,14 +158,47 @@ adopt_db :: proc(db: ^DB) {
 	ed.bytes, _ = os.read_entire_file(ed.path, context.allocator)
 	virtual.arena_destroy(&ed.arena)
 	_ = virtual.arena_init_growing(&ed.arena)
-	alloc := virtual.arena_allocator(&ed.arena)
-	ed.view = view_make(db, false, alloc)
-	print_module(&ed.view)
+	rebuild_view()
 	ed.stale = true
 	refresh_problems()
 	clear(&ed.choices) // they pointed into the tree that was just replaced
 	if ed.mode != .None && alive(db, ed.sel) { complete() }
 }
+// Project the tree again. Each token is recognised by its node, so after an
+// edit, a change of layout or a change of style it glides to its new place.
+rebuild_view :: proc() {
+	Was :: struct { pos: Vec, alpha: f32 }
+	was := make(map[u64]Was, len(ed.keys) * 2, context.temp_allocator)
+	for k, i in ed.keys { was[k] = {ed.pos[i], ed.alpha[i]} }
+	first := len(ed.keys) == 0
+	virtual.arena_destroy(&ed.view_arena)
+	_ = virtual.arena_init_growing(&ed.view_arena)
+	alloc := virtual.arena_allocator(&ed.view_arena)
+	ed.view = view_make(ed.db, false, alloc)
+	ed.view.style = ed.style
+	ed.view.hints = true
+	print_module(&ed.view)
+	v := &ed.view
+	ed.keys, ed.pos, ed.alpha = make([]u64, len(v.pieces), alloc), make([]Vec, len(v.pieces), alloc), make([]f32, len(v.pieces), alloc)
+	seen := make(map[u64]u64, len(v.pieces) * 2, context.temp_allocator)
+	for p, i in v.pieces {
+		k := hash.fnv64a(transmute([]u8)strings.trim_space(p.text)) ~ (u64(p.node) * 0x9E3779B97F4A7C15)
+		n := seen[k]
+		seen[k] = n + 1
+		k += n * 0xD6E8FEB86659FD93
+		ed.keys[i] = k
+		ed.pos[i], ed.alpha[i] = {f32(p.col), f32(p.line)}, 1 if first else 0
+		if w, ok := was[k]; ok { ed.pos[i], ed.alpha[i] = w.pos, w.alpha }
+	}
+	ed.drawn_at = rl.GetTime() if rl.IsWindowReady() else 0
+}
+set_style :: proc(s: Style) {
+	if ed.style == s { return }
+	ed.style = s
+	rebuild_view()
+	ed.reveal = true
+}
+
 refresh_problems :: proc() {
 	out := make([dynamic]Problem, virtual.arena_allocator(&ed.arena))
 	append(&out, ..problems(ed.db, virtual.arena_allocator(&ed.arena)))
@@ -239,7 +283,9 @@ pump_builds :: proc() {
 			clear(&ed.fault)
 			if ed.built.playable {
 				was := ed.player.running
-				if player_load(&ed.player, ed.built.lib) && was { ed.reloads += 1; ed.reload_at = rl.GetTime() }
+				same := was && ed.loaded == ed.built.hash // only the layout changed, or nothing
+				if !same && player_load(&ed.player, ed.built.lib) { ed.loaded = ed.built.hash }
+				if !same && was { ed.reloads += 1; ed.reload_at = rl.GetTime() }
 			}
 		}
 		refresh_problems()
@@ -278,12 +324,14 @@ restart :: proc() {
 // ---------------------------------------------------------------------------
 // Layout
 
+HEAD :: f32(34) // the path above the code
+
 frame :: proc() {
 	w, h := f32(rl.GetScreenWidth()), f32(rl.GetScreenHeight())
 	ui.modal = {}
 	if d := rl.GetMouseDelta(); d.x != 0 || d.y != 0 || rl.IsMouseButtonPressed(.LEFT) { ed.pointing = true } else if rl.GetKeyPressed() != .KEY_NULL { ed.pointing = false }
 	if ed.mode != .None { ui.modal = popup_rect(w, h) }
-	TOP, HINTS :: f32(40), f32(26)
+	TOP, HINTS :: f32(40), f32(33)
 	splitter("left", {ed.left, TOP, 1, h - TOP - HINTS}, &ed.left, true, 1, 160, w * 0.35)
 	splitter("right", {w - ed.right, TOP, 1, h - TOP - HINTS}, &ed.right, true, -1, 260, w * 0.5)
 	splitter("bottom", {ed.left + 1, h - HINTS - ed.bottom, w - ed.left - ed.right - 2, 1}, &ed.bottom, false, -1, 60, h * 0.6)
@@ -291,11 +339,11 @@ frame :: proc() {
 	top_bar({0, 0, w, TOP})
 	side_panel({0, TOP, ed.left, h - TOP - HINTS})
 	mid := Rect{ed.left + 1, TOP, w - ed.left - ed.right - 2, h - TOP - HINTS - ed.bottom}
-	crumbs({mid.x, mid.y, mid.width, 28})
-	code_panel({mid.x, mid.y + 28, mid.width, mid.height - 28})
+	crumbs({mid.x, mid.y, mid.width, HEAD})
+	code_panel({mid.x, mid.y + HEAD, mid.width, mid.height - HEAD})
 	bottom_panel({mid.x, mid.y + mid.height + 1, mid.width, ed.bottom - 1})
 	px := w - ed.right + 1
-	ph := min((ed.right - 1) * 600 / 960 + 30, (h - TOP) * 0.62)
+	ph := min((ed.right - 1) * 600 / 960 + 46, (h - TOP) * 0.62)
 	program_panel({px, TOP, ed.right - 1, ph})
 	inspector({px, TOP + ph, ed.right - 1, h - TOP - HINTS - ph})
 	hint_bar({0, h - HINTS, w, HINTS})
@@ -311,44 +359,61 @@ frame :: proc() {
 }
 
 top_bar :: proc(r: Rect) {
-	box(r, PANEL)
 	box({r.x, r.y + r.height - 1, r.width, 1}, LINE)
-	y := r.y + (r.height - CODE) / 2
-	x := r.x + 14
-	x += draw_text(strings.trim_suffix(os.base(ed.path), ".grove"), {x, y}, TEXT) + 10
-	x += draw_text(fmt.tprintf("r%d", ed.db.revision), {x, y + 2}, FAINT, SMALL) + 18
+	B :: f32(23)
+	y := r.y + 8
+	x := r.x + 10
+	name := fmt.tprintf("%s  r%d", strings.trim_suffix(os.base(ed.path), ".grove"), ed.db.revision)
+	nw := text_width(name, SMALL) + 20
+	cell({x, y, nw, B}, EDGE)
+	draw_text(name, {x + 10, y + 5}, TEXT, SMALL)
+	x += nw
+	if button("Undo", {x, y, 52, B}, enabled = ed.db.cursor > 0) { travel(false) }
+	if button("Redo", {x + 52, y, 52, B}, enabled = ed.db.cursor < len(ed.db.history)) { travel(true) }
+	x += 120
 
-	if button("undo", {x, 8, 48, 24}, enabled = ed.db.cursor > 0) { travel(false) }
-	if button("redo", {x + 50, 8, 48, 24}, enabled = ed.db.cursor < len(ed.db.history)) { travel(true) }
-	x += 116
+	// The same tree, drawn four ways.
+	for s in Style {
+		label := STYLE_NAMES[s]
+		w := text_width(label, SMALL) + 20
+		if button(label, {x, y, w, B}, ed.style == s) { set_style(s) }
+		x += w
+	}
+	x += 18
 
 	// One honest line about what is running.
 	holes, errors := 0, 0
 	for p in ed.problems { if p.severity == .Error { errors += 1 }; if p.severity == .Hole { holes += 1 } }
-	color, status := LEAF, ""
+	color, status := LIME, ""
+	last := ", running the last good build" if ed.player.running else ""
 	switch {
-	case len(ed.fault) > 0: color, status = BERRY, "program crashed; fix it or restart"
-	case errors > 0: color, status = BERRY, fmt.tprintf("%d error%s%s", errors, "" if errors == 1 else "s", ", running the last good build" if ed.player.running else "")
-	case holes > 0: color, status = HONEY, fmt.tprintf("%d hole%s left%s", holes, "" if holes == 1 else "s", ", running the last good build" if ed.player.running else "")
-	case ed.job != nil: color, status = SKY, "building"
+	case len(ed.fault) > 0: color, status = RED, "program crashed; fix it or restart"
+	case errors > 0: color, status = RED, fmt.tprintf("%d error%s%s", errors, "" if errors == 1 else "s", last)
+	case holes > 0: color, status = YELLOW, fmt.tprintf("%d hole%s left%s", holes, "" if holes == 1 else "s", last)
+	case ed.job != nil: color, status = DIM, "building"
 	case ed.built.ok: status = fmt.tprintf("built in %.0f ms", ed.built.millis)
 	case: color, status = DIM, "not built"
 	}
-	rl.DrawCircleV({x + 5, r.y + r.height / 2}, 4, color)
+	box({x, y + 8, 8, 8}, color)
 	x += 16
-	x += draw_text(status, {x, y + 2}, fade(TEXT, 0.85), SMALL) + 20
+	x += draw_text(status, {x, y + 5}, TEXT, SMALL) + 20
 	if ed.reloads > 0 && rl.GetTime() - ed.reload_at < 4 {
 		s := ed.player.shared
-		draw_text(fmt.tprintf("hot reloaded, %d fields kept%s", s.kept, fmt.tprintf(", %d reset", s.dropped) if s.dropped > 0 else ""), {x, y + 2}, fade(LEAF, f32(4 - (rl.GetTime() - ed.reload_at))), SMALL)
+		draw_text(fmt.tprintf("hot reloaded, %d fields kept%s", s.kept, fmt.tprintf(", %d reset", s.dropped) if s.dropped > 0 else ""), {x, y + 5}, fade(LIME, f32(4 - (rl.GetTime() - ed.reload_at))), SMALL)
 	}
 	if ed.notice != "" && rl.GetTime() - ed.notice_at < 8 {
-		s := fit(ed.notice, 460, SMALL)
+		s := fit(ed.notice, 400, SMALL)
 		a := f32(min(1, 8 - (rl.GetTime() - ed.notice_at)))
 		tw := text_width(s, SMALL)
-		box({r.width - tw - 34, 8, tw + 22, 24}, fade(CLASS_COLORS[.Note], 0.16 * a), 5)
-		draw_text(s, {r.width - tw - 23, y + 2}, fade(CLASS_COLORS[.Note], a), SMALL)
+		nr := Rect{r.width - tw - 32, y, tw + 22, B}
+		box(nr, fade(BLACK, a))
+		cell(nr, fade(AGENT, a))
+		draw_text(s, {nr.x + 11, y + 5}, fade(AGENT, a), SMALL)
 	}
 }
+
+@(rodata)
+STYLE_NAMES := [Style]string{.Odin = "Odin", .Bare = "Bare", .C = "C", .Nodes = "Nodes"}
 
 decl_mark :: proc(db: ^DB, id: Id) -> (string, Col) {
 	n := get(db, id)
@@ -368,7 +433,6 @@ decl_mark :: proc(db: ^DB, id: Id) -> (string, Col) {
 }
 
 side_panel :: proc(r: Rect) {
-	box(r, PANEL)
 	half := (r.width - 16) / 2
 	if button("Outline", {r.x + 8, r.y + 8, half, 24}, ed.side == .Outline) { ed.side = .Outline }
 	if button("Tree", {r.x + 8 + half, r.y + 8, half, 24}, ed.side == .Tree) { ed.side = .Tree }
@@ -379,10 +443,9 @@ side_panel :: proc(r: Rect) {
 		id := uid("search")
 		if _, c := press(id, sr); c { ui.focus = id }
 		if rl.IsMouseButtonPressed(.LEFT) && !hovering(sr) && ui.focus == id { ui.focus = 0 }
-		box(sr, BG, 5)
-		if ui.focus == id { outline(sr, fade(HONEY, 0.6), 5) }
+		cell(sr, YELLOW if ui.focus == id else LINE)
 		field_draw(&ed.search, sr, "find", ui.focus == id)
-		top += 34
+		top += 36
 	}
 	list := Rect{r.x, top, r.width, r.y + r.height - top}
 	push_clip(list)
@@ -404,16 +467,18 @@ side_panel :: proc(r: Rect) {
 			y := list.y + f32(i) * ROW - off
 			if k == here && ed.outline_goal != here { ed.outline_goal = here; scroll_to(sid, f32(i) * ROW, list.height) }
 			if y < list.y - ROW || y > list.y + list.height { continue }
-			row := Rect{list.x + 6, y, list.width - 12, ROW}
-			hover, clicked := press(uid("decl", int(k)), row)
-			if k == here { box(row, RAISED, 4) } else if hover { box(row, fade(RAISED, 0.5), 4) }
+			row := Rect{list.x + 8, y, list.width - 17, ROW}
+			_, clicked := press(uid("decl", int(k)), row)
+			if k == here { box(row, BLUE) }
+			cell(row)
 			mark, color := decl_mark(db, k)
-			if f, ok := flash_of(k); ok { box({row.x, y + 4, 2, ROW - 8}, fade(CLASS_COLORS[.Note], f)) }
-			bad := false
-			for p in ed.problems { if p.severity != .Hint && p.node != NONE && is_within(db, p.node, k) { bad = true } }
-			label := fit(get(db, k).name, row.width - 72, CODE - 1)
-			draw_text(label, {row.x + 10, y + 3}, BERRY if bad else TEXT if k == here else fade(TEXT, 0.82), CODE - 1)
-			draw_text(mark, {row.x + row.width - 8 - text_width(mark, SMALL), y + 5}, fade(color, 0.75), SMALL)
+			if f, ok := flash_of(k); ok { box({row.x, y, 3, ROW}, fade(AGENT, f)) }
+			worst := Severity.Hint
+			for p in ed.problems { if p.node != NONE && is_within(db, p.node, k) { worst = max(worst, p.severity) } }
+			label := fit(get(db, k).name, row.width - 72, SMALL)
+			draw_text(label, {row.x + 10, y + 5}, TEXT, SMALL)
+			if worst != .Hint { box({row.x + row.width - 20 - text_width(mark, SMALL), y + 7, 8, 8}, RED if worst == .Error else YELLOW) }
+			draw_text(mark, {row.x + row.width - 8 - text_width(mark, SMALL), y + 5}, color, SMALL)
 			if clicked { select(k) }
 		}
 		if len(shown) == 0 { draw_text("no declarations" if needle == "" else "no match", {list.x + 16, list.y + 6}, FAINT, SMALL) }
@@ -438,14 +503,17 @@ side_panel :: proc(r: Rect) {
 		y := list.y + f32(i) * ROW - off
 		if row.id == ed.sel && ed.reveal { scroll_to(sid, f32(i) * ROW, list.height) }
 		if y < list.y - ROW || y > list.y + list.height { continue }
-		rr := Rect{list.x + 6, y, list.width - 12, ROW}
+		in_ := f32(row.level) * 11
+		rr := Rect{list.x + 8 + in_, y, list.width - 17 - in_, ROW}
 		hover, clicked := press(uid("node", int(row.id)), rr)
-		if row.id == ed.sel { box(rr, fade(HONEY, 0.18), 4) } else if hover { box(rr, fade(RAISED, 0.6), 4); ed.hover = row.id }
+		if row.id == ed.sel { box(rr, BLUE) } else if row.open { box(rr, RAISED) }
+		if hover { ed.hover = row.id }
+		cell(rr)
 		n := get(db, row.id)
-		x := rr.x + 6 + f32(row.level) * 11
+		x := rr.x + 6
 		if len(n.kids) + len(n.notes) > 0 { draw_text("▾" if row.open else "▸", {x, y + 4}, FAINT, SMALL) }
 		x += 13
-		x += draw_text(fmt.tprintf("%v", n.kind), {x, y + 5}, HONEY if n.kind == .Hole else DIM, SMALL) + 7
+		x += draw_text(fmt.tprintf("%v", n.kind), {x, y + 5}, YELLOW if n.kind == .Hole else DIM, SMALL) + 7
 		if l := label_of(db, row.id); l != "" { draw_text(fit(l, rr.x + rr.width - x - 4, SMALL), {x, y + 5}, TEXT, SMALL) }
 		if clicked { select(row.id) }
 	}
@@ -466,7 +534,6 @@ flash_of :: proc(id: Id) -> (f32, bool) {
 }
 
 crumbs :: proc(r: Rect) {
-	box(r, BG)
 	db := ed.db
 	path := make([dynamic]Id, context.temp_allocator)
 	for at := ed.sel; at != NONE; at = get(db, at).parent { append(&path, at) }
@@ -482,18 +549,19 @@ crumbs :: proc(r: Rect) {
 		return fit(l, 150, SMALL)
 	}
 	total := f32(0)
-	for id in path { total += text_width(name(db, id), SMALL) + 22 }
+	for id in path { total += text_width(name(db, id), SMALL) + 16 }
 	skip := max(0, total - r.width + 30)
 	x -= skip
 	#reverse for id, i in path {
 		s := name(db, id)
 		w := text_width(s, SMALL)
-		rr := Rect{x - 5, r.y + 3, w + 10, r.height - 6}
+		rr := Rect{x - 8, r.y + 5, w + 16, 21}
 		hover, clicked := press(uid("crumb", int(id)), rr)
-		if hover { box(rr, RAISED, 4); ed.hover = id }
-		draw_text(s, {x, r.y + 8}, HONEY if i == 0 else TEXT if hover else DIM, SMALL)
-		x += w + 8
-		if i > 0 { draw_text("▸", {x, r.y + 8}, FAINT, SMALL); x += 14 }
+		if hover { ed.hover = id }
+		if i == 0 { box(rr, BLUE) }
+		cell(rr)
+		draw_text(s, {x, r.y + 9}, TEXT, SMALL)
+		x += w + 16
 		if clicked { select(id) }
 	}
 }
@@ -501,13 +569,30 @@ crumbs :: proc(r: Rect) {
 LINE_H :: f32(23)
 GUTTER :: f32(58)
 
+// Where a node is drawn, relative to the first character of the code.
+extent_rect :: proc(id: Id) -> (r: Rect, one_line, ok: bool) {
+	v := &ed.view
+	e := v.extents[id] or_return
+	if e[1] <= e[0] || e[1] > len(v.pieces) { return }
+	cw, lh := char_width(CODE), ed.line_h
+	a, b := v.pieces[e[0]], v.pieces[e[1] - 1]
+	if a.line == b.line { return {f32(a.col) * cw - 2, f32(a.line) * lh + 1, f32(b.col + strings.rune_count(b.text) - a.col) * cw + 4, lh - 2}, true, true }
+	left, right := 100000, 0
+	for i in a.line ..= b.line { if v.rows[i].count > 0 { left = min(left, v.rows[i].indent * 4); right = max(right, v.rows[i].width) } }
+	return {f32(left) * cw - 6, f32(a.line) * lh, f32(right - left) * cw + 12, f32(b.line - a.line + 1) * lh}, false, true
+}
+
 code_panel :: proc(r: Rect) {
 	db, v := ed.db, &ed.view
 	cw := char_width(CODE)
 	sid := uid("code")
 	push_clip(r)
 	defer pop_clip()
-	off := scroll_region(sid, r, f32(len(v.rows)) * LINE_H + r.height * 0.5)
+	want_h: f32 = 32 if ed.style == .Nodes else LINE_H
+	ed.line_h += (want_h - ed.line_h) * ease(18)
+	if abs(want_h - ed.line_h) < 0.1 { ed.line_h = want_h }
+	lh := ed.line_h
+	off := scroll_region(sid, r, f32(len(v.rows)) * lh + r.height * 0.5)
 	x0 := r.x + GUTTER
 
 	if len(get(db, db.root).kids) == 0 {
@@ -517,14 +602,14 @@ code_panel :: proc(r: Rect) {
 		return
 	}
 	if ed.reveal {
-		if e, ok := v.extents[ed.sel]; ok && e[0] < len(v.pieces) { scroll_to(sid, f32(v.pieces[e[0]].line) * LINE_H, r.height) }
+		if e, ok := v.extents[ed.sel]; ok && e[0] < len(v.pieces) { scroll_to(sid, f32(v.pieces[e[0]].line) * want_h, r.height) }
 		ed.reveal = false
 	}
 
 	// What is under the pointer?
 	hovered := NONE
 	if hovering(r) && ui.active == 0 || ui.active == uid("codeclick") {
-		line := int((ui.mouse.y - r.y + off) / LINE_H)
+		line := int((ui.mouse.y - r.y + off) / lh)
 		if line >= 0 && line < len(v.rows) && ui.mouse.y >= r.y {
 			row := v.rows[line]
 			col := int((ui.mouse.x - x0) / cw)
@@ -532,72 +617,80 @@ code_panel :: proc(r: Rect) {
 			if hovered == NONE { hovered = row.node }
 		}
 	}
-	first := max(0, int(off / LINE_H))
-	last := min(len(v.rows), first + int(r.height / LINE_H) + 2)
-
-	draw_extent :: proc(v: ^View, id: Id, r: Rect, x0, off, cw: f32, fill, line: Col) {
-		e, ok := v.extents[id]
-		if !ok || e[1] <= e[0] || e[1] > len(v.pieces) { return }
-		a, b := v.pieces[e[0]], v.pieces[e[1] - 1]
-		if a.line == b.line {
-			rr := Rect{x0 + f32(a.col) * cw - 2, r.y + f32(a.line) * LINE_H - off + 1, f32(b.col + strings.rune_count(b.text) - a.col) * cw + 4, LINE_H - 2}
-			box(rr, fill, 4)
-			outline(rr, line, 4)
-			return
-		}
-		left, right := 100000, 0
-		for i in a.line ..= b.line { left = min(left, v.rows[i].indent * 4 if v.rows[i].count > 0 else left); right = max(right, v.rows[i].width) }
-		rr := Rect{x0 + f32(left) * cw - 6, r.y + f32(a.line) * LINE_H - off, f32(right - left) * cw + 12, f32(b.line - a.line + 1) * LINE_H}
-		box(rr, fill, min(4, rr.height))
-		outline(rr, line, 4)
-	}
+	first := max(0, int(off / lh))
+	last := min(len(v.rows), first + int(r.height / lh) + 2)
+	page := Vec{x0, r.y - off}
+	place :: proc(b: Rect, page: Vec) -> Rect { return {b.x + page.x, b.y + page.y, b.width, b.height} }
 
 	// Changes by others glow for a few seconds.
 	for i in first ..< last {
 		best: f32
 		for p in v.pieces[v.rows[i].first:v.rows[i].first + v.rows[i].count] { if a, ok := flash_of(p.node); ok { best = max(best, a) } }
-		if best > 0 { box({r.x, r.y + f32(i) * LINE_H - off, r.width, LINE_H}, fade(CLASS_COLORS[.Note], best * 0.14)); box({r.x, r.y + f32(i) * LINE_H - off, 3, LINE_H}, fade(CLASS_COLORS[.Note], best)) }
+		if best > 0 { box({r.x, page.y + f32(i) * lh, r.width, lh}, fade(AGENT, best * 0.16)); box({r.x, page.y + f32(i) * lh, 3, lh}, fade(AGENT, best)) }
+		for k in 1 ..< v.rows[i].indent { box({x0 + f32(k * 4) * cw, page.y + f32(i) * lh, 1, lh}, RAISED) }
 	}
-	if ed.pointing && hovered != NONE && hovered != ed.sel { draw_extent(v, hovered, r, x0, off, cw, fade(TEXT, 0.05), fade(TEXT, 0.10)) }
-	draw_extent(v, ed.sel, r, x0, off, cw, fade(HONEY, 0.13), fade(HONEY, 0.75))
+
+	// The selection is one box that travels.
+	if to, one, ok := extent_rect(ed.sel); ok {
+		if ed.sel_box.width == 0 { ed.sel_box = to }
+		ed.sel_box = rect_toward(ed.sel_box, to, ease(28))
+		b := place(ed.sel_box, page)
+		box(b, fade(BLUE, 0.95 if one else 0.32))
+		outline(b, fade(EDGE, 0.9 if one else 0.45))
+		box({b.x - 2, b.y, 2, min(b.height, lh)}, GREEN)
+	}
+	if ed.style == .Nodes { draw_nodes(page, first, last) }
+
 	target := get(db, ed.sel).ref if get(db, ed.sel).ref != NONE else ed.sel
+	target_name := get(db, target).name
+	near := v.extents[decl_of(db, ed.sel)]
+	k := ease(16)
+	for p, i in v.pieces {
+		to := Vec{f32(p.col), f32(p.line)}
+		at := ed.pos[i] + (to - ed.pos[i]) * k
+		if abs(at.x - to.x) + abs(at.y - to.y) < 0.01 { at = to }
+		ed.pos[i] = at
+		ed.alpha[i] += (1 - ed.alpha[i]) * k
+		y := page.y + at.y * lh
+		if y < r.y - lh || y > r.y + r.height { continue }
+		x := x0 + at.x * cw
+		w := f32(strings.rune_count(p.text)) * cw
+		ty := y + (lh - CODE) / 2
+		if p.class == .Hole { outline({x - 2, ty - 3, w + 4, CODE + 6}, YELLOW) }
+		draw_text(p.text, {x, ty}, fade(CLASS_COLORS[p.class], ed.alpha[i]))
+		if p.class == .Punct || p.class == .Hole || p.class == .Ghost || p.class == .Comment || p.node == NONE || strings.trim_space(p.text) == "" { continue }
+		used := target_name != "" && p.node != ed.sel && p.class != .Keyword && (p.node == target || get(db, p.node).ref == target) && p.text == target_name
+		if used { box({x, ty + CODE + 1, w, 2}, YELLOW) } else if i >= near[0] && i < near[1] && ed.style != .Nodes { box({x, ty + CODE + 2, f32(strings.rune_count(strings.trim_right_space(p.text))) * cw, 1}, fade(OCHRE, 0.85 * ed.alpha[i])) }
+	}
 
 	for i in first ..< last {
 		row := v.rows[i]
-		y := r.y + f32(i) * LINE_H - off
-		ty := y + (LINE_H - CODE) / 2
-		end := x0 + f32(row.width) * cw
+		y := page.y + f32(i) * lh
 		if row.node != NONE && row.count > 0 {
-			on := row.node == ed.sel
 			s := fmt.tprintf("%d", row.node)
-			draw_text(s, {r.x + GUTTER - 18 - text_width(s, SMALL), ty + 2}, HONEY if on else fade(FAINT, 0.65), SMALL)
+			draw_text(s, {r.x + GUTTER - 18 - text_width(s, SMALL), y + (lh - SMALL) / 2}, YELLOW if row.node == ed.sel else fade(FAINT, 0.7), SMALL)
 		}
-		for p in v.pieces[row.first:row.first + row.count] {
-			px := x0 + f32(p.col) * cw
-			c := CLASS_COLORS[p.class]
-			if p.class == .Hole { box({px - 1, y + 3, f32(strings.rune_count(p.text)) * cw + 2, LINE_H - 6}, HONEY, 4) }
-			if (get(db, p.node).ref == target || p.node == target) && p.class != .Punct && p.class != .Keyword && p.node != ed.sel && get(db, target).name != "" && strings.trim_space(p.text) == get(db, target).name {
-				box({px, y + LINE_H - 4, f32(strings.rune_count(p.text)) * cw, 1.5}, fade(HONEY, 0.8))
-			}
-			draw_text(p.text, {px, ty}, c)
-		}
-		end = decorate_row(i, end + cw, y, r)
+		decorate_row(i, x0 + f32(row.width + 1) * cw, y, r)
 	}
 	for p in ed.problems {
-		if p.severity == .Hint || p.node == NONE { continue }
+		if p.severity != .Error || p.node == NONE { continue }
 		e, ok := v.extents[p.node]
 		if !ok || e[1] <= e[0] || e[1] > len(v.pieces) { continue }
 		a, b := v.pieces[e[0]], v.pieces[e[1] - 1]
-		if a.line < first || a.line >= last || p.severity == .Hole { continue }
-		y := r.y + f32(a.line) * LINE_H - off
+		if a.line < first || a.line >= last { continue }
+		y := page.y + f32(a.line) * lh
 		right := b.col + strings.rune_count(b.text) if a.line == b.line else v.rows[a.line].width
-		for x := x0 + f32(a.col) * cw; x < x0 + f32(right) * cw; x += 4 { box({x, y + LINE_H - 3 + (1 if int(x / 4) % 2 == 0 else 0), 3, 1.5}, BERRY) }
+		for x := x0 + f32(a.col) * cw; x < x0 + f32(right) * cw; x += 4 { box({x, y + lh - 3 + (1 if int(x / 4) % 2 == 0 else 0), 3, 2}, RED) }
 		msg := p.message
 		if nl := strings.index_byte(msg, '\n'); nl > 0 { msg = msg[:nl] }
-		draw_text(fit(msg, r.x + r.width - (x0 + f32(v.rows[a.line].width) * cw) - 40, SMALL), {x0 + f32(v.rows[a.line].width) * cw + 18, y + 6}, fade(BERRY, 0.9), SMALL)
+		mx := x0 + f32(v.rows[a.line].width) * cw + 18
+		draw_text(fit(msg, r.x + r.width - mx - 20, SMALL), {mx, y + (lh - SMALL) / 2}, RED, SMALL)
 	}
 
-	if hovered != NONE { ed.hover = hovered }
+	if hovered != NONE {
+		ed.hover = hovered
+		if ed.pointing && ui.mouse.x > x0 - 20 { if b, _, ok := extent_rect(hovered); ok { glow(place(b, page)) } }
+	}
 	if hovering(r) && ui.active == 0 && rl.IsMouseButtonPressed(.LEFT) {
 		ed.play_focus = false
 		ui.focus = 0
@@ -605,6 +698,29 @@ code_panel :: proc(r: Rect) {
 		if hovered != NONE {
 			if command_down() && get(db, hovered).ref != NONE { select(get(db, hovered).ref) } else if hovered == ed.sel { open(.Replace) } else { select(hovered, false) }
 		}
+	}
+}
+
+// The tree drawn as what it is: a box per node, nested.
+draw_nodes :: proc(page: Vec, first, last: int) {
+	db, v := ed.db, &ed.view
+	a := f32(clamp((rl.GetTime() - ed.drawn_at) * 5, 0, 1))
+	for id, e in v.extents {
+		if e[1] <= e[0] || e[1] > len(v.pieces) || v.pieces[e[0]].line > last || v.pieces[e[1] - 1].line < first { continue }
+		b, one, _ := extent_rect(id)
+		slot, _, _ := slot_of(db, id)
+		c := fade(OCHRE, 0.8)
+		#partial switch slot.cat {
+		case .Type: c = fade(CLASS_COLORS[.Type], 0.6)
+		case .Stmt, .Decl, .Block, .Field, .Param, .Member, .Case: c = LINE
+		}
+		if one { // deeper boxes sit inside shallower ones
+			depth := 0
+			for at := id; at != NONE; at = get(db, at).parent { s, _, _ := slot_of(db, at); if s.cat != .Expr && s.cat != .Type { break }; depth += 1 }
+			d := min(f32(depth) * 1.6, 8)
+			b = {b.x + 1, b.y + d, b.width - 2, b.height - 2 * d}
+		}
+		outline({b.x + page.x, b.y + page.y, b.width, b.height}, fade(c, a * f32(c.a) / 255))
 	}
 }
 
@@ -618,7 +734,7 @@ decorate_row :: proc(i: int, x, y: f32, r: Rect) -> f32 {
 			if s, ok := ed.built.baked[p.node]; ok {
 				s := s
 				if len(s) > 400 { s = s[:400] }
-				x += draw_text(fit(fmt.tprintf("= %s", s), r.x + r.width - x - 20, SMALL), {x + 6, y + 6}, CLASS_COLORS[.Ghost], SMALL) + 12
+				x += draw_text(fit(fmt.tprintf("= %s", s), r.x + r.width - x - 20, SMALL), {x + 6, y + (ed.line_h - SMALL) / 2}, CLASS_COLORS[.Ghost], SMALL) + 12
 			}
 		}
 	}
@@ -628,7 +744,7 @@ decorate_row :: proc(i: int, x, y: f32, r: Rect) -> f32 {
 	note := find_note(db, row.node, "tweak")
 	if note == NONE { return x }
 	w := min(150, r.x + r.width - x - 30)
-	if w > 50 { tweak_slider(row.node, {x + 10, y + 3, w, LINE_H - 6}) }
+	if w > 50 { tweak_slider(row.node, {x + 10, y + (ed.line_h - 18) / 2, w, 18}, "") }
 	return x + w + 20
 }
 
@@ -639,7 +755,7 @@ number_in :: proc(db: ^DB, id: Id) -> (v: f64, ok: bool) {
 	return strconv.parse_f64(n.text)
 }
 
-tweak_slider :: proc(id: Id, r: Rect, show_value := true) {
+tweak_slider :: proc(id: Id, r: Rect, label: string) {
 	db := ed.db
 	note := find_note(db, id, "tweak")
 	value, ok := number_in(db, kid(db, id, 1))
@@ -657,8 +773,10 @@ tweak_slider :: proc(id: Id, r: Rect, show_value := true) {
 		ed.tweaking = id
 		ed.tweak = shown
 		player_poke(&ed.player, id, shown) // takes effect in the running program right away
-		if show_value { draw_text(fmt.tprintf("%v", f32(shown)), {r.x + r.width + 10, r.y + 2}, HONEY, SMALL) }
 	}
+	draw_text(label, {r.x + 7, r.y + (r.height - SMALL) / 2}, TEXT, SMALL)
+	vs := fmt.tprintf("%v", f32(shown))
+	draw_text(vs, {r.x + r.width - 7 - text_width(vs, SMALL), r.y + (r.height - SMALL) / 2}, TEXT, SMALL)
 	if released && ed.tweaking == id {
 		ed.tweaking = NONE
 		// Committing swaps the tree, so it waits until this frame is drawn.
@@ -672,19 +790,18 @@ tweak_slider :: proc(id: Id, r: Rect, show_value := true) {
 to_col :: proc(c: gfx.Color) -> Col { return Col(c) }
 
 program_panel :: proc(r: Rect) {
-	box(r, PANEL)
-	head := Rect{r.x, r.y, r.width, 30}
+	head := Rect{r.x, r.y, r.width, 38}
 	alive_ := ed.player.running
-	if button("Play" if ed.paused else "Pause", {r.x + 8, r.y + 4, 52, 22}, enabled = alive_, salt = 1) { ed.paused = !ed.paused }
-	if button("Restart", {r.x + 64, r.y + 4, 64, 22}, enabled = ed.built.ok && ed.built.playable) { restart() }
+	if button("Play" if ed.paused else "Pause", {r.x + 8, r.y + 8, 56, 22}, enabled = alive_, salt = 1) { ed.paused = !ed.paused }
+	if button("Restart", {r.x + 64, r.y + 8, 68, 22}, enabled = ed.built.ok && ed.built.playable) { restart() }
 	screen := Rect{r.x + 8, r.y + head.height, r.width - 16, r.height - head.height - 8}
 	scale := min(screen.width / 960, screen.height / 600)
 	view := Rect{math.round(screen.x + (screen.width - 960 * scale) / 2), screen.y, 960 * scale, 600 * scale}
 	if hovering(view) && rl.IsMouseButtonPressed(.LEFT) { ed.play_focus = true; ui.focus = 0 }
-	if ed.play_focus { s := "Esc returns the keyboard"; draw_text(s, {r.x + r.width - 12 - text_width(s, SMALL), r.y + 9}, HONEY, SMALL) }
+	if ed.play_focus { s := "Esc returns the keyboard"; draw_text(s, {r.x + r.width - 12 - text_width(s, SMALL), r.y + 13}, YELLOW, SMALL) }
 
 	if ed.player.shared == nil || (!alive_ && ed.player.generation == 0) {
-		box(view, BG)
+		box(view, BLACK)
 		msg := "building" if ed.job != nil else "mark a procedure with @frame to run it here"
 		draw_text(msg, {view.x + (view.width - text_width(msg, SMALL)) / 2, view.y + view.height / 2 - 8}, DIM, SMALL)
 		return
@@ -701,11 +818,11 @@ program_panel :: proc(r: Rect) {
 	push_clip(view)
 	draw_frame(player_frame(&ed.player), view, scale)
 	pop_clip()
-	if ed.play_focus { outline({view.x - 1, view.y - 1, view.width + 2, view.height + 2}, HONEY) }
+	outline({view.x - 1, view.y - 1, view.width + 2, view.height + 2}, YELLOW if ed.play_focus else LINE)
 	if ed.player.crashed {
-		box(view, fade(BG, 0.75))
+		box(view, fade(BLACK, 0.75))
 		s := "crashed"
-		draw_text(s, {view.x + (view.width - text_width(s)) / 2, view.y + view.height / 2 - 20}, BERRY)
+		draw_text(s, {view.x + (view.width - text_width(s)) / 2, view.y + view.height / 2 - 20}, RED)
 		s = "the editor and your code are fine"
 		draw_text(s, {view.x + (view.width - text_width(s, SMALL)) / 2, view.y + view.height / 2 + 4}, DIM, SMALL)
 	}
@@ -719,7 +836,9 @@ draw_frame :: proc(f: ^gfx.Frame, view: Rect, k: f32) {
 		a := at(view, k, c.p[0], c.p[1])
 		switch c.kind {
 		case .Clear:      box(view, Col{col.r, col.g, col.b, 255})
-		case .Rect:       box({a.x, a.y, c.p[2] * k, c.p[3] * k}, col, c.size * k)
+		case .Rect:
+			rr := Rect{a.x, a.y, c.p[2] * k, c.p[3] * k}
+			if c.size <= 0 { box(rr, col) } else { rl.DrawRectangleRounded(rr, min(1, 2 * c.size * k / max(min(rr.width, rr.height), 1)), 6, col) }
 		case .Rect_Lines: rl.DrawRectangleLinesEx({a.x, a.y, c.p[2] * k, c.p[3] * k}, max(c.size * k, 1), col)
 		case .Circle:     rl.DrawCircleV(a, c.size * k, col)
 		case .Ring:       rl.DrawRing(a, max(c.size - c.p[2], 0) * k, c.size * k, 0, 360, 48, col)
@@ -737,7 +856,6 @@ draw_frame :: proc(f: ^gfx.Frame, view: Rect, k: f32) {
 // Inspector
 
 inspector :: proc(r: Rect) {
-	box(r, PANEL)
 	box({r.x, r.y, r.width, 1}, LINE)
 	db := ed.db
 	push_clip(r)
@@ -755,7 +873,7 @@ inspector :: proc(r: Rect) {
 		y^ += 20
 	}
 	title := fmt.tprintf("%v", n.kind)
-	draw_text(title, {x, y}, HONEY)
+	draw_text(title, {x, y}, TEXT)
 	draw_text(fmt.tprintf("#%d", ed.sel), {x + text_width(title) + 10, y + 2}, FAINT, SMALL)
 	y += 28
 	slot, _, ok := slot_of(db, ed.sel)
@@ -771,7 +889,7 @@ inspector :: proc(r: Rect) {
 	link :: proc(x: f32, y: ^f32, w: f32, id: Id, key, value: string, c: Col) {
 		rr := Rect{x - 6, y^ - 2, w + 12, 20}
 		hover, clicked := press(uid(key, int(id) + 7), rr)
-		if hover { box(rr, RAISED, 4); if id != NONE { ed.hover = id } }
+		if hover && id != NONE { ed.hover = id }
 		kx := draw_text(key, {x, y^ + 1}, DIM, SMALL)
 		tx := max(84, kx + 10)
 		draw_text(fit(value, w - tx, SMALL), {x + tx, y^ + 1}, c, SMALL)
@@ -784,15 +902,8 @@ inspector :: proc(r: Rect) {
 	if len(tweaks) > 0 {
 		head(x, &y, "tweaks")
 		for t in tweaks {
-			name := get(db, t).name
-			value, _ := number_in(db, kid(db, t, 1))
-			if ed.tweaking == t { value = ed.tweak }
-			draw_text(fit(name, 130, SMALL), {x, y + 3}, TEXT, SMALL)
-			sw := w - 210
-			if sw > 40 { tweak_slider(t, {x + 138, y, sw, 20}, false) }
-			vs := fmt.tprintf("%v", f32(value))
-			draw_text(vs, {x + w - text_width(vs, SMALL), y + 3}, DIM, SMALL)
-			y += 24
+			tweak_slider(t, {x, y, w, 22}, get(db, t).name)
+			y += 22
 		}
 	}
 
@@ -801,7 +912,7 @@ inspector :: proc(r: Rect) {
 		for k, i in n.kids[:min(len(n.kids), 40)] {
 			s, _, _ := slot_at(db, ed.sel, i)
 			kn := get(db, k)
-			link(x, &y, w, k, s.name, "(none)" if kn.kind == .Empty else headline(db, k), FAINT if kn.kind == .Empty else HONEY if kn.kind == .Hole else TEXT)
+			link(x, &y, w, k, s.name, "(none)" if kn.kind == .Empty else headline(db, k), FAINT if kn.kind == .Empty else YELLOW if kn.kind == .Hole else TEXT)
 		}
 	}
 	target := n.ref if n.ref != NONE else ed.sel
@@ -822,16 +933,15 @@ inspector :: proc(r: Rect) {
 // Bottom panel
 
 bottom_panel :: proc(r: Rect) {
-	box(r, PANEL)
 	x := r.x + 8
 	for t in Tab {
 		label := fmt.tprint(t)
 		if t == .Problems && len(ed.problems) > 0 { label = fmt.tprintf("Problems %d", len(ed.problems)) }
 		w := text_width(label, SMALL) + 20
-		if button(label, {x, r.y + 5, w, 22}, ed.tab == t) { ed.tab = t }
-		x += w + 2
+		if button(label, {x, r.y + 8, w, 22}, ed.tab == t) { ed.tab = t }
+		x += w
 	}
-	body := Rect{r.x, r.y + 32, r.width, r.height - 32}
+	body := Rect{r.x, r.y + 38, r.width, r.height - 38}
 	push_clip(body)
 	defer pop_clip()
 	db := ed.db
@@ -841,11 +951,11 @@ bottom_panel :: proc(r: Rect) {
 		off := scroll_region(uid("problems"), body, f32(len(ed.problems)) * ROW + 8)
 		for p, i in ed.problems {
 			y := body.y + f32(i) * ROW - off
-			row := Rect{body.x + 6, y, body.width - 12, ROW}
-			hover, clicked := press(uid("problem", i), row)
-			if hover { box(row, fade(RAISED, 0.6), 4) }
-			c := BERRY if p.severity == .Error else HONEY if p.severity == .Hole else DIM
-			rl.DrawCircleV({row.x + 10, y + ROW / 2}, 3.5, c)
+			row := Rect{body.x + 8, y, body.width - 17, ROW}
+			_, clicked := press(uid("problem", i), row)
+			cell(row)
+			c := RED if p.severity == .Error else YELLOW if p.severity == .Hole else DIM
+			box({row.x + 8, y + ROW / 2 - 4, 8, 8}, c)
 			where_ := get(db, decl_of(db, p.node)).name if p.node != NONE else p.origin
 			ox := draw_text(where_, {row.x + 24, y + 5}, DIM, SMALL)
 			msg, _ := strings.replace_all(p.message, "\n", "  ", context.temp_allocator)
@@ -859,12 +969,13 @@ bottom_panel :: proc(r: Rect) {
 			h := db.history[at]
 			y := body.y + f32(i) * ROW - off
 			if y < body.y - ROW || y > body.y + body.height { continue }
-			row := Rect{body.x + 6, y, body.width - 12, ROW}
-			hover, clicked := press(uid("rev", at), row)
-			if hover { box(row, fade(RAISED, 0.6), 4) }
+			row := Rect{body.x + 8, y, body.width - 17, ROW}
+			_, clicked := press(uid("rev", at), row)
+			if at == db.cursor - 1 { box(row, BLUE) }
+			cell(row)
 			a := f32(1) if at < db.cursor else 0.4
 			draw_text(fmt.tprintf("r%d", h.seq), {row.x + 10, y + 5}, fade(FAINT, a), SMALL)
-			ax := draw_text(fit(h.author, 140, SMALL), {row.x + 58, y + 5}, fade(HONEY if h.author == ME else CLASS_COLORS[.Note], a), SMALL)
+			ax := draw_text(fit(h.author, 140, SMALL), {row.x + 58, y + 5}, fade(YELLOW if h.author == ME else AGENT, a), SMALL)
 			draw_text(fit(h.label, row.width - 270 - ax, SMALL), {row.x + 72 + ax, y + 5}, fade(TEXT, a), SMALL)
 			s := fmt.tprintf("%d node%s  %s", len(h.changes), "" if len(h.changes) == 1 else "s", ago(h.time)) if at < db.cursor else "undone"
 			draw_text(s, {row.x + row.width - 10 - text_width(s, SMALL), y + 5}, fade(FAINT, a), SMALL)
@@ -899,13 +1010,13 @@ bytes_view :: proc(r: Rect) {
 	x := r.x + 16
 	total := f32(max(len(ed.bytes), 1))
 	bar := Rect{x, r.y + 4, r.width - 32, 14}
-	colors := [4]Col{SKY, LEAF, HONEY, CLASS_COLORS[.Note]}
-	box(bar, RAISED, 3)
+	colors := [4]Col{CLASS_COLORS[.Field], LIME, OCHRE, AGENT}
+	cell(bar)
 	lx := x
 	for s, i in db.sections {
 		sx := bar.x + bar.width * f32(s.offset) / total
 		box({sx, bar.y, max(2, bar.width * f32(s.length) / total), bar.height}, fade(colors[i % 4], 0.65))
-		box({lx, r.y + 26, 8, 8}, colors[i % 4], 2)
+		box({lx, r.y + 26, 8, 8}, colors[i % 4])
 		lx += 13
 		lx += draw_text(fmt.tprintf("%s %d B", s.tag, s.length), {lx, r.y + 23}, DIM, SMALL) + 16
 	}
@@ -927,8 +1038,8 @@ bytes_view :: proc(r: Rect) {
 			b := ed.bytes[at + i]
 			on := at + i >= sp.offset && at + i < sp.offset + sp.length
 			bx := x + cw * f32(9 + i * 3)
-			if on { box({bx - cw * 0.5, y - 2, cw * 3, 17}, fade(HONEY, 0.22)) }
-			draw_text(fmt.tprintf("%02x", b), {bx, y}, HONEY if on else DIM if b != 0 else FAINT, SMALL)
+			if on { box({bx - cw * 0.5, y - 2, cw * 3, 17}, BLUE) }
+			draw_text(fmt.tprintf("%02x", b), {bx, y}, TEXT if on else DIM if b != 0 else LINE, SMALL)
 		}
 		at += per
 		y += 17
@@ -947,22 +1058,29 @@ bytes_view :: proc(r: Rect) {
 	}
 }
 
+// Everything the keyboard does is also here to be clicked, with its key.
 hint_bar :: proc(r: Rect) {
-	box(r, PANEL)
+	Cell :: struct { key, label: string, cmd: rune }
+	@(static, rodata) PLAY := []Cell{{"Esc", "back to the code", 27}}
+	@(static, rodata) TYPE := []Cell{{"⏎", "commit", 0}, {"⇥", "complete", 0}, {"↑↓", "choose", 0}, {"Esc", "cancel", 0}}
+	@(static, rodata) MOVE := []Cell{
+		{"⏎", "edit", 13}, {"Space", "actions", ' '}, {"o", "add after", 'o'}, {"r", "rename", 'r'}, {"l", "layout", 'l'}, {"/", "comment", '/'}, {"n", "note", 'n'}, {"x", "delete", 'x'},
+		{"⇥", "next hole", 9}, {"⇧↑", "widen", 'w'}, {"⇧↓", "narrow", 'e'}, {"g", "definition", 'g'}, {"u", "next use", 'u'}, {CMD + "F", "find", 'f' + 1000}, {ALT + "↑↓", "move", 0},
+	}
 	box({r.x, r.y, r.width, 1}, LINE)
-	y := r.y + 7
-	if rl.GetTime() < ed.error_until && ed.mode == .None { draw_text(fit(ed.error, r.width - 28, SMALL), {r.x + 14, y}, TEXT, SMALL); return }
-	@(static, rodata) PLAY := [][2]string{{"keyboard", "goes to the program"}, {"Esc", "back to the code"}}
-	@(static, rodata) PICK := [][2]string{{"↑↓", "choose"}, {"⏎", "apply"}, {"Esc", "cancel"}}
-	@(static, rodata) TYPE := [][2]string{{"⏎", "commit"}, {"⇥", "complete"}, {"↑↓", "choose"}, {"Esc", "cancel"}}
-	@(static, rodata) MOVE := [][2]string{{"⏎", "edit"}, {"Space", "actions"}, {"o", "add after"}, {"r", "rename"}, {"Del", "delete"}, {"⇥", "next hole"}, {"⇧↑", "widen"}, {"⇧↓", "narrow"}, {"g", "definition"}, {"u", "next use"}, {ALT + "↑↓", "move"}, {CMD + "Z", "undo"}, {CMD + "F", "find"}}
-	hints := PLAY if ed.play_focus else PICK if ed.mode == .Palette else TYPE if ed.mode != .None else MOVE
-	x := r.x + 14
-	for h in hints {
-		w := text_width(h[0], SMALL) + text_width(h[1], SMALL) + 24
-		if x + w > r.x + r.width { break }
-		x += draw_text(h[0], {x, y}, TEXT, SMALL) + 6
-		x += draw_text(h[1], {x, y}, FAINT, SMALL) + 18
+	if rl.GetTime() < ed.error_until && ed.mode == .None { draw_text(fit(ed.error, r.width - 28, SMALL), {r.x + 14, r.y + 9}, YELLOW, SMALL); return }
+	x := r.x + 8
+	for c, i in PLAY if ed.play_focus else TYPE if ed.mode != .None else MOVE {
+		w := text_width(c.key, SMALL) + text_width(c.label, SMALL) + 24
+		if x + w > r.x + r.width - 8 { break }
+		b := Rect{x, r.y + 5, w, 22}
+		clicked := false
+		if c.cmd != 0 && ed.mode == .None { _, clicked = press(uid("hint", i), b) }
+		cell(b)
+		kx := draw_text(c.key, {x + 8, r.y + 10}, YELLOW, SMALL)
+		draw_text(c.label, {x + 16 + kx, r.y + 10}, TEXT, SMALL)
+		if clicked { command(c.cmd) }
+		x += w
 	}
 }
 
@@ -1013,8 +1131,8 @@ keys :: proc() {
 		}
 		return
 	}
-	if shift && key(.UP) || rl.IsKeyPressed(.ESCAPE) { if n.parent != NONE && n.parent != db.root { select(n.parent) }; return }
-	if shift && key(.DOWN) { for k in n.kids { if get(db, k).kind != .Empty { select(k); break } }; return }
+	if shift && key(.UP) || rl.IsKeyPressed(.ESCAPE) { command('w'); return }
+	if shift && key(.DOWN) { command('e'); return }
 	if key(.UP) { step_row(-1); return }
 	if key(.DOWN) { step_row(1); return }
 	if key(.LEFT) { step_leaf(-1); return }
@@ -1031,7 +1149,21 @@ keys :: proc() {
 		complete()
 		return
 	}
+	command(c)
+}
+
+command :: proc(c: rune) {
+	db := ed.db
+	n := get(db, ed.sel)
 	switch c {
+	case 27: ed.play_focus = false
+	case 13: open(.Replace)
+	case 9: step_hole(1)
+	case 'w': if n.parent != NONE && n.parent != db.root { select(n.parent) }
+	case 'e': for k in n.kids { if get(db, k).kind != .Empty { select(k); break } }
+	case 'f' + 1000: ed.side = .Outline; ui.focus = uid("search")
+	case 'l': toggle_layout()
+	case '1' ..= '4': set_style(Style(c - '1'))
 	case ' ': open(.Palette)
 	case 'o': open(.After)
 	case 'O': open(.Before)
@@ -1046,6 +1178,17 @@ keys :: proc() {
 		if len(users) > 0 { k := ed.uses_at % len(users); if users[k] == ed.sel { k = (k + 1) % len(users) }; ed.sel = users[k]; ed.uses_at = k + 1; ed.reveal = true }
 	case 'x': do_op(Op{kind = .Delete, target = ed.sel}, "delete")
 	}
+}
+
+// Stack what is on one line, or put on one line what is stacked. Stored in the tree.
+toggle_layout :: proc() {
+	at := layout_target(ed.db, ed.sel)
+	if at == NONE { say("nothing here can be laid out differently"); return }
+	_, one, ok := extent_rect(at)
+	keep := ed.sel
+	if !ok { return }
+	do_op(Op{kind = .Set_Flag, target = ed.sel, source = "stack" if one else "flatten"}, "layout")
+	if alive(ed.db, keep) { ed.sel = keep }
 }
 
 step_row :: proc(d: int) {
@@ -1124,14 +1267,14 @@ popup_rect :: proc(w, h: f32) -> Rect {
 	v := &ed.view
 	pw := f32(560)
 	rows := min(len(ed.choices), 11)
-	ph := 62 + f32(rows) * ROW + (6 if rows > 0 else 0)
+	ph := 66 + f32(rows) * ROW + (8 if rows > 0 else 0)
 	x, y := ed.left + GUTTER, h * 0.3
 	if e, ok := v.extents[ed.sel]; ok && e[1] > e[0] && e[1] <= len(v.pieces) {
 		a, b := v.pieces[e[0]], v.pieces[e[1] - 1]
 		off := ui.scroll[uid("code")]
 		x = ed.left + 1 + GUTTER + f32(a.col) * char_width(CODE) - 8
-		y = 68 + f32((b.line if ed.mode != .Before && ed.mode != .Comment else a.line) + 1) * LINE_H - off + 4
-		if y + ph > h - 30 { y = max(72, 68 + f32(a.line) * LINE_H - off - ph - 4) }
+		y = 40 + HEAD + f32((b.line if ed.mode != .Before && ed.mode != .Comment else a.line) + 1) * ed.line_h - off + 5
+		if y + ph > h - 30 { y = max(44, 40 + HEAD + f32(a.line) * ed.line_h - off - ph - 5) }
 	}
 	return {clamp(x, 8, w - pw - 8), clamp(y, 44, max(44, h - ph - 30)), pw, ph}
 }
@@ -1140,16 +1283,21 @@ popup :: proc() {
 	r := popup_rect(f32(rl.GetScreenWidth()), f32(rl.GetScreenHeight()))
 	ui.in_modal = true
 	defer ui.in_modal = false
-	for i in 1 ..= 6 { box({r.x - f32(i) * 2, r.y + 4 - f32(i), r.width + f32(i) * 4, r.height + f32(i) * 3}, {0, 0, 0, 16}, 10) }
-	box(r, {30, 35, 40, 255}, 8)
-	outline(r, fade(HONEY, 0.5), 8)
-	draw_text(popup_title(), {r.x + 12, r.y + 8}, DIM, SMALL)
+	box(r, BLACK)
+	cell(r, EDGE)
+	cell({r.x, r.y, r.width - 24, 24}, EDGE)
+	draw_text(popup_title(), {r.x + 10, r.y + 6}, TEXT, SMALL)
+	shut := Rect{r.x + r.width - 24, r.y, 24, 24}
+	box(shut, RED)
+	cell(shut, EDGE)
+	draw_text("×", {shut.x + 8, shut.y + 4}, TEXT, CODE)
+	if _, clicked := press(uid("shut"), shut); clicked { close_popup(); return }
 	if rl.GetTime() < ed.error_until {
-		msg := fit(ed.error, r.width - 40 - text_width(popup_title(), SMALL), SMALL)
-		draw_text(msg, {r.x + r.width - 12 - text_width(msg, SMALL), r.y + 8}, BERRY, SMALL)
+		msg := fit(ed.error, r.width - 64 - text_width(popup_title(), SMALL), SMALL)
+		draw_text(msg, {r.x + r.width - 34 - text_width(msg, SMALL), r.y + 6}, RED, SMALL)
 	}
-	field := Rect{r.x + 8, r.y + 27, r.width - 16, 28}
-	box(field, BG, 5)
+	field := Rect{r.x + 8, r.y + 32, r.width - 16, 26}
+	cell(field, YELLOW)
 	field_draw(&ed.input, field, "type to filter" if ed.mode == .Palette else "", true)
 
 	key :: proc(k: rl.KeyboardKey) -> bool { return rl.IsKeyPressed(k) || rl.IsKeyPressedRepeat(k) }
@@ -1162,9 +1310,10 @@ popup :: proc() {
 	take := -1
 	for i in first ..< min(len(ed.choices), first + 11) {
 		c := ed.choices[i]
-		row := Rect{r.x + 6, r.y + 62 + f32(i - first) * ROW, r.width - 12, ROW}
+		row := Rect{r.x + 8, r.y + 66 + f32(i - first) * ROW, r.width - 16, ROW}
 		_, clicked := press(uid("choice", i), row)
-		if i == ed.choice { box(row, RAISED, 4) } else if hovering(row) { box(row, fade(RAISED, 0.5), 4) }
+		if i == ed.choice { box(row, BLUE) }
+		cell(row)
 		dw := text_width(c.detail, SMALL)
 		draw_text(fit(c.label, row.width - dw - 34), {row.x + 10, row.y + 3}, TEXT if i == ed.choice else fade(TEXT, 0.8))
 		draw_text(c.detail, {row.x + row.width - 10 - dw, row.y + 5}, DIM, SMALL)

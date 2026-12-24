@@ -15,23 +15,29 @@ Vec  :: rl.Vector2
 Rect :: rl.Rectangle
 Col  :: rl.Color
 
-BG      :: Col{19, 22, 25, 255}
-PANEL   :: Col{25, 29, 33, 255}
-RAISED  :: Col{36, 42, 47, 255}
-LINE    :: Col{45, 52, 58, 255}
-TEXT    :: Col{218, 223, 226, 255}
-DIM     :: Col{152, 163, 171, 255}
-FAINT   :: Col{113, 124, 132, 255}
-HONEY   :: Col{236, 178, 74, 255}
-LEAF    :: Col{136, 196, 124, 255}
-BERRY   :: Col{232, 112, 118, 255}
-SKY     :: Col{122, 176, 240, 255}
+// The look follows Dion's tools: a black page, square one-pixel cells packed
+// edge to edge, blue for values and choices, yellow for whatever has your
+// attention, a green caret, and an ochre line under every node.
+BLACK  :: Col{0, 0, 0, 255}
+RAISED :: Col{34, 34, 34, 255}
+LINE   :: Col{82, 82, 82, 255}
+EDGE   :: Col{168, 168, 168, 255}
+TEXT   :: Col{240, 240, 240, 255}
+DIM    :: Col{172, 172, 172, 255}
+FAINT  :: Col{128, 128, 128, 255}
+BLUE   :: Col{38, 80, 124, 255}
+YELLOW :: Col{255, 224, 64, 255}
+GREEN  :: Col{64, 240, 72, 255}
+OCHRE  :: Col{186, 140, 46, 255}
+LIME   :: Col{170, 214, 92, 255}
+RED    :: Col{240, 84, 70, 255}
+AGENT  :: Col{236, 92, 146, 255}
 
 CLASS_COLORS := [Class]Col{
-	.Punct = {142, 153, 161, 255}, .Keyword = {222, 146, 170, 255}, .Name = TEXT, .Use = {200, 208, 213, 255},
-	.Type = {112, 199, 184, 255}, .Proc = SKY, .Number = {229, 188, 122, 255}, .String = {168, 203, 130, 255},
-	.Comment = {108, 121, 130, 255}, .Note = {184, 160, 242, 255}, .Hole = {24, 22, 16, 255}, .Unknown = BERRY,
-	.Field = {214, 206, 190, 255}, .Package = {140, 170, 196, 255}, .Ghost = {104, 117, 126, 255},
+	.Punct = {140, 140, 140, 255}, .Keyword = {214, 160, 223, 255}, .Name = TEXT, .Use = {205, 214, 222, 255},
+	.Type = {92, 204, 176, 255}, .Proc = {236, 226, 160, 255}, .Number = {184, 212, 168, 255}, .String = {224, 158, 128, 255},
+	.Comment = {118, 158, 98, 255}, .Note = AGENT, .Hole = YELLOW, .Unknown = RED,
+	.Field = {156, 204, 240, 255}, .Package = {150, 170, 190, 255}, .Ghost = FAINT,
 }
 
 CODE  :: f32(15)
@@ -50,6 +56,10 @@ UI :: struct {
 	in_modal: bool,
 	cursor:   rl.MouseCursor,
 	time:     f64,
+	glow:     Rect, // the yellow outline; it glides to whatever is hot
+	glow_to:  Rect,
+	glow_a:   f32,
+	glow_on:  bool,
 }
 ui: UI
 
@@ -71,12 +81,30 @@ ui_begin :: proc() {
 	ui.hot = ui.next_hot
 	ui.next_hot = 0
 	ui.cursor = .DEFAULT
+	ui.glow_on = false
 	clear(&ui.clip)
 }
 ui_end :: proc() {
 	if rl.IsMouseButtonReleased(.LEFT) { ui.active = 0 }
 	rl.SetMouseCursor(ui.cursor)
+	k := ease(26)
+	if ui.glow_on {
+		if ui.glow_a < 0.05 { ui.glow = ui.glow_to }
+		ui.glow = rect_toward(ui.glow, ui.glow_to, k)
+	}
+	ui.glow_a += ((1 if ui.glow_on else 0) - ui.glow_a) * k
+	if ui.glow_a > 0.02 { outline(ui.glow, fade(YELLOW, ui.glow_a)) }
 	for id, g in ui.goal { ui.scroll[id] += (g - ui.scroll[id]) * min(1, rl.GetFrameTime() * 22) }
+}
+
+// Fraction of the way to go this frame. Everything that moves uses it.
+ease :: proc(rate: f32) -> f32 { return 1 - math.exp(-rate * min(rl.GetFrameTime(), 0.05)) }
+rect_toward :: proc(a, b: Rect, k: f32) -> Rect { return {a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k, a.width + (b.width - a.width) * k, a.height + (b.height - a.height) * k} }
+// Draw attention to a rectangle, as far as it is visible.
+glow :: proc(r: Rect) {
+	r := Rect{r.x, r.y, r.width + 1, r.height + 1}
+	if len(ui.clip) > 0 { r = rl.GetCollisionRec(r, ui.clip[len(ui.clip) - 1]) }
+	if r.width > 0 && r.height > 0 { ui.glow_to, ui.glow_on = r, true }
 }
 
 uid :: proc(name: string, salt: int = 0) -> u32 { return hash.fnv32a(transmute([]u8)name) ~ (u32(salt) * 2654435761) | 1 }
@@ -123,43 +151,46 @@ fit :: proc(s: string, width: f32, size := CODE) -> string {
 	return s
 }
 
-box :: proc(r: Rect, color: Col, round: f32 = 0) {
-	if round <= 0 { rl.DrawRectangleRec(r, color) } else { rl.DrawRectangleRounded(r, min(1, 2 * round / max(min(r.width, r.height), 1)), 6, color) }
-}
-outline :: proc(r: Rect, color: Col, round: f32 = 0, thick: f32 = 1) {
-	if round <= 0 { rl.DrawRectangleLinesEx(r, thick, color) } else { rl.DrawRectangleRoundedLinesEx({r.x + thick, r.y + thick, r.width - 2 * thick, r.height - 2 * thick}, min(1, 2 * round / max(min(r.width, r.height), 1)), 6, thick, color) }
+box :: proc(r: Rect, color: Col) { rl.DrawRectangleRec(r, color) }
+outline :: proc(r: Rect, color: Col) { // edges are rounded, not sizes, so neighbours meet
+	x, y := math.round(r.x), math.round(r.y)
+	rl.DrawRectangleLinesEx({x, y, math.round(r.x + r.width) - x, math.round(r.y + r.height) - y}, 1, color)
 }
 fade :: proc(c: Col, a: f32) -> Col { return {c.r, c.g, c.b, u8(f32(c.a) * clamp(a, 0, 1))} }
 
 // The heart of it: is the pointer on this rectangle, and was it clicked?
 press :: proc(id: u32, r: Rect) -> (hover, clicked: bool) {
 	hover = hovering(r) && (ui.active == 0 || ui.active == id)
-	if hover { ui.next_hot = id }
+	if hover { ui.next_hot = id; glow(r) }
 	if hover && rl.IsMouseButtonPressed(.LEFT) { ui.active = id }
 	return hover, hover && ui.active == id && rl.IsMouseButtonReleased(.LEFT)
 }
 
+// Cells overlap by one pixel, so packed ones share a border.
+cell :: proc(r: Rect, edge := LINE) {
+	x, y := math.round(r.x), math.round(r.y)
+	outline({x, y, math.round(r.x + r.width) - x + 1, math.round(r.y + r.height) - y + 1}, edge)
+}
+
 button :: proc(label: string, r: Rect, on := false, enabled := true, salt := 0) -> bool {
-	hover, clicked := press(uid(label, salt + int(r.x)), r)
-	if !enabled { hover, clicked = false, false }
-	if on { box(r, RAISED, 5) } else if hover { box(r, fade(RAISED, 0.7), 5) }
-	c := FAINT if !enabled else TEXT if on || hover else DIM
-	draw_text(label, {r.x + (r.width - text_width(label, SMALL)) / 2, r.y + (r.height - SMALL) / 2}, c, SMALL)
+	clicked := false
+	if on { box(r, BLUE) }
+	cell(r)
+	if enabled { _, clicked = press(uid(label, salt + int(r.x)), r) }
+	draw_text(label, {r.x + (r.width - text_width(label, SMALL)) / 2, r.y + (r.height - SMALL) / 2}, TEXT if enabled else FAINT, SMALL)
 	return clicked
 }
 
+// A value is a cell filled up to where it lies between its limits.
 slider :: proc(id: u32, r: Rect, value: ^f64, lo, hi: f64) -> (dragging, released: bool) {
 	hover := hovering(r) && (ui.active == 0 || ui.active == id)
 	if hover && rl.IsMouseButtonPressed(.LEFT) { ui.active = id }
-	if hover || ui.active == id { ui.cursor = .RESIZE_EW }
 	dragging = ui.active == id
+	if hover || dragging { ui.cursor = .RESIZE_EW; glow(r) }
 	if dragging { value^ = lo + (hi - lo) * f64(clamp((ui.mouse.x - r.x) / r.width, 0, 1)) }
 	released = dragging && rl.IsMouseButtonReleased(.LEFT)
-	t := f32(clamp((value^ - lo) / (hi - lo if hi != lo else 1), 0, 1))
-	track := Rect{r.x, r.y + r.height / 2 - 2, r.width, 4}
-	box(track, RAISED, 2)
-	box({track.x, track.y, track.width * t, 4}, HONEY, 2)
-	rl.DrawCircleV({r.x + r.width * t, r.y + r.height / 2}, 6 if dragging || hover else 5, HONEY)
+	box({r.x, r.y, r.width * f32(clamp((value^ - lo) / (hi - lo if hi != lo else 1), 0, 1)), r.height}, BLUE)
+	cell(r)
 	return
 }
 
@@ -170,7 +201,7 @@ splitter :: proc(name: string, r: Rect, value: ^f32, vertical: bool, sign: f32, 
 	if (hovering(grab) && ui.active == 0) || ui.active == id { ui.cursor = .RESIZE_EW if vertical else .RESIZE_NS }
 	if ui.active == id { d := rl.GetMouseDelta(); value^ += (d.x if vertical else d.y) * sign }
 	value^ = clamp(value^, lo, hi)
-	box(r, HONEY if ui.active == id else LINE)
+	box(r, YELLOW if ui.active == id else LINE)
 }
 
 // Scrolling region. Returns the y offset to subtract; call with content height.
@@ -189,7 +220,7 @@ scroll_region :: proc(id: u32, r: Rect, content: f32) -> f32 {
 		wide := Rect{bar.x - 4, r.y, 10, r.height}
 		if hovering(wide) && rl.IsMouseButtonPressed(.LEFT) { ui.active = bid }
 		if ui.active == bid { ui.goal[id] = clamp((ui.mouse.y - r.y - h / 2) / (r.height - h) * limit, 0, limit); ui.scroll[id] = ui.goal[id] }
-		box(bar, fade(DIM, 0.5 if ui.active == bid || hovering(wide) else 0.25), 2)
+		box(bar, EDGE if ui.active == bid || hovering(wide) else LINE)
 	}
 	return s
 }
@@ -199,7 +230,7 @@ scroll_to :: proc(id: u32, y, view: f32) {
 }
 
 // One line of editable text.
-Field :: struct { text: [dynamic]u8, at: int, picked: int } // the `picked` bytes before the caret are selected
+Field :: struct { text: [dynamic]u8, at: int, picked: int, caret: f32 } // the `picked` bytes before the caret are selected
 field_set :: proc(f: ^Field, s: string) { clear(&f.text); append(&f.text, s); f.at = len(f.text); f.picked = 0 }
 field_str :: proc(f: ^Field) -> string { return string(f.text[:]) }
 
@@ -259,9 +290,10 @@ field_draw :: proc(f: ^Field, r: Rect, placeholder: string, active: bool) {
 	shift := max(0, caret - r.width + 24)
 	push_clip(r)
 	y := r.y + (r.height - CODE) / 2
-	if f.picked > 0 { pw := text_width(s[f.at - f.picked:f.at]); box({r.x + 6 - shift + caret - pw, y - 3, pw + 4, CODE + 6}, fade(HONEY, 0.28), 3) }
+	if f.picked > 0 { pw := text_width(s[f.at - f.picked:f.at]); box({r.x + 6 - shift + caret - pw, y - 3, pw + 4, CODE + 6}, BLUE) }
 	if s == "" { draw_text(placeholder, {r.x + 8, y}, FAINT) } else { draw_text(s, {r.x + 8 - shift, y}, TEXT) }
-	if active && math.mod(ui.time, 1.1) < 0.65 { box({r.x + 8 - shift + caret, y - 2, 2, CODE + 4}, HONEY) }
+	f.caret += (caret - f.caret) * ease(40)
+	if active { box({r.x + 8 - shift + f.caret, y - 2, 2, CODE + 4}, GREEN) }
 	pop_clip()
 }
 

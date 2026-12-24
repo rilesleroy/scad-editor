@@ -253,12 +253,57 @@ apply :: proc(db: ^DB, op: Op) -> (focus: Id, err: string) {
 		case "reverse": f = .Reverse
 		case "by_ref": f = .By_Ref
 		case "inline": f = .Inline
+		case "stack", "flatten", "auto_layout":
+			at := layout_target(db, op.target)
+			if at == NONE { return NONE, "nothing here can be laid out differently" }
+			n := mut(db, at)
+			n.flags -= LAYOUT
+			if op.source == "stack" { n.flags += {.Stacked} }
+			if op.source == "flatten" {
+				if holds_comment(db, at) { return NONE, "a comment needs its own line" }
+				n.flags += {.Flat}
+			}
+			return op.target, ""
 		case: return NONE, "unknown flag"
 		}
 		mut(db, op.target).flags ~= {f}
 		return op.target, ""
 	}
 	return NONE, "unknown edit"
+}
+
+// The node whose layout is meant when `id` is selected: itself, the body it
+// introduces, or the closest thing around it with items to arrange.
+layout_target :: proc(db: ^DB, id: Id) -> Id {
+	for at := id; at != NONE; at = get(db, at).parent {
+		n := get(db, at)
+		#partial switch n.kind {
+		case .Call, .Compound: if len(n.kids) > 1 { return at }
+		case .Union, .Struct, .Block: if len(n.kids) > 0 { return at }
+		case .Params: if len(n.kids) > 0 && get(db, n.parent).kids[0] == at { return at } // not results
+		case .Enum: return at
+		case .Binary: return at
+		case .Const:
+			v := get(db, n.kids[1])
+			#partial switch v.kind {
+			case .Proc: return v.kids[2] if get(db, v.kids[2]).kind == .Block else NONE
+			case .Struct, .Enum, .Union, .Call, .Compound, .Binary: return v.id
+			}
+			return NONE
+		case .Proc: if get(db, n.kids[2]).kind == .Block { return n.kids[2] }
+		case .If: return n.kids[2]
+		case .For, .For_In: return n.kids[1]
+		case .For_C: return n.kids[3]
+		case .Module: return NONE
+		}
+	}
+	return NONE
+}
+holds_comment :: proc(db: ^DB, id: Id) -> bool {
+	n := get(db, id)
+	if n.kind == .Comment { return true }
+	for k in n.kids { if holds_comment(db, k) { return true } }
+	return false
 }
 
 @(private = "file")
@@ -300,7 +345,8 @@ graft :: proc(db: ^DB, old, new: Id) -> Id {
 	}
 	m := mut(db, old)
 	// Refs are rebound by name at commit, in the scope of the new position.
-	m.kind = n.kind; m.flags = n.flags; m.name = n.name; m.text = n.text; m.ref = n.ref
+	m.kind = n.kind; m.flags = n.flags | (o.flags & LAYOUT); // new content, same arrangement
+	 m.name = n.name; m.text = n.text; m.ref = n.ref
 	set_kids(db, old, match_children(db, o.kids, n.kids, len(SHAPES[n.kind].fixed)))
 	if len(n.notes) > 0 || len(o.notes) > 0 { set_notes(db, old, match_children(db, o.notes, n.notes, 0)) }
 	return old

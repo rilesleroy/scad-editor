@@ -59,7 +59,7 @@ put_str :: proc(w: ^Writer, s: string) {
 put_node :: proc(w: ^Writer, n: Node) {
 	put(w, u64(n.id)); put(w, u64(n.kind))
 	if n.kind == .Invalid { return }
-	put(w, u64(transmute(u8)n.flags)); put(w, u64(n.parent)); put(w, u64(n.ref))
+	put(w, u64(transmute(u16)n.flags)); put(w, u64(n.parent)); put(w, u64(n.ref))
 	put_str(w, n.name); put_str(w, n.text)
 	put(w, u64(len(n.kids)))
 	for k in n.kids { put(w, u64(k)) }
@@ -161,7 +161,7 @@ take_node :: proc(db: ^DB, r: ^Reader) -> Node {
 	n.kind = Kind(raw)
 	if raw > 255 || (n.kind != .Invalid && reflect.enum_string(n.kind) == "") { r.bad = true }
 	if r.bad || n.kind == .Invalid { n.id = NONE; return n }
-	n.flags = transmute(Flags)u8(take(r))
+	n.flags = transmute(Flags)u16(take(r))
 	n.parent = Id(take(r)); n.ref = Id(take(r))
 	n.name = take_str(r); n.text = take_str(r)
 	n.kids = make([]Id, take_len(r), db.alloc)

@@ -98,8 +98,11 @@ Flag :: enum u8 {
 	Inline   = 5,
 	Soa      = 6,
 	Poly     = 7, // $name: T
+	Stacked  = 8, // drawn one item per line. Layout belongs to the subtree, not to a file of text.
+	Flat     = 9, // drawn on one line
 }
-Flags :: bit_set[Flag; u8]
+Flags :: bit_set[Flag; u16]
+LAYOUT :: Flags{.Stacked, .Flat} // what the program looks like, never what it means
 
 // A Node is plain data. `kids` and `notes` are never mutated in place; edits
 // allocate a new slice, so a shallow copy of a Node is a valid snapshot of it.

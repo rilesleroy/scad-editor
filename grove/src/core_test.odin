@@ -289,3 +289,59 @@ lowering_removes_extensions :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(l.main, "kind = .Rock, base = Base{scale = 1}, hp = 100}"))
 	testing.expect(t, !strings.contains(l.main, "@tweak"))
 }
+
+// Layout is stored in the tree but means nothing: every arrangement must read
+// back as the same program and compile to the same bytes.
+@(test)
+layout_never_changes_meaning :: proc(t: ^testing.T) {
+	db := sample(t)
+	defer db_destroy(db)
+	hash_before, lowered := content_hash(db), lowered_text(db)
+	want := plain_text(db)
+	ids := make([dynamic]Id, context.temp_allocator)
+	collect(db, db.root, &ids)
+	tried := 0
+	for source in ([]string{"stack", "flatten"}) {
+		for id in ids {
+			if layout_target(db, id) != id { continue }
+			begin(db, "test", "layout")
+			_, err := apply(db, Op{kind = .Set_Flag, target = id, source = source})
+			if err != "" { rollback(db); continue }
+			commit(db)
+			tried += 1
+			testing.expect_value(t, content_hash(db), hash_before)
+		}
+		testing.expect_value(t, lowered_text(db), lowered)
+		again := db_new_module()
+		defer db_destroy(again)
+		begin(again, "test", "reparse")
+		_, err := define(again, source_of(db, db.root))
+		testing.expectf(t, err == "", "%s layout does not parse: %s\n%s", source, err, source_of(db, db.root))
+		commit(again)
+		testing.expect_value(t, plain_text(again), want)
+	}
+	testing.expectf(t, tried > 40, "only %d layouts tried", tried)
+
+	// Each style shows every node that the first one shows.
+	base := view_make(db, false, context.temp_allocator)
+	print_module(&base)
+	for style in Style {
+		v := view_make(db, false, context.temp_allocator)
+		v.style = style
+		print_module(&v)
+		for id in base.extents { _, ok := v.extents[id]; testing.expectf(t, ok, "%v hides #%d %v", style, id, get(db, id).kind) }
+	}
+}
+@(private = "file")
+plain_text :: proc(db: ^DB) -> string {
+	v := view_make(db, false, context.temp_allocator)
+	v.plain = true
+	print_module(&v)
+	return view_text(&v, context.temp_allocator)
+}
+@(private = "file")
+lowered_text :: proc(db: ^DB) -> string {
+	v := view_make(db, true, context.temp_allocator)
+	print_module(&v)
+	return view_text(&v, context.temp_allocator)
+}

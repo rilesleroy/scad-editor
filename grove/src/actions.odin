@@ -134,6 +134,12 @@ legal_actions :: proc(db: ^DB, id: Id, with_input := false) -> []Action {
 
 	if with_input {
 		if shape.named && n.kind != .Note { act(&out, "rename", "rename…", Op{kind = .Rename, target = id}, true) }
+		if at := layout_target(db, id); at != NONE {
+			f := get(db, at).flags
+			if .Stacked not_in f { act(&out, "layout", "one item per line", Op{kind = .Set_Flag, target = id, source = "stack"}) }
+			if .Flat not_in f && !holds_comment(db, at) { act(&out, "layout", "on one line", Op{kind = .Set_Flag, target = id, source = "flatten"}) }
+			if f & LAYOUT != {} { act(&out, "layout", "automatic", Op{kind = .Set_Flag, target = id, source = "auto_layout"}) }
+		}
 		if n.kind == .Const || n.kind == .Var || n.kind == .Field { act(&out, "note", "add note…", Op{kind = .Set_Note, target = id}, true) }
 	}
 	return out[:]

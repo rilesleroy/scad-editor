@@ -24,10 +24,17 @@ Row :: struct {
 	node:   Id, // the statement, declaration or field that starts here
 	width:  int,
 }
+// The same tree in different clothes. Only .Odin is ever parsed or compiled;
+// the others exist for the reader.
+Style :: enum { Odin, Bare, C, Nodes }
+
 View :: struct {
 	db:      ^DB,
 	lower:   bool,
 	flat:    bool,
+	plain:   bool, // ignore layout stored in the tree
+	style:   Style,
+	hints:   bool, // write the wanted type next to each hole
 	baked:   map[Id]string, // #run results: node -> Odin literal
 	running: Id, // evaluating this #run: print its expression, not its result
 	tweaks:  bool, // lower @tweak constants to variables
@@ -107,6 +114,43 @@ width_of :: proc(v: ^View, ids: []Id) -> int {
 	t.baked = v.baked
 	for id in ids { print_node(&t, id); if t.col > 400 { return 400 } }
 	return t.col
+}
+
+@(private = "file")
+stacked :: proc(v: ^View, id: Id) -> bool { return .Stacked in get(v.db, id).flags && !v.flat && !v.lower && !v.plain }
+@(private = "file")
+flattened :: proc(v: ^View, id: Id) -> bool { return .Flat in get(v.db, id).flags && !v.lower && !v.plain && !holds_comment(v.db, id) }
+
+// Braces, or in the bare style only the indentation. `flat` is restored by close.
+@(private = "file")
+open_body :: proc(v: ^View, id: Id) -> (was_flat: bool) {
+	was_flat = v.flat
+	if flattened(v, id) { v.flat = true }
+	if v.style != .Bare || v.flat { put(v, "{", .Punct, id) }
+	return
+}
+@(private = "file")
+close_body :: proc(v: ^View, id: Id, was_flat: bool) {
+	if v.style != .Bare || v.flat { br(v, NONE); put(v, "}", .Punct, id) }
+	v.flat = was_flat
+}
+@(private = "file")
+c_paren :: proc(v: ^View, id: Id, s: string) { if v.style == .C { put(v, s, .Punct, id) } }
+@(private = "file")
+hole :: proc(v: ^View, id: Id) {
+	put(v, "???", .Hole, id)
+	if v.hints {
+		if t := type_label(v.db, expected_type(v.db, id)); t != "" { put(v, strings.concatenate({" ", t}, v.pieces.allocator), .Ghost, id) }
+	}
+}
+@(private = "file")
+wants_semicolon :: proc(db: ^DB, id: Id) -> bool {
+	n := get(db, id)
+	#partial switch n.kind {
+	case .Comment, .Import, .Hole, .Block, .If, .When, .For, .For_C, .For_In, .Switch, .Type_Switch, .Defer: return false
+	case .Const: return get(db, n.kids[1]).kind != .Proc
+	}
+	return true
 }
 
 // ---------------------------------------------------------------------------
@@ -191,7 +235,8 @@ print_list :: proc(v: ^View, ids: []Id, sep := ", ") {
 @(private = "file")
 print_wrapped :: proc(v: ^View, owner: Id, ids: []Id, open, close: string) {
 	put(v, open, .Punct, owner)
-	if v.flat || len(ids) < 2 || v.col + width_of(v, ids) + 2 * len(ids) <= WRAP {
+	tall := stacked(v, owner) && len(ids) > 0
+	if !tall && (v.flat || flattened(v, owner) || len(ids) < 2 || v.col + width_of(v, ids) + 2 * len(ids) <= WRAP) {
 		print_list(v, ids)
 	} else {
 		v.indent += 1
@@ -230,6 +275,7 @@ print_module :: proc(v: ^View) {
 			v.col = 0
 		} else { new_row(v, k) }
 		print_stmt(v, k)
+		if v.style == .C && wants_semicolon(v.db, k) { put(v, ";", .Punct, k) }
 		prev = kind
 	}
 }
@@ -237,11 +283,10 @@ print_module :: proc(v: ^View) {
 print_block :: proc(v: ^View, id: Id) {
 	start := len(v.pieces)
 	n := get(v.db, id)
-	put(v, "{", .Punct, id)
-	if len(n.kids) == 0 { put(v, "}", .Punct, id); v.extents[id] = {start, len(v.pieces)}; return }
+	if len(n.kids) == 0 { put(v, "{", .Punct, id); put(v, "}", .Punct, id); v.extents[id] = {start, len(v.pieces)}; return }
+	was := open_body(v, id)
 	print_body(v, n.kids)
-	br(v, NONE)
-	put(v, "}", .Punct, id)
+	close_body(v, id, was)
 	v.extents[id] = {start, len(v.pieces)}
 }
 @(private = "file")
@@ -251,6 +296,7 @@ print_body :: proc(v: ^View, stmts: []Id) {
 		if v.flat && i > 0 { put(v, ";", .Punct, NONE) }
 		br(v, s)
 		print_stmt(v, s)
+		if v.style == .C && !v.flat && wants_semicolon(v.db, s) { put(v, ";", .Punct, s) }
 	}
 	v.indent -= 1
 }
@@ -267,7 +313,7 @@ print_stmt :: proc(v: ^View, id: Id) {
 	#partial switch n.kind {
 	case .Hole:
 		// A missing statement does nothing, so the program still runs around it.
-		if !v.lower { put(v, "???", .Hole, id) }
+		if !v.lower { hole(v, id) }
 	case .Comment:
 		if !v.lower { put(v, "//" if n.text == "" else "// ", .Comment, id); put(v, n.text, .Comment, id) }
 	case .Import:
@@ -277,6 +323,7 @@ print_stmt :: proc(v: ^View, id: Id) {
 	case .Const:
 		print_notes(v, id)
 		if v.lower && lower_const(v, id) { return }
+		if v.style == .C { c_const(v, id); return }
 		put(v, n.name, name_class(db, id) if name_class(db, id) != .Use else .Name, id)
 		put(v, " :", .Punct, id)
 		if get(db, k[0]).kind != .Empty { put(v, " ", .Punct, id); print_expr(v, k[0], 0); put(v, " ", .Punct, id) }
@@ -284,8 +331,9 @@ print_stmt :: proc(v: ^View, id: Id) {
 		print_expr(v, k[1], 0)
 	case .Var:
 		print_notes(v, id)
-		put(v, n.name, .Name, id)
 		typed := get(db, k[0]).kind != .Empty
+		if v.style == .C { c_named(v, id, n.name, .Name, k[0], k[1]); return }
+		put(v, n.name, .Name, id)
 		if typed { put(v, ": ", .Punct, id); print_expr(v, k[0], 0) }
 		if get(db, k[1]).kind != .Empty {
 			put(v, " = " if typed else " := ", .Punct, id)
@@ -309,50 +357,60 @@ print_stmt :: proc(v: ^View, id: Id) {
 	case .If, .When:
 		put(v, "if " if n.kind == .If else "when ", .Keyword, id)
 		o := 1 if n.kind == .If else 0
+		c_paren(v, id, "(")
 		if n.kind == .If && get(db, k[0]).kind != .Empty { simple(v, k[0]); put(v, "; ", .Punct, id) }
 		print_expr(v, k[o], 0)
+		c_paren(v, id, ")")
 		put(v, " ", .Punct, id)
-		print_block_or_hole(v, k[o + 1])
+		print_block(v, k[o + 1])
 		if e := get(db, k[o + 2]); e.kind != .Empty {
-			put(v, " else ", .Keyword, id)
+			if v.style == .Bare && !v.flat && !flattened(v, k[o + 1]) { new_row(v, NONE); put(v, "else ", .Keyword, id) } else { put(v, " else ", .Keyword, id) }
 			print_stmt(v, k[o + 2])
 		}
 	case .For:
-		put(v, "for ", .Keyword, id)
-		if get(db, k[0]).kind != .Empty { print_expr(v, k[0], 0); put(v, " ", .Punct, id) }
-		print_block_or_hole(v, k[1])
+		bare := get(db, k[0]).kind == .Empty
+		put(v, "for " if v.style != .C else "for (;;) " if bare else "while (", .Keyword, id)
+		if !bare { print_expr(v, k[0], 0); c_paren(v, id, ")"); put(v, " ", .Punct, id) }
+		print_block(v, k[1])
 	case .For_C:
 		put(v, "for ", .Keyword, id)
+		c_paren(v, id, "(")
 		if get(db, k[0]).kind != .Empty { simple(v, k[0]) }
 		put(v, "; ", .Punct, id)
 		if get(db, k[1]).kind != .Empty { print_expr(v, k[1], 0) }
 		put(v, "; ", .Punct, id)
-		if get(db, k[2]).kind != .Empty { simple(v, k[2]); put(v, " ", .Punct, id) }
-		print_block_or_hole(v, k[3])
+		if get(db, k[2]).kind != .Empty { simple(v, k[2]); if v.style != .C { put(v, " ", .Punct, id) } }
+		c_paren(v, id, ") ")
+		print_block(v, k[3])
 	case .For_In:
 		if .Reverse in n.flags { put(v, "#reverse ", .Keyword, id) }
 		put(v, "for ", .Keyword, id)
-		if .Implicit in n.flags && !v.lower {
+		c_paren(v, id, "(")
+		if .Implicit in n.flags && !v.lower && v.style != .C {
 			if .By_Ref in get(db, k[2]).flags { put(v, "&", .Punct, id) }
 		} else {
 			print_binding(v, k[2])
 			if get(db, k[3]).kind != .Empty { put(v, ", ", .Punct, id); print_binding(v, k[3]) }
-			put(v, " in ", .Keyword, id)
+			put(v, " in " if v.style != .C else " : ", .Keyword, id)
 		}
 		print_expr(v, k[0], 0)
+		c_paren(v, id, ")")
 		put(v, " ", .Punct, id)
-		print_block_or_hole(v, k[1])
+		print_block(v, k[1])
 	case .Switch, .Type_Switch:
 		if .Partial in n.flags { put(v, "#partial ", .Keyword, id) }
 		put(v, "switch ", .Keyword, id)
+		c_paren(v, id, "(")
 		if n.kind == .Type_Switch {
 			print_binding(v, k[0]); put(v, " in ", .Keyword, id); print_expr(v, k[1], 0); put(v, " ", .Punct, id)
 		} else {
 			if get(db, k[0]).kind != .Empty { simple(v, k[0]); put(v, "; ", .Punct, id) }
-			if get(db, k[1]).kind != .Empty { print_expr(v, k[1], 0); put(v, " ", .Punct, id) }
+			if get(db, k[1]).kind != .Empty { print_expr(v, k[1], 0); if v.style != .C { put(v, " ", .Punct, id) } }
 		}
-		put(v, "{", .Punct, id)
-		for c in k[2:] {
+		c_paren(v, id, ") ")
+		was := open_body(v, id)
+		for c, i in k[2:] {
+			if v.flat && i > 0 { put(v, ";", .Punct, id) }
 			br(v, c)
 			cs := len(v.pieces)
 			cn := get(db, c)
@@ -366,8 +424,7 @@ print_stmt :: proc(v: ^View, id: Id) {
 			}
 			v.extents[c] = {cs, len(v.pieces)}
 		}
-		br(v, NONE)
-		put(v, "}", .Punct, id)
+		close_body(v, id, was)
 	case .Return:
 		put(v, "return", .Keyword, id)
 		if len(k) > 0 { put(v, " ", .Punct, id); print_list(v, k) }
@@ -381,13 +438,10 @@ print_stmt :: proc(v: ^View, id: Id) {
 	}
 }
 @(private = "file")
-print_block_or_hole :: proc(v: ^View, id: Id) { print_block(v, id) }
-
-@(private = "file")
 print_binding :: proc(v: ^View, id: Id) {
 	n := get(v.db, id)
 	start := len(v.pieces)
-	if n.kind == .Hole { put(v, "???", .Hole, id) } else {
+	if n.kind == .Hole { hole(v, id) } else {
 		if .By_Ref in n.flags { put(v, "&", .Punct, id) }
 		put(v, n.name, .Name, id)
 	}
@@ -400,9 +454,10 @@ print_params :: proc(v: ^View, id: Id) {
 	n := get(db, id)
 	start := len(v.pieces)
 	defer v.extents[id] = {start, len(v.pieces)}
-	if n.kind == .Hole { put(v, "???", .Hole, id); return }
+	if n.kind == .Hole { hole(v, id); return }
 	if n.kind == .Param {
 		if .Using in n.flags { put(v, "using ", .Keyword, id) }
+		if v.style == .C { c_named(v, id, n.name, .Name, n.kids[0], n.kids[1]); return }
 		if .Poly in n.flags { put(v, "$", .Punct, id) }
 		put(v, n.name, .Name, id)
 		typed, valued := get(db, n.kids[0]).kind != .Empty, get(db, n.kids[1]).kind != .Empty
@@ -410,10 +465,62 @@ print_params :: proc(v: ^View, id: Id) {
 		if valued { put(v, " = " if typed else " := ", .Punct, id); print_expr(v, n.kids[1], 0) }
 		return
 	}
+	if stacked(v, id) && len(n.kids) > 0 {
+		v.indent += 1
+		for k in n.kids { br(v, k); print_params(v, k); put(v, ",", .Punct, id) }
+		v.indent -= 1
+		br(v, NONE)
+		return
+	}
 	for k, i in n.kids {
 		if i > 0 { put(v, ", ", .Punct, id) }
 		print_params(v, k)
 	}
+}
+
+// C puts the type first. The tree does not care which comes first.
+@(private = "file")
+c_named :: proc(v: ^View, id: Id, name: string, class: Class, type, value: Id) {
+	if get(v.db, type).kind != .Empty { print_expr(v, type, 0) } else { put(v, "auto", .Keyword, id) }
+	if name != "" { put(v, " ", .Punct, id); put(v, name, class, id) }
+	if get(v.db, value).kind != .Empty { put(v, " = ", .Punct, id); print_expr(v, value, 0) }
+}
+@(private = "file")
+c_const :: proc(v: ^View, id: Id) {
+	db := v.db
+	n := get(db, id)
+	value := get(db, n.kids[1])
+	#partial switch value.kind {
+	case .Proc:
+		results := get(db, value.kids[1])
+		start := len(v.pieces)
+		if len(results.kids) == 0 { put(v, "void", .Type, id) } else if len(results.kids) == 1 { print_params(v, results.id) } else { put(v, "(", .Punct, id); print_params(v, results.id); put(v, ")", .Punct, id) }
+		put(v, " ", .Punct, id)
+		put(v, n.name, .Proc, id)
+		put(v, "(", .Punct, value.id); print_params(v, value.kids[0]); put(v, ")", .Punct, value.id)
+		if get(db, value.kids[2]).kind == .Block { put(v, " ", .Punct, value.id); print_block(v, value.kids[2]) }
+		v.extents[value.id] = {start, len(v.pieces)}
+	case .Struct, .Enum:
+		start := len(v.pieces)
+		put(v, "struct " if value.kind == .Struct else "enum ", .Keyword, value.id)
+		put(v, n.name, .Type, id)
+		if value.kind == .Enum && get(db, value.kids[0]).kind != .Empty { put(v, " : ", .Punct, id); print_expr(v, value.kids[0], 0) }
+		put(v, " ", .Punct, id)
+		print_items(v, value.id, value.kids if value.kind == .Struct else value.kids[1:])
+		v.extents[value.id] = {start, len(v.pieces)}
+	case:
+		put(v, "const ", .Keyword, id)
+		c_named(v, id, n.name, .Name, n.kids[0], n.kids[1])
+	}
+}
+@(private = "file")
+print_items :: proc(v: ^View, id: Id, items: []Id) {
+	if len(items) == 0 { put(v, "{", .Punct, id); put(v, "}", .Punct, id); return }
+	was := open_body(v, id)
+	v.indent += 1
+	for f in items { br(v, f); print_field(v, f) }
+	v.indent -= 1
+	close_body(v, id, was)
 }
 
 @(private = "file")
@@ -423,11 +530,16 @@ print_field :: proc(v: ^View, id: Id) {
 	start := len(v.pieces)
 	defer v.extents[id] = {start, len(v.pieces)}
 	#partial switch n.kind {
-	case .Hole:    if !v.lower { put(v, "???", .Hole, id) }; return
+	case .Hole:    if !v.lower { hole(v, id) }; return
 	case .Comment: print_stmt(v, id); return
 	}
 	print_notes(v, id)
 	if .Using in n.flags { put(v, "using ", .Keyword, id) }
+	if v.style == .C && n.kind == .Field {
+		c_named(v, id, n.name, .Field, n.kids[0], n.kids[1])
+		put(v, ";", .Punct, id)
+		return
+	}
 	put(v, n.name, .Field, id)
 	if n.kind == .Field {
 		put(v, ": ", .Punct, id)
@@ -463,7 +575,7 @@ print_expr :: proc(v: ^View, id: Id, min_prec: int) {
 	defer if parens { put(v, ")", .Punct, id) }
 
 	#partial switch n.kind {
-	case .Hole:  put(v, "???", .Hole, id)
+	case .Hole:  hole(v, id)
 	case .Empty:
 	case .Ident:
 		c: Class = .Unknown
@@ -479,6 +591,14 @@ print_expr :: proc(v: ^View, id: Id, min_prec: int) {
 	case .Binary:
 		p := prec_of(n)
 		print_expr(v, k[0], p)
+		if stacked(v, id) { // break after the operator, where Odin allows it
+			put(v, " ", .Punct, id); put(v, n.text, .Punct, id)
+			v.indent += 1
+			br(v, k[1])
+			print_expr(v, k[1], p + 1)
+			v.indent -= 1
+			return
+		}
 		if p == 2 { put(v, n.text, .Punct, id) } else {
 			put(v, " ", .Punct, id); put(v, n.text, .Punct, id); put(v, " ", .Punct, id)
 		}
@@ -512,7 +632,10 @@ print_expr :: proc(v: ^View, id: Id, min_prec: int) {
 		put(v, get(db, n.ref).name if n.ref != NONE else n.text, class, id)
 	case .Enum_Lit:
 		put(v, ".", .Punct, id); put(v, get(db, n.ref).name if n.ref != NONE else n.text, .Field, id)
-	case .Deref: print_expr(v, k[0], 10); put(v, "^", .Punct, id)
+	case .Deref:
+		if v.style == .C { put(v, "*", .Punct, id) }
+		print_expr(v, k[0], 10)
+		if v.style != .C { put(v, "^", .Punct, id) }
 	case .Assert:
 		print_expr(v, k[0], 10)
 		put(v, ".", .Punct, id)
@@ -528,6 +651,7 @@ print_expr :: proc(v: ^View, id: Id, min_prec: int) {
 		print_expr(v, k[0], 10)
 		print_wrapped(v, id, k[1:], "{", "}")
 	case .Ternary:
+		if v.style == .C { print_expr(v, k[0], 2); put(v, " ? ", .Punct, id); print_expr(v, k[1], 2); put(v, " : ", .Punct, id); print_expr(v, k[2], 1); return }
 		print_expr(v, k[1], 2); put(v, " if ", .Keyword, id); print_expr(v, k[0], 2); put(v, " else ", .Keyword, id); print_expr(v, k[2], 1)
 	case .Or_Else:
 		print_expr(v, k[0], 1); put(v, " or_else ", .Keyword, id); print_expr(v, k[1], 2)
@@ -569,27 +693,24 @@ print_expr :: proc(v: ^View, id: Id, min_prec: int) {
 			if get(db, k[0]).kind != .Empty { print_expr(v, k[0], 0); put(v, " ", .Punct, id) }
 			items = k[1:]
 		}
-		put(v, "{", .Punct, id)
-		if len(items) > 0 {
-			v.indent += 1
-			for f in items { br(v, f); print_field(v, f) }
-			v.indent -= 1
-			br(v, NONE)
-		}
-		put(v, "}", .Punct, id)
+		print_items(v, id, items)
 	case .Union:
 		put(v, "union ", .Keyword, id)
 		print_wrapped(v, id, k, "{", "}")
-	case .Pointer:       put(v, "^", .Punct, id); print_expr(v, k[0], 0)
+	case .Pointer:
+		if v.style != .C { put(v, "^", .Punct, id) }
+		print_expr(v, k[0], 0)
+		if v.style == .C { put(v, "*", .Punct, id) }
 	case .Multi_Pointer: put(v, "[^]", .Punct, id); print_expr(v, k[0], 0)
 	case .Slice_Type, .Dyn_Array, .Array:
 		if .Soa in n.flags { put(v, "#soa", .Keyword, id) }
+		if v.style == .C { print_expr(v, k[len(k) - 1], 0) }
 		#partial switch n.kind {
 		case .Slice_Type: put(v, "[]", .Punct, id)
 		case .Dyn_Array:  put(v, "[dynamic]", .Punct, id)
 		case .Array:      put(v, "[", .Punct, id); print_expr(v, k[0], 0); put(v, "]", .Punct, id)
 		}
-		print_expr(v, k[len(k) - 1], 0)
+		if v.style != .C { print_expr(v, k[len(k) - 1], 0) }
 	case .Map: put(v, "map", .Keyword, id); put(v, "[", .Punct, id); print_expr(v, k[0], 0); put(v, "]", .Punct, id); print_expr(v, k[1], 0)
 	case .Distinct: put(v, "distinct ", .Keyword, id); print_expr(v, k[0], 0)
 	case .Bit_Set:
