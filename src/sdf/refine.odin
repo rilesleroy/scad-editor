@@ -3,6 +3,7 @@ package sdf
 import "base:intrinsics"
 import "core:math"
 import "core:simd"
+import "core:sync"
 import "z:core"
 
 REFINE_LEVELS :: 3
@@ -11,6 +12,13 @@ REFINE_SHARE :: 2000
 PARALLEL :: f32(-0.98)
 SIZABLE :: f32(0.02)
 WALL_BATCH :: CHUNK * W / 2
+SWELL :: f32(0.9)
+SCRAP_THICKNESS :: 0.25
+SCRAP_SHARE :: 8
+SCRAP_TRIANGLES :: 256
+SETTLE_GROUP :: 512
+SETTLE_STEPS :: 6
+SWELL_TRIES :: 3
 
 @(private)
 Thin_Count :: [REFINE_LEVELS + 1]u32
@@ -178,9 +186,18 @@ too_thin :: proc "contextless" (m: ^Mesher) -> bool {
 }
 
 @(private)
+triangle_limit :: #force_inline proc "contextless" (m: ^Mesher) -> int {
+	return m.settings.max_triangles if m.settings.max_triangles > 0 else REFINE_TRIANGLES
+}
+
+@(private)
+overflow_limit :: #force_inline proc "contextless" (m: ^Mesher) -> int {
+	return 2 * triangle_limit(m) if m.depth > 0 else max(int)
+}
+
+@(private)
 may_refine :: proc "contextless" (m: ^Mesher, levels: int) -> bool {
-	most := m.settings.max_triangles if m.settings.max_triangles > 0 else REFINE_TRIANGLES
-	return m.depth + levels <= REFINE_LEVELS && m.stats.triangles << uint(2 * levels) <= most && cell_fits(&m.bounds, m.grid.cell / f32(int(1) << uint(levels)), &m.settings)
+	return m.depth + levels <= REFINE_LEVELS && m.stats.triangles << uint(2 * levels) <= triangle_limit(m) && cell_fits(&m.bounds, m.grid.cell / f32(int(1) << uint(levels)), &m.settings)
 }
 
 @(private)
@@ -232,4 +249,105 @@ refine_end :: proc(m: ^Mesher) {
 	m.stats.bricks_built += built
 	m.stats.bricks_stitched += stitched
 	m.stats.refined += 1
+}
+
+@(private)
+missing_walls :: proc(m: ^Mesher) -> bool {
+	if m.depth > 0 || len(m.program.code) < 2 {
+		return false
+	}
+	if m.stats.triangles == 0 {
+		return true
+	}
+	if m.settings.no_refine || (m.stats.thin * SCRAP_SHARE <= m.stats.vertices && m.stats.triangles > SCRAP_TRIANGLES) {
+		return false
+	}
+	solid := mass_props(&m.result, 1)
+	return solid.volume < solid.area * f64(m.grid.cell) * SCRAP_THICKNESS
+}
+
+@(private)
+swell_begin :: proc(m: ^Mesher) {
+	cell := m.grid.cell * f32(int(1) << uint(m.swells))
+	m.swells += 1
+	grow := cell * SWELL
+	b := &m.builder
+	resize(&b.code, len(m.program.code))
+	emit(b, .Offset, u32(len(b.code) - 1), 0, add_block(b, {}, .Offset, grow))
+	m.program = builder_program(b)
+	refine_begin(m, 0)
+	f := m.finer
+	f.depth = REFINE_LEVELS
+	f.settings.no_refine = true
+	f.bounds = {m.bounds.min - grow, m.bounds.max + grow}
+	begin_grid(f, cell)
+	m.program.code = m.program.code[:len(m.program.code) - 1]
+}
+
+@(private)
+settle_item :: proc(data: rawptr, worker, item: int) {
+	m := (^Mesher)(data)
+	context.allocator = locked_allocator(&m.locked)
+	w := m.workers[worker]
+	code, constants := m.program.code, raw_data(m.program.constants)
+	store := ensure(&w.store, len(code) * GRADIENT_STRIDE)
+	vertices := m.finer.result.vertices[:]
+	last := min((item + 1) * SETTLE_GROUP, len(vertices))
+	near, depth := m.grid.cell * 0.01, m.grid.cell * 1e-3
+	settled, solid := 0, 0
+	for from := item * SETTLE_GROUP; from < last; from += W {
+		count := min(W, last - from)
+		p: [3][W]f32
+		for i in 0 ..< W {
+			v := &vertices[from + min(i, count - 1)]
+			p[0][i], p[1][i], p[2][i] = v.pos.x, v.pos.y, v.pos.z
+		}
+		x, y, z := transmute(V)p[0], transmute(V)p[1], transmute(V)p[2]
+		off: V
+		for step in 0 ..= SETTLE_STEPS {
+			g := gradient_kernel(code, constants, {&x, &y, &z}, store, 1)
+			off = g.d[0]
+			if step == SETTLE_STEPS {
+				break
+			}
+			gx, gy, gz := g.x[0], g.y[0], g.z[0]
+			back := off / simd.max(gx * gx + gy * gy + gz * gz, V(1e-6))
+			x, y, z = x - gx * back, y - gy * back, z - gz * back
+		}
+		p[0], p[1], p[2] = transmute([W]f32)x, transmute([W]f32)y, transmute([W]f32)z
+		inner: [3][W]f32
+		for i in 0 ..< W {
+			n := vertices[from + min(i, count - 1)].normal
+			inner[0][i], inner[1][i], inner[2][i] = p[0][i] - n.x * depth, p[1][i] - n.y * depth, p[2][i] - n.z * depth
+		}
+		x, y, z = transmute(V)inner[0], transmute(V)inner[1], transmute(V)inner[2]
+		below := transmute([W]f32)gradient_kernel(code, constants, {&x, &y, &z}, store, 1).d[0]
+		off_by := transmute([W]f32)off
+		for i in 0 ..< count {
+			vertices[from + i].pos = {p[0][i], p[1][i], p[2][i]}
+			settled += 1 if abs(off_by[i]) <= near else 0
+			solid += 1 if below[i] < 0 else 0
+		}
+	}
+	sync.atomic_add(&m.settled, settled)
+	sync.atomic_add(&m.solid, solid)
+}
+
+@(private)
+swell_end :: proc(m: ^Mesher) {
+	f := m.finer
+	count := len(f.result.vertices)
+	if count == 0 || m.settled * 100 < count * 99 || m.solid * 4 < count {
+		return
+	}
+	thin := m.stats.thin
+	refine_end(m)
+	m.stats.refined -= 1
+	m.stats.thin = thin
+	m.stats.capped = true
+	m.stats.sheet = true
+	m.result.bounds = core.EMPTY_AABB
+	for v in m.result.vertices {
+		core.aabb_add(&m.result.bounds, v.pos)
+	}
 }

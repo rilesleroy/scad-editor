@@ -1,5 +1,6 @@
 package test_sdf
 
+import "core:math"
 import "core:testing"
 import "core:time"
 import "z:core"
@@ -136,11 +137,7 @@ hopeless_walls_are_not_refined :: proc(t: ^testing.T) {
 		k := kit_make({30, 30, 30})
 		defer kit_free(&k)
 		q := placed(&k, random_rigid(3) if round > 0 else UNIT)
-		if round % 2 == 0 {
-			shape(&k, .Wedge, q, 1, 20, 18, 1)
-		} else {
-			shape(&k, .Box, q, 1, 20, 18, 0.02, 0)
-		}
+		shape(&k, .Wedge, q, 1, 20, 18, 1)
 		m: sdf.Mesher
 		sdf.mesher_init(&m)
 		defer sdf.mesher_free(&m)
@@ -182,14 +179,14 @@ steps_keep_to_their_budget_while_refining :: proc(t: ^testing.T) {
 	q := placed(&k, random_rigid(3))
 	join(&k, .Subtract, shape(&k, .Box, q, 1, 14, 12, 10, 0), shape(&k, .Box, q, 1, 13.85, 11.85, 9.85, 0))
 	tape := kit_tape(&k)
-	whole := sdf.mesh_now(&tape, {cell = 1, threads = 1})
+	whole := sdf.mesh_now(&tape, {cell = 1, threads = 1, max_triangles = 4_000_000})
 	defer core.mesh_destroy(&whole)
 	best := max(f64)
 	for _ in 0 ..< 4 {
 		m: sdf.Mesher
 		sdf.mesher_init(&m)
 		defer sdf.mesher_free(&m)
-		sdf.mesh_begin(&m, &tape, {cell = 1, threads = 1})
+		sdf.mesh_begin(&m, &tape, {cell = 1, threads = 1, max_triangles = 4_000_000})
 		steps, inside := 0, 0
 		worst, total := 0.0, 0.0
 		for done := false; !done; {
@@ -209,4 +206,117 @@ steps_keep_to_their_budget_while_refining :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expectf(t, best < 0.1, "the longest step runs over its budget by %.2f of the whole mesh", best)
+}
+
+@(test)
+finer_meshes_stop_at_the_triangle_cap :: proc(t: ^testing.T) {
+	Case :: struct {
+		radius, thick, cell: f32,
+		cap:                 int,
+		body:                f32,
+	}
+	seed(t, 95)
+	for c, i in ([4]Case{{200, 0.02, 2, 0, 0}, {40, 0.02, 1, 30_000, 0}, {20, 0.2, 1, 60_000, 12}, {20, 0.2, 1, 60_000, 0}}) {
+		k := kit_make(c.radius + 3)
+		defer kit_free(&k)
+		q := placed(&k, random_rigid(1))
+		join(&k, .Subtract, shape(&k, .Sphere, q, 1, c.radius), shape(&k, .Sphere, q, 1, c.radius - c.thick))
+		if c.body > 0 {
+			join(&k, .Union, 0, shape(&k, .Sphere, q, 2, c.body))
+		}
+		m, plain: sdf.Mesher
+		sdf.mesher_init(&m)
+		defer sdf.mesher_free(&m)
+		sdf.mesher_init(&plain)
+		defer sdf.mesher_free(&plain)
+		tape := run_mesher(&m, &k, {cell = c.cell, threads = 1, max_triangles = c.cap})
+		limit := c.cap if c.cap > 0 else 500_000
+		count := len(m.result.indices) / 3
+		testing.expectf(t, count > 0 && count <= limit && count == m.stats.triangles, "case %d: %d triangles, the cap is %d", i, count, limit)
+		testing.expectf(t, m.stats.capped, "case %d: not reported as capped", i)
+		report := manifold(&m.result)
+		testing.expectf(t, report.open == 0, "case %d: %v", i, report)
+		if c.body > 0 {
+			run_mesher(&plain, &k, {cell = c.cell, threads = 1, no_refine = true})
+			testing.expectf(t, !m.stats.sheet && m.stats.refined == 0 && same_mesh(&m.result, &plain.result), "case %d: the coarser mesh was not kept", i)
+		} else {
+			r := f64(c.radius)
+			far := furthest(&tape, &m.result)
+			area := sdf.mass_props(&m.result, 1).area
+			testing.expectf(t, m.stats.sheet && far < 0.01 * c.cell, "case %d: sheet %v, a vertex is %v off the surface", i, m.stats.sheet, far)
+			testing.expectf(t, abs(area / (8 * math.PI * r * r) - 1) < 0.02, "case %d: area %v", i, area)
+		}
+	}
+}
+
+@(test)
+sheets_and_wires_stay_visible :: proc(t: ^testing.T) {
+	seed(t, 96)
+	for round in 0 ..< 16 {
+		k := kit_make({32, 32, 32})
+		defer kit_free(&k)
+		q := placed(&k, random_rigid(2)) if round >= 4 else 0
+		half: core.Vec3
+		switch round % 4 {
+		case 0:
+			half = {30, 0.5, 0.01}
+		case 1:
+			half = {20, 18, 0.01}
+		case 2:
+			half = {0.01, 0.01, 25}
+		case 3:
+			half = {0.01, 0.01, 0.01}
+		}
+		shape(&k, .Box, q, 7, half.x, half.y, half.z, 0)
+		tape := kit_tape(&k)
+		cell := sdf.auto_cell(tape.bounds, 192)
+		m, fresh: sdf.Mesher
+		sdf.mesher_init(&m)
+		defer sdf.mesher_free(&m)
+		sdf.mesher_init(&fresh)
+		defer sdf.mesher_free(&fresh)
+		run_mesher(&m, &k, {cell = cell, threads = 1})
+		testing.expectf(t, len(m.result.indices) > 0 && m.stats.sheet && m.stats.capped && m.stats.refined == 0, "round %d: %v", round, m.stats)
+		far := furthest(&tape, &m.result)
+		testing.expectf(t, far < 0.01 * cell, "round %d: a vertex is %v off the surface", round, far)
+		report := manifold(&m.result)
+		testing.expectf(t, report.open == 0, "round %d: %v", round, report)
+		if round < 4 {
+			size := m.result.bounds.max - m.result.bounds.min
+			gap := 2 * half - size
+			testing.expectf(t, max(abs(gap.x), abs(gap.y), abs(gap.z)) < cell, "round %d: size %v want %v", round, size, 2 * half)
+		}
+		if round % 4 < 2 {
+			want := f64(8 * half.x * half.y * half.z)
+			got := sdf.mass_props(&m.result, 1).volume
+			testing.expectf(t, abs(got / want - 1) < 0.01, "round %d: volume %v want %v", round, got, want)
+		}
+		tag := m.result.vertices[0]
+		for v in m.result.vertices {
+			testing.expect(t, v.node == tag.node && v.material == tag.material)
+		}
+		sdf.mesh_begin(&fresh, &tape, {cell = cell, threads = 3})
+		for !sdf.mesh_step(&fresh, 0.05) {}
+		testing.expectf(t, same_mesh(&m.result, &fresh.result), "round %d: steps and threads change the sheet", round)
+		run_mesher(&m, &k, {cell = cell, threads = 1})
+		testing.expectf(t, m.stats.sheet && same_mesh(&m.result, &fresh.result), "round %d: a second run changes the sheet", round)
+	}
+}
+
+@(test)
+empty_parts_stay_empty :: proc(t: ^testing.T) {
+	seed(t, 97)
+	for round in 0 ..< 6 {
+		k := kit_make({12, 12, 12})
+		defer kit_free(&k)
+		q := placed(&k, random_rigid(2)) if round >= 3 else 0
+		grows := [3]f32{0, 0.01, 0.4}
+		grow := grows[round % 3]
+		join(&k, .Subtract, shape(&k, .Box, q, 1, 5, 5, 0.3, 0), shape(&k, .Box, q, 1, 5 + grow, 5 + grow, 0.3 + grow, 0))
+		m: sdf.Mesher
+		sdf.mesher_init(&m)
+		defer sdf.mesher_free(&m)
+		run_mesher(&m, &k, {cell = 0.3, threads = 1})
+		testing.expectf(t, len(m.result.indices) == 0 && !m.stats.sheet && !m.stats.capped, "round %d: %v", round, m.stats)
+	}
 }

@@ -2,6 +2,7 @@ package sdf
 
 import "base:runtime"
 import "core:math"
+import "core:sync"
 import "core:time"
 import "z:core"
 
@@ -22,6 +23,7 @@ Phase :: enum u8 {
 	Layout,
 	Copy,
 	Refine,
+	Settle,
 	Done,
 }
 
@@ -66,6 +68,7 @@ Mesh_Stats :: struct {
 	refined:        int,
 	cell:           f32,
 	capped:         bool,
+	sheet:          bool,
 }
 
 Mesher :: struct {
@@ -100,6 +103,12 @@ Mesher :: struct {
 	finer:      ^Mesher,
 	thin:       [REFINE_LEVELS + 1]int,
 	folds:      int,
+	made:       int,
+	over:       bool,
+	swells:     int,
+	settled:    int,
+	solid:      int,
+	extent:     core.Aabb,
 	result:     core.Mesh,
 	stats:      Mesh_Stats,
 }
@@ -215,6 +224,9 @@ prepare :: proc(m: ^Mesher, s: Settings) {
 	}
 	m.settings = s
 	m.stats = {}
+	m.made = 0
+	m.over = false
+	m.swells = 0
 	threads := s.threads if s.threads > 0 else crew_cores()
 	if m.crew.count + 1 != threads && s.threads > 0 {
 		crew_start(&m.crew, threads)
@@ -467,8 +479,16 @@ descend :: proc(m: ^Mesher) {
 @(private)
 build_item :: proc(data: rawptr, worker, item: int) {
 	m := (^Mesher)(data)
+	if sync.atomic_load(&m.made) > overflow_limit(m) {
+		return
+	}
 	context.allocator = locked_allocator(&m.locked)
 	build_kernel(m, m.workers[worker], &m.work[item])
+	made := 0
+	for &brick in m.blocks[m.work[item].block].bricks {
+		made += int(brick.count) if brick.state == .Flat || brick.state == .Full else 0
+	}
+	sync.atomic_add(&m.made, made)
 }
 
 @(private)
@@ -639,7 +659,7 @@ stitch_block :: #force_inline proc(m: ^Mesher, w: ^Worker, b: ^Block) {
 }
 
 @(private)
-layout :: proc(m: ^Mesher) -> (refine: int) {
+layout :: proc(m: ^Mesher) {
 	m.thin = {}
 	vertices, indices := u32(0), u32(0)
 	bounds := core.EMPTY_AABB
@@ -674,16 +694,35 @@ layout :: proc(m: ^Mesher) -> (refine: int) {
 	m.stats.bricks_stitched = len(m.stitch)
 	m.stats.vertices = int(vertices)
 	m.stats.triangles = int(indices / 3)
-	if !m.settings.no_refine && too_thin(m) {
-		if levels := levels_needed(m); levels > 0 {
-			return levels
-		}
-		m.stats.capped = true
+	m.extent = bounds
+}
+
+@(private)
+copy_begin :: proc(m: ^Mesher) {
+	non_zero_resize(&m.result.vertices, m.stats.vertices)
+	non_zero_resize(&m.result.indices, m.stats.triangles * 3)
+	m.result.bounds = m.extent
+	start_job(m, .Copy, copy_item, (len(m.order) + COPY_GROUP - 1) / COPY_GROUP, 16)
+}
+
+@(private)
+finish :: proc(m: ^Mesher) -> bool {
+	if missing_walls(m) {
+		swell_begin(m)
+		m.phase = .Refine
+		return false
 	}
-	non_zero_resize(&m.result.vertices, int(vertices))
-	non_zero_resize(&m.result.indices, int(indices))
-	m.result.bounds = bounds
-	return 0
+	m.phase = .Done
+	return true
+}
+
+@(private)
+give_up :: proc(m: ^Mesher) {
+	crew_cancel(&m.crew)
+	forget_all(m)
+	clear(&m.order)
+	m.over = true
+	m.phase = .Idle
 }
 
 COPY_GROUP :: 32
@@ -758,6 +797,10 @@ mesh_step :: proc(m: ^Mesher, budget_ms: f64) -> (done: bool) {
 			if !run_job(m, deadline, forever) {
 				return false
 			}
+			if m.made > overflow_limit(m) {
+				give_up(m)
+				return true
+			}
 			m.phase = .Link
 		case .Link:
 			link(m)
@@ -768,26 +811,62 @@ mesh_step :: proc(m: ^Mesher, budget_ms: f64) -> (done: bool) {
 			}
 			m.phase = .Layout
 		case .Layout:
-			if levels := layout(m); levels > 0 {
+			layout(m)
+			if m.depth > 0 && m.stats.triangles > triangle_limit(m) {
+				give_up(m)
+				return true
+			}
+			levels := 0
+			if !m.settings.no_refine && too_thin(m) {
+				levels = levels_needed(m)
+				m.stats.capped = levels == 0
+			}
+			if levels > 0 {
 				tidy(m)
 				refine_begin(m, levels)
 				m.phase = .Refine
-				break
+			} else {
+				copy_begin(m)
 			}
-			start_job(m, .Copy, copy_item, (len(m.order) + COPY_GROUP - 1) / COPY_GROUP, 16)
 		case .Copy:
 			if !run_job(m, deadline, forever) {
 				return false
 			}
 			tidy(m)
-			m.phase = .Done
-			return true
+			if finish(m) {
+				return true
+			}
 		case .Refine:
 			left := budget_ms if forever else max(0, time.duration_milliseconds(time.tick_diff(time.tick_now(), deadline)))
 			if !mesh_step(m.finer, left) {
 				return false
 			}
-			refine_end(m)
+			lost := m.finer.over || m.finer.stats.triangles == 0
+			if m.swells > 0 {
+				if !lost {
+					m.settled, m.solid = 0, 0
+					start_job(m, .Settle, settle_item, (len(m.finer.result.vertices) + SETTLE_GROUP - 1) / SETTLE_GROUP, 4)
+				} else if m.finer.over && m.swells < SWELL_TRIES {
+					swell_begin(m)
+				} else {
+					m.stats.capped |= m.finer.over
+					m.phase = .Done
+					return true
+				}
+			} else if lost {
+				m.stats.capped = true
+				copy_begin(m)
+			} else {
+				refine_end(m)
+				if finish(m) {
+					return true
+				}
+			}
+		case .Settle:
+			if !run_job(m, deadline, forever) {
+				return false
+			}
+			swell_end(m)
 			m.phase = .Done
 			return true
 		}
