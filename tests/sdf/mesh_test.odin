@@ -288,10 +288,9 @@ same_mesh :: proc(a, b: ^core.Mesh) -> bool {
 	)
 }
 
-@(test)
-edits_equal_full_remesh :: proc(t: ^testing.T) {
-	seed(t, 43)
-	for round in 0 ..< 12 {
+edit_rounds :: proc(t: ^testing.T, start: u64, rounds: int, one_thread: bool) {
+	seed(t, start)
+	for round in 0 ..< rounds {
 		warm: sdf.Mesher
 		sdf.mesher_init(&warm)
 		defer sdf.mesher_free(&warm)
@@ -312,7 +311,7 @@ edits_equal_full_remesh :: proc(t: ^testing.T) {
 				}
 			}
 			tape := kit_tape(&k)
-			sdf.mesh_begin(&warm, &tape, {cell = 0.4, threads = 1 + round % 3})
+			sdf.mesh_begin(&warm, &tape, {cell = 0.4, threads = 1 if one_thread else 1 + round % 3})
 			for !sdf.mesh_step(&warm, 1e9) {}
 			fresh: sdf.Mesher
 			sdf.mesher_init(&fresh)
@@ -326,6 +325,17 @@ edits_equal_full_remesh :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, reused > 5, "round %d reused bricks in %d of 11 edits", round, reused)
 	}
+}
+
+@(test)
+edits_equal_full_remesh :: proc(t: ^testing.T) {
+	edit_rounds(t, 43, 12, false)
+}
+
+@(test)
+earlier_bricks_leave_no_trace :: proc(t: ^testing.T) {
+	edit_rounds(t, 30143, 1, true)
+	edit_rounds(t, 30132, 1, true)
 }
 
 @(test)

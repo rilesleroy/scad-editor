@@ -965,7 +965,7 @@ settle_cells :: #force_inline proc "contextless" (w: ^Worker, code: []Instructio
 	}
 	if again > 0 {
 		pull_cells(w, code, constants, origin, grid, again)
-		share_creases(w, again)
+		share_creases(w, again, slots)
 	}
 }
 
@@ -1060,7 +1060,7 @@ pull_cells :: proc "contextless" (w: ^Worker, code: []Instruction, constants: [^
 SHARE_REACH :: f32(0.02)
 
 @(private)
-share_creases :: proc "contextless" (w: ^Worker, again: int) {
+share_creases :: proc "contextless" (w: ^Worker, again, slots: int) {
 	#no_bounds_check for i in 0 ..< again {
 		s := int(w.again[i])
 		w.host[i] = 0
@@ -1077,7 +1077,7 @@ share_creases :: proc "contextless" (w: ^Worker, again: int) {
 			continue
 		}
 		host := int(w.cell_slot[((z + 1) * PAD + y + 1) * PAD + x + 1])
-		if host == 0 || !w.corner[host] {
+		if host == 0 || host >= slots || int(w.slot_cell[host]) != (z * CELLS + y) * CELLS + x || !w.corner[host] {
 			continue
 		}
 		away := core.Vec3{w.vx.f[host], w.vy.f[host], w.vz.f[host]} - p
