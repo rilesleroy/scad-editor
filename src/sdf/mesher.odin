@@ -6,9 +6,11 @@ import "core:time"
 import "z:core"
 
 Settings :: struct {
-	cell:      f32,
-	max_cells: int,
-	threads:   int,
+	cell:          f32,
+	max_cells:     int,
+	threads:       int,
+	max_triangles: int,
+	no_refine:     bool,
 }
 
 Phase :: enum u8 {
@@ -19,6 +21,7 @@ Phase :: enum u8 {
 	Stitch,
 	Layout,
 	Copy,
+	Refine,
 	Done,
 }
 
@@ -56,7 +59,13 @@ Mesh_Stats :: struct {
 	bricks_built:   int,
 	bricks_flat:    int,
 	bricks_stitched: int,
-	cells:          int,
+	vertices:       int,
+	triangles:      int,
+	thin:           int,
+	inward:         int,
+	refined:        int,
+	cell:           f32,
+	capped:         bool,
 }
 
 Mesher :: struct {
@@ -86,6 +95,9 @@ Mesher :: struct {
 	region:     [2][3]i32,
 	no_prune:   bool,
 	no_flat:    bool,
+	bounds:     core.Aabb,
+	depth:      int,
+	finer:      ^Mesher,
 	result:     core.Mesh,
 	stats:      Mesh_Stats,
 }
@@ -100,6 +112,10 @@ mesher_init :: proc(m: ^Mesher, allocator := context.allocator) {
 }
 
 mesher_free :: proc(m: ^Mesher) {
+	if m.finer != nil {
+		mesher_free(m.finer)
+		free(m.finer, m.allocator)
+	}
 	context.allocator = locked_allocator(&m.locked)
 	crew_stop(&m.crew)
 	for w in m.workers {
@@ -187,7 +203,9 @@ usable :: proc "contextless" (b: core.Aabb) -> bool {
 
 @(private)
 prepare :: proc(m: ^Mesher, s: Settings) {
-	crew_cancel(&m.crew)
+	for f := m; f != nil; f = f.finer {
+		crew_cancel(&f.crew)
+	}
 	if m.phase == .Build {
 		for &n in m.nodes {
 			n.hash = 0
@@ -224,30 +242,40 @@ mesh_begin :: proc(m: ^Mesher, t: ^core.Tape, s: Settings) {
 
 @(private)
 begin :: proc(m: ^Mesher, region: core.Aabb, s: Settings) {
-	bounds := region
+	s := s
+	m.bounds = region
 	cell := s.cell
 	if !(cell > 0) || cell > 1e9 {
-		cell = auto_cell(bounds)
+		cell = auto_cell(region)
 	}
+	for !cell_fits(&m.bounds, cell, &s) {
+		cell *= 1.0905077
+	}
+	begin_grid(m, cell)
+	enclose(m, &m.bounds)
+	m.program = builder_program(&m.builder)
+}
+
+@(private)
+cell_fits :: proc "contextless" (bounds: ^core.Aabb, cell: f32, s: ^Settings) -> bool {
 	size := bounds.max - bounds.min
 	reach := f32(0)
 	for i in 0 ..< 3 {
 		reach = max(reach, abs(bounds.min[i]), abs(bounds.max[i]))
 	}
-	for {
-		nx, ny, nz := f64(size.x / cell) + 2, f64(size.y / cell) + 2, f64(size.z / cell) + 2
-		if max(nx, ny, nz) <= 4096 && reach / cell < 2e6 && (s.max_cells <= 0 || nx * ny * nz <= f64(s.max_cells) || cell > max(size.x, size.y, size.z) * 0.25) {
-			break
-		}
-		cell *= 1.0905077
-	}
+	nx, ny, nz := f64(size.x / cell) + 2, f64(size.y / cell) + 2, f64(size.z / cell) + 2
+	return max(nx, ny, nz) <= 4096 && reach / cell < 2e6 && (s.max_cells <= 0 || nx * ny * nz <= f64(s.max_cells) || cell > max(size.x, size.y, size.z) * 0.25)
+}
+
+@(private)
+begin_grid :: proc(m: ^Mesher, cell: f32) {
+	bounds := &m.bounds
 	if m.grid.cell != cell {
 		forget_all(m)
 		m.grid.cell = cell
 		m.grid.offset = {cell * 0.38196601, cell * 0.43701603, cell * 0.29128784}
 	}
-	enclose(m, &bounds)
-	m.program = builder_program(&m.builder)
+	m.stats.cell = cell
 	m.phase = .Descend
 	for i in 0 ..< 3 {
 		m.region[0][i] = i32(math.floor((bounds.min[i] - m.grid.offset[i]) / cell)) - 1
@@ -595,6 +623,7 @@ stitch_block :: #force_inline proc(m: ^Mesher, w: ^Worker, b: ^Block) {
 		}
 		brick := &b.bricks[o]
 		brick.index_count = 0
+		brick.inward = 0
 		if brick.state != .Flat && brick.state != .Full {
 			continue
 		}
@@ -602,21 +631,23 @@ stitch_block :: #force_inline proc(m: ^Mesher, w: ^Worker, b: ^Block) {
 		for k in 0 ..< 8 {
 			near[k] = near_brick(m, b, o, k)
 		}
-		brick_stitch(w, &near)
+		brick_stitch(w, &near, m.grid.cell)
 	}
 	b.stale = 0
 }
 
 @(private)
-layout :: proc(m: ^Mesher) {
+layout :: proc(m: ^Mesher) -> (refine: bool) {
 	vertices, indices := u32(0), u32(0)
 	bounds := core.EMPTY_AABB
 	for at in m.order {
 		b := &m.blocks[at]
 		for &brick in b.bricks {
+			m.stats.thin += int(brick.thin)
 			if brick.state != .Flat && brick.state != .Full {
 				continue
 			}
+			m.stats.inward += int(brick.inward)
 			brick.first_vertex = vertices
 			brick.first_index = indices
 			vertices += brick.count
@@ -633,9 +664,18 @@ layout :: proc(m: ^Mesher) {
 		w.built = 0
 	}
 	m.stats.bricks_stitched = len(m.stitch)
+	m.stats.vertices = int(vertices)
+	m.stats.triangles = int(indices / 3)
+	if !m.settings.no_refine && too_thin(m) {
+		if may_refine(m) {
+			return true
+		}
+		m.stats.capped = true
+	}
 	non_zero_resize(&m.result.vertices, int(vertices))
 	non_zero_resize(&m.result.indices, int(indices))
 	m.result.bounds = bounds
+	return false
 }
 
 COPY_GROUP :: 32
@@ -720,13 +760,26 @@ mesh_step :: proc(m: ^Mesher, budget_ms: f64) -> (done: bool) {
 			}
 			m.phase = .Layout
 		case .Layout:
-			layout(m)
+			if layout(m) {
+				tidy(m)
+				refine_begin(m)
+				m.phase = .Refine
+				break
+			}
 			start_job(m, .Copy, copy_item, (len(m.order) + COPY_GROUP - 1) / COPY_GROUP, 16)
 		case .Copy:
 			if !run_job(m, deadline, forever) {
 				return false
 			}
 			tidy(m)
+			m.phase = .Done
+			return true
+		case .Refine:
+			left := budget_ms if forever else max(0, time.duration_milliseconds(time.tick_diff(time.tick_now(), deadline)))
+			if !mesh_step(m.finer, left) {
+				return false
+			}
+			refine_end(m)
 			m.phase = .Done
 			return true
 		}

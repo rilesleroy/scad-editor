@@ -250,7 +250,7 @@ stitch_edge :: #force_inline proc "contextless" (near: ^[8]^Brick, out: [^]u32, 
 MAX_EDGE_INDICES :: 18
 
 @(private)
-brick_stitch :: #force_inline proc(w: ^Worker, near: ^[8]^Brick) {
+brick_stitch :: #force_inline proc(w: ^Worker, near: ^[8]^Brick, cell: f32) {
 	brick := near[0]
 	flat := brick.state == .Flat
 	rows := brick.rows
@@ -288,4 +288,7 @@ brick_stitch :: #force_inline proc(w: ^Worker, near: ^[8]^Brick) {
 	brick.index_count = u32(n)
 	brick.indices = ([^]u32)(arena_take(&w.arena, n * 4))
 	copy(brick.indices[:n], w.indices[:n])
+	if brick.fan_count > 0 {
+		brick.inward = count_inward(near, w.indices[:n], cell)
+	}
 }

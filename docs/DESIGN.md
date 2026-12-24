@@ -141,7 +141,7 @@ eval         :: proc(t: ^core.Tape, p: core.Vec3) -> f32
 eval_label   :: proc(t: ^core.Tape, p: core.Vec3) -> (d: f32, material: core.Material_Id, node: core.Node_Id)
 eval_grid    :: proc(t: ^core.Tape, origin: core.Vec3, step: f32, n: [3]int, out: []f32)
 normal       :: proc(t: ^core.Tape, p: core.Vec3) -> core.Vec3
-Settings     :: struct { cell: f32, max_cells: int, threads: int }
+Settings     :: struct { cell: f32, max_cells: int, threads: int, max_triangles: int, no_refine: bool }
 Mesher       :: struct { ... }
 mesher_init  :: proc(m: ^Mesher, allocator := context.allocator)
 mesher_free  :: proc(m: ^Mesher)

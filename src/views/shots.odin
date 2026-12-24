@@ -412,7 +412,7 @@ job_start :: proc(v: ^State, s: ^core.Session, env: Env, job: Job) {
 		return
 	}
 	cell := sdf.auto_cell(b.tape.bounds, FINE_CELLS if job.fine else THUMB_CELLS)
-	sdf.mesh_begin(&q.mesher, &b.tape, {cell = cell, threads = 1})
+	sdf.mesh_begin(&q.mesher, &b.tape, {cell = cell, threads = 1, no_refine = !job.fine})
 	q.busy = true
 }
 

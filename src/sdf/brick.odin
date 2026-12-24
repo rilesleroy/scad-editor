@@ -46,6 +46,8 @@ Brick :: struct {
 	index_count: u32,
 	first_vertex: u32,
 	first_index:  u32,
+	thin:      u32,
+	inward:    u32,
 	state:     Brick_State,
 }
 
@@ -129,6 +131,7 @@ Worker :: struct {
 	host:       [MAX_SLOTS]u16,
 	corner:     [MAX_SLOTS]bool,
 	turned:     [CHUNK * W]bool,
+	settled:    [CHUNK * W]bool,
 	corner_at:  [MAX_SLOTS]core.Vec3,
 	ux:         Wide(MAX_SLOTS / W),
 	uy:         Wide(MAX_SLOTS / W),
@@ -291,7 +294,7 @@ measure_crossings :: #force_inline proc "contextless" (w: ^Worker, code: []Instr
 			loose ||= highest(worst) > tolerance
 		}
 		for c := 0; c < n && !loose; c += 1 {
-			loose = crossing_slope(w, c) < BACKWARD
+			loose = unsettled(w, c, tolerance)
 		}
 		if loose {
 			refine_crossings(w, code, constants, origin, grid, n)
@@ -385,6 +388,16 @@ crossing_slope :: #force_inline proc "contextless" (w: ^Worker, c: int) -> f32 {
 	}
 }
 
+GRAZING :: f32(0.02)
+
+@(private)
+unsettled :: #force_inline proc "contextless" (w: ^Worker, c: int, limit: f32) -> bool {
+	#no_bounds_check {
+		slope := crossing_slope(w, c)
+		return slope < BACKWARD || abs(w.d.f[c]) > limit * max(slope, GRAZING)
+	}
+}
+
 @(private)
 refine_crossings :: proc "contextless" (w: ^Worker, code: []Instruction, constants: [^]f32, origin: [3]i32, grid: ^Grid, n: int) {
 	limit := grid.cell * 0.01
@@ -392,7 +405,7 @@ refine_crossings :: proc "contextless" (w: ^Worker, code: []Instruction, constan
 	#no_bounds_check for from := 0; from < n; {
 		count := 0
 		for from < n && count < CHUNK * W {
-			if abs(w.d.f[from]) > limit || crossing_slope(w, from) < BACKWARD {
+			if unsettled(w, from, limit) {
 				w.pick[count] = u16(from)
 				count += 1
 			}
@@ -406,6 +419,7 @@ refine_crossings :: proc "contextless" (w: ^Worker, code: []Instruction, constan
 			c := int(w.pick[i])
 			p := along(w, c)
 			w.turned[i] = crossing_slope(w, c) < BACKWARD
+			w.settled[i] = false
 			s := int(w.sample[c])
 			axis := w.axis[c]
 			t0[i] = f32(s % SIDE if axis == 0 else (s / SIDE % SIDE if axis == 1 else s / (SIDE * SIDE)))
@@ -418,7 +432,7 @@ refine_crossings :: proc "contextless" (w: ^Worker, code: []Instruction, constan
 			live := 0
 			for i in 0 ..< count {
 				turned := w.turned[i]
-				if abs(v[i]) <= limit && !turned {
+				if w.settled[i] {
 					continue
 				}
 				j := live
@@ -458,6 +472,7 @@ refine_crossings :: proc "contextless" (w: ^Worker, code: []Instruction, constan
 				v[i] = gd[i] * inv
 				w.d.f[c] = v[i]
 				w.turned[i] = crossing_slope(w, c) < BACKWARD
+				w.settled[i] = !unsettled(w, c, limit)
 			}
 		}
 	}
@@ -719,12 +734,12 @@ find_corners :: proc "contextless" (w: ^Worker, code: []Instruction, constants: 
 		for next < slots && count < CREASE_GROUP {
 			w.corner[next] = false
 			if w.spread.f[next] > CREASE_SPREAD && w.pointed.f[next] < 2e-3 {
+				w.corner_at[next] = {w.vx.f[next], w.vy.f[next], w.vz.f[next]}
 				u := core.Vec3{w.ux.f[next], w.uy.f[next], w.uz.f[next]}
 				l := math.sqrt(dot3(u, u))
 				if l > 1e-12 {
 					u /= l
 					w.ux.f[next], w.uy.f[next], w.uz.f[next] = u.x, u.y, u.z
-					w.corner_at[next] = {w.vx.f[next], w.vy.f[next], w.vz.f[next]}
 					list[count] = u16(next)
 					count += 1
 				}
@@ -1221,19 +1236,6 @@ fan_mids :: proc(w: ^Worker, labels: []Label, fan: ^Fan, slot: int, origin: [3]i
 					local += (fold - local) * (1 - SEPARATION)
 				}
 			}
-			facing: core.Vec3
-			middle: core.Vec3
-			for f in 0 ..< 12 {
-				if cc.partner[axis][f] == NO_EDGE || f == e || f == int(o) {
-					continue
-				}
-				q := edge_crossing(w, base, f)
-				facing += core.Vec3{w.nx.f[q], w.ny.f[q], w.nz.f[q]}
-				middle += core.Vec3{w.lx.f[q], w.ly.f[q], w.lz.f[q]} * 0.5
-			}
-			if dot3(facing, na + nb) < -2 {
-				local += (middle - local) * (0.5 - SEPARATION)
-			}
 			label := labels[w.label.u[own] >> 8]
 			fan.mid[axis][e] = u16(len(w.vertices))
 			append(
@@ -1328,11 +1330,15 @@ brick_build :: #force_inline proc(w: ^Worker, code: []Instruction, program: ^Pro
 	ensure(&w.store, len(code) * GRADIENT_STRIDE * CHUNK)
 	w.built += 1
 	d, mixed := brick_sample(w, code, constants, origin, grid)
+	linear := code_is_linear(code)
+	if !linear {
+		out.thin = u32(thin_walls(w, code, constants, origin, grid, d))
+	}
 	if !mixed {
 		out.state = .Empty
 		return
 	}
-	if !no_flat && code_is_linear(code) {
+	if !no_flat && linear {
 		flat_vertex(w, code, constants, program.labels, origin, grid, d)
 		out.state = .Flat
 		brick_store(w, out)

@@ -182,6 +182,11 @@ triangles_face_outward_2 :: proc(t: ^testing.T) {
 }
 
 @(test)
+triangles_face_outward_3 :: proc(t: ^testing.T) {
+	facing_trees(t, 20261224)
+}
+
+@(test)
 machined_parts_face_outward :: proc(t: ^testing.T) {
 	seed(t, 48)
 	f: Facing
@@ -383,13 +388,13 @@ threads_do_not_change_the_mesh :: proc(t: ^testing.T) {
 	}
 }
 
-run_plain :: proc(k: ^Kit, cell: f32, no_prune, no_flat: bool) -> core.Mesh {
+run_plain :: proc(k: ^Kit, cell: f32, no_prune, no_flat: bool, no_refine := false) -> core.Mesh {
 	m: sdf.Mesher
 	sdf.mesher_init(&m)
 	defer sdf.mesher_free(&m)
 	m.no_prune, m.no_flat = no_prune, no_flat
 	tape := kit_tape(k)
-	sdf.mesh_begin(&m, &tape, {cell = cell, threads = 1})
+	sdf.mesh_begin(&m, &tape, {cell = cell, threads = 1, no_refine = no_refine})
 	for !sdf.mesh_step(&m, 1e9) {}
 	r := m.result
 	m.result = {}
@@ -402,17 +407,22 @@ pruning_keeps_the_surface :: proc(t: ^testing.T) {
 	for round in 0 ..< 80 {
 		k := random_tree(rand.int_range(1, 9), false)
 		defer kit_free(&k)
-		a := run_plain(&k, 0.45, false, true)
-		defer core.mesh_destroy(&a)
-		b := run_plain(&k, 0.45, true, true)
-		defer core.mesh_destroy(&b)
-		ma, mb := manifold(&a), manifold(&b)
-		testing.expectf(t, ma.triangles == mb.triangles, "round %d: %d and %d triangles", round, ma.triangles, mb.triangles)
-		if len(b.indices) == 0 {
-			continue
+		for no_refine in ([2]bool{true, false}) {
+			if !no_refine && round >= 8 {
+				continue
+			}
+			a := run_plain(&k, 0.45, false, true, no_refine)
+			defer core.mesh_destroy(&a)
+			b := run_plain(&k, 0.45, true, true, no_refine)
+			defer core.mesh_destroy(&b)
+			ma, mb := manifold(&a), manifold(&b)
+			testing.expectf(t, ma.triangles == mb.triangles, "round %d: %d and %d triangles", round, ma.triangles, mb.triangles)
+			if len(b.indices) == 0 {
+				continue
+			}
+			va, vb := sdf.mass_props(&a, 1), sdf.mass_props(&b, 1)
+			testing.expectf(t, abs(va.volume - vb.volume) <= 1e-4 * vb.area, "round %d: volume %v and %v", round, va.volume, vb.volume)
 		}
-		va, vb := sdf.mass_props(&a, 1), sdf.mass_props(&b, 1)
-		testing.expectf(t, abs(va.volume - vb.volume) <= 1e-4 * vb.area, "round %d: volume %v and %v", round, va.volume, vb.volume)
 	}
 }
 

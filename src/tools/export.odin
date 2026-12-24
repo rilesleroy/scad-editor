@@ -56,7 +56,7 @@ export_mesh :: proc(p: ^core.Part_Out, quality: string) -> core.Mesh {
 	case "fine":
 		target = 256
 	}
-	return sdf.mesh_now(&p.tape, {cell = sdf.auto_cell(p.tape.bounds, target), threads = 1})
+	return sdf.mesh_now(&p.tape, {cell = sdf.auto_cell(p.tape.bounds, target), threads = 1, max_triangles = 4_000_000})
 }
 
 exportable :: proc(s: ^core.Session, only: int) -> []int {
