@@ -8,7 +8,7 @@ let width(face + 2*thick + 6)
 
 part bracket(mat=alu_6061) {
   subtract(k=0.5) {
-    union(k=2.5) {
+    union(k=1.5) {
       box([thick, width, face + thick + 4], r=1.6, at=[0, 0, (face + 4)/2])
       box([58, width, thick], r=1.6, at=[29 - thick/2, 0, 0])
       mirror([0, 1, 0]) {
