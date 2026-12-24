@@ -5,18 +5,52 @@ import "z:brain"
 import "z:platform"
 import "z:ui"
 
-KEY_COUNT :: 3
+KEY_COUNT :: 6
 
 Key_Slot :: struct {
 	secret: string,
 	title:  string,
 	about:  string,
+	key:    string,
 }
 
 KEY_SLOTS := [KEY_COUNT]Key_Slot {
-	{brain.JEV_SECRET, "TypeSafe Jev", "Picks tools and fills values"},
-	{brain.LLM_SECRET, "Anthropic", "Builds larger designs from a description"},
-	{platform.SPEECH_SECRET, "ElevenLabs", "Dictation"},
+	{secret = brain.JEV_SECRET, title = "TypeSafe Jev", about = "Picks tools and fills values"},
+	{secret = brain.LLM_SECRET, title = "Anthropic", about = "Builds larger designs from a description"},
+	{secret = brain.LLM_MODEL_SECRET, title = "Anthropic model", about = "Chosen for you unless you name one", key = brain.LLM_SECRET},
+	{secret = brain.OPENAI_SECRET, title = "OpenAI", about = "Builds larger designs from a description"},
+	{secret = brain.OPENAI_MODEL_SECRET, title = "OpenAI model", about = "Chosen for you unless you name one", key = brain.OPENAI_SECRET},
+	{secret = platform.SPEECH_SECRET, title = "ElevenLabs", about = "Dictation"},
+}
+
+secret_known :: proc(a: ^App, secret: string) -> bool {
+	for slot, i in KEY_SLOTS {
+		if slot.secret == secret {
+			return a.key_known[i]
+		}
+	}
+	return false
+}
+
+designer_secret :: proc(a: ^App) -> string {
+	anthropic, openai := secret_known(a, brain.LLM_SECRET), secret_known(a, brain.OPENAI_SECRET)
+	if anthropic && openai {
+		return a.host.secret_get(brain.LLM_PROVIDER_SECRET) == brain.OPENAI_SECRET ? brain.OPENAI_SECRET : brain.LLM_SECRET
+	}
+	return openai ? brain.OPENAI_SECRET : anthropic ? brain.LLM_SECRET : ""
+}
+
+designer_choice :: proc(a: ^App, c: ^ui.Ctx) {
+	if !secret_known(a, brain.LLM_SECRET) || !secret_known(a, brain.OPENAI_SECRET) {
+		return
+	}
+	at := designer_secret(a) == brain.OPENAI_SECRET ? 1 : 0
+	if ui.row(c, {w = ui.FILL, gap = 8, align = .Center}) {
+		ui.label(c, "Larger designs use", .Body, w = ui.FILL)
+		if ui.tabs(c, "designer", &at, {"Anthropic", "OpenAI"}) && a.host.secret_set != nil {
+			a.host.secret_set(brain.LLM_PROVIDER_SECRET, at == 1 ? brain.OPENAI_SECRET : brain.LLM_SECRET)
+		}
+	}
 }
 
 keys_refresh :: proc(a: ^App) {
@@ -37,7 +71,12 @@ settings_body :: proc(a: ^App, c: ^ui.Ctx) {
 	}
 	ui.heading(c, 1, "Service keys")
 	ui.paragraph(c, "Everything works without keys. Keys stay in this device's secret store and are never shown again.", .Small, c.theme.muted, w = ui.FILL)
+	designer_choice(a, c)
 	for slot, i in KEY_SLOTS {
+		if slot.key != "" && slot.key != designer_secret(a) {
+			continue
+		}
+		plain := slot.key != ""
 		if ui.scope(c, i) {
 			if ui.column(c, {w = ui.FILL, gap = 4, pad = {0, 4, 0, 4}}) {
 				if ui.row(c, {w = ui.FILL, gap = 8, align = .Center}) {
@@ -49,7 +88,11 @@ settings_body :: proc(a: ^App, c: ^ui.Ctx) {
 					}
 				}
 				if ui.row(c, {w = ui.FILL, gap = 6, align = .Center}) {
-					r := ui.text_field(c, "key", &a.keys[i], "Replace the saved key" if a.key_known[i] else "Paste a key", secret = true)
+					hint := "Replace the saved key" if a.key_known[i] else "Paste a key"
+					if plain {
+						hint = a.host.secret_get(slot.secret) if a.key_known[i] else "Type a model name"
+					}
+					r := ui.text_field(c, "key", &a.keys[i], hint, secret = !plain)
 					typed := strings.trim_space(ui.text_string(&a.keys[i]))
 					if typed != "" {
 						if ui.button(c, "Save", .Primary) || r.submitted {

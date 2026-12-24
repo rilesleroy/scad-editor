@@ -33,14 +33,21 @@ Jev_Answer :: struct {
 	yes:        f64,
 }
 
-jev_body :: proc(model, request, scene: string, questions: []Jev_Question, allocator := context.allocator) -> []u8 {
+Jev_Fact :: struct {
+	name: string,
+	text: string,
+}
+
+jev_body :: proc(model, request: string, facts: []Jev_Fact, questions: []Jev_Question, allocator := context.allocator) -> []u8 {
 	b := strings.builder_make(allocator)
 	strings.write_string(&b, `{"model":`)
 	write_json_text(&b, model)
 	strings.write_string(&b, `,"state":{"request":`)
 	write_json_text(&b, request)
-	if scene != "" {
-		write_json_pair(&b, "items_in_model", scene)
+	for f in facts {
+		if f.text != "" {
+			write_json_pair(&b, f.name, f.text)
+		}
 	}
 	strings.write_string(&b, `},"questions":{`)
 	for q, i in questions {
@@ -94,30 +101,6 @@ jev_answer :: proc(body: string, name: string) -> (a: Jev_Answer) {
 		a.yes, a.found = json_number_at(raw, "noul")
 	}
 	return
-}
-
-jev_error :: proc(body: string) -> string {
-	if raw, ok := json_get(body, "error"); ok {
-		if len(raw) > 0 && raw[0] == '"' {
-			return json_text(raw)
-		}
-		return json_string_at(raw, "message")
-	}
-	if text := json_string_at(body, "message"); text != "" {
-		return text
-	}
-	detail, ok := json_get(body, "detail")
-	if !ok || len(detail) == 0 {
-		return ""
-	}
-	if detail[0] == '"' {
-		return json_text(detail)
-	}
-	items := json_items(detail)
-	if first, more := json_next(&items); more {
-		return json_string_at(first, "msg")
-	}
-	return json_string_at(detail, "message")
 }
 
 jev_pick_model :: proc(body: string, allocator := context.allocator) -> string {

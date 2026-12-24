@@ -4,6 +4,7 @@ import "core:math/rand"
 import "core:strings"
 import "core:testing"
 import "z:app"
+import "z:brain"
 import "z:core"
 import "z:tools"
 import "z:zcad"
@@ -282,6 +283,37 @@ keys_are_stored_and_never_drawn :: proc(t: ^testing.T) {
 	}
 	app.key_store(a, 1, "")
 	testing.expect(t, !a.key_known[1])
+}
+
+@(test)
+two_design_keys_give_a_choice :: proc(t: ^testing.T) {
+	b := bench_make()
+	defer bench_free(b)
+	a := app.the_app
+	app.open_sheet(a, .Settings)
+	settle(b)
+	slot_of :: proc(secret: string) -> int {
+		for slot, i in app.KEY_SLOTS {
+			if slot.secret == secret {
+				return i
+			}
+		}
+		return -1
+	}
+	testing.expect_value(t, app.designer_secret(a), "")
+	app.key_store(a, slot_of(brain.OPENAI_SECRET), "zq-secret-78")
+	testing.expect_value(t, app.designer_secret(a), brain.OPENAI_SECRET)
+	app.key_store(a, slot_of(brain.LLM_SECRET), "zq-secret-79")
+	testing.expect_value(t, app.designer_secret(a), brain.LLM_SECRET)
+	settle(b)
+	b.host.secret_set(brain.LLM_PROVIDER_SECRET, brain.OPENAI_SECRET)
+	app.key_store(a, slot_of(brain.OPENAI_MODEL_SECRET), "some-model")
+	settle(b)
+	testing.expect_value(t, app.designer_secret(a), brain.OPENAI_SECRET)
+	testing.expect_value(t, brain.secret(&a.mind, brain.OPENAI_MODEL_SECRET), "some-model")
+	app.key_store(a, slot_of(brain.OPENAI_SECRET), "")
+	settle(b)
+	testing.expect_value(t, app.designer_secret(a), brain.LLM_SECRET)
 }
 
 @(test)

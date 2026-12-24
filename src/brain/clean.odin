@@ -76,7 +76,7 @@ clean_dictation :: proc(text: string, allocator := context.temp_allocator) -> st
 		}
 		next := k + 1 < len(words) ? words[k + 1].low : ""
 		prev := previous_word(words[:], k)
-		if w.low == "you" && (next == "know" && (k + 2 >= len(words) || (words[k + 2].low != "what" && words[k + 2].low != "how"))) {
+		if w.low == "you" && !one_of(prev, []string{"do", "did", "if", "as", "that", "what", "which", "all", "everything", "would", "should"}) && (next == "know" && (k + 2 >= len(words) || (words[k + 2].low != "what" && words[k + 2].low != "how"))) {
 			w.drop = true
 			words[k + 1].drop = true
 			continue

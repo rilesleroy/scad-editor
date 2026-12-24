@@ -40,6 +40,12 @@ jev_key: string
 llm_key: string
 @(thread_local)
 llm_model: string
+@(thread_local)
+openai_key: string
+@(thread_local)
+openai_model: string
+@(thread_local)
+llm_provider: string
 
 fake_start :: proc(req: core.Http_Request) -> u32 {
 	a := context.temp_allocator
@@ -72,6 +78,12 @@ fake_secret :: proc(name: string) -> string {
 		return llm_key
 	case brain.LLM_MODEL_SECRET:
 		return llm_model
+	case brain.OPENAI_SECRET:
+		return openai_key
+	case brain.OPENAI_MODEL_SECRET:
+		return openai_model
+	case brain.LLM_PROVIDER_SECRET:
+		return llm_provider
 	}
 	return ""
 }
@@ -87,12 +99,13 @@ Rig :: struct {
 	host: core.Host,
 }
 
-open_rig :: proc(source := "", answers: []Reply = nil, jev := "", llm := "") -> ^Rig {
+open_rig :: proc(source := "", answers: []Reply = nil, jev := "", llm := "", openai := "") -> ^Rig {
 	replies = make([dynamic]Reply, context.temp_allocator)
 	append(&replies, ..answers)
 	sent = make([dynamic]Sent, context.temp_allocator)
 	delivered, polls, clock = 0, 0, 0
 	jev_key, llm_key, llm_model = jev, llm, ""
+	openai_key, openai_model, llm_provider = openai, "", ""
 	g := new(Rig)
 	g.host = {
 		http_start = fake_start,

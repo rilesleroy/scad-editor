@@ -1,0 +1,1 @@
+{"model":"test-model-1","answers":{"component":{"type":"choice","choice":"led","confidence":0.95,"probabilities":{"resistor":0.0,"capacitor":0.0,"led":0.96,"header":0.0,"usbc":0.0,"esp32":0.0,"not_said":0.04}}},"usage":{"input_tokens":503,"output_tokens":74}}

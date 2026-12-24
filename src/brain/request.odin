@@ -22,6 +22,7 @@ start_request :: proc(b: ^Brain, kind: Request_Kind, method, url: string, header
 		url     = url,
 		headers = headers,
 		body    = body,
+		give_up = seconds(b) + JEV_PATIENCE,
 	}
 	b.request.id = b.host.http_start({method, url, headers, body})
 	b.request.waiting = true
@@ -48,7 +49,14 @@ tick_request :: proc(b: ^Brain, s: ^core.Session) -> bool {
 		return false
 	}
 	response, known := b.host.http_poll(q.id)
+	quick := q.kind == .Jev_Models || q.kind == .Jev_Route || q.kind == .Jev_Params
 	if known && !response.done {
+		if quick && seconds(b) >= q.give_up {
+			append(&b.stale, q.id)
+			q.waiting = false
+			request_failed(b, s, 0, "", "")
+			return true
+		}
 		return false
 	}
 	q.waiting = false
@@ -73,8 +81,8 @@ tick_request :: proc(b: ^Brain, s: ^core.Session) -> bool {
 		}
 		return true
 	}
-	transient := status == 0 || status == 408 || status == 409 || status == 429 || status >= 500
-	limit := q.kind == .Jev_Models || q.kind == .Jev_Route || q.kind == .Jev_Params ? 2 : MAX_TRIES
+	transient := status == 0 || status == 408 || status == 409 || status == 429 && json_string_at(body, "error", "code") != "insufficient_quota" || status >= 500
+	limit := quick ? 2 : MAX_TRIES
 	q.tries += 1
 	if transient && q.tries < limit {
 		q.retry_at = seconds(b) + retry_wait(q.tries - 1)
@@ -92,9 +100,10 @@ request_failed :: proc(b: ^Brain, s: ^core.Session, status: int, body, problem: 
 	switch kind {
 	case .Jev_Models, .Jev_Route, .Jev_Params:
 		b.request = {}
-		b.jev.failed = status == 401 || status == 402 || status == 403
-		detail := jev_error(body)
-		b.jev.problem = strings.clone(detail != "" ? detail : problem, scratch(b))
+		if status == 401 || status == 402 || status == 403 {
+			b.jev.refused = key_mark(b)
+		}
+		b.jev.problem = jev_problem(status)
 		if kind == .Jev_Params {
 			b.segments[b.at].jev_filled = true
 			set_phase(b, .Filling, describe_tool(b.segments[b.at].class))
@@ -107,7 +116,7 @@ request_failed :: proc(b: ^Brain, s: ^core.Session, status: int, body, problem: 
 			return
 		}
 		b.request = {}
-		fail_with(b, llm_problem(status, body, problem))
+		fail_with(b, llm_problem(b.llm.provider, status, body, problem))
 	case .None:
 		b.request = {}
 		fail_with(b, problem)

@@ -66,7 +66,9 @@ build :: proc(a: ^App, c: ^ui.Ctx) {
 		if a.sheet == .Settings {
 			open := true
 			if ui.modal(c, "settings", &open, "Settings", 460) {
-				settings_body(a, c)
+				if ui.scroll(c, "settings_scroll", {w = ui.FILL, h = ui.fit(0, max(c.size.y - 150, 120)), pad = {0, 0, 10 if c.size.y < 800 else 0, 0}, gap = 12}) {
+					settings_body(a, c)
+				}
 				if ui.row(c, {w = ui.FILL, justify = .End, pad = {0, 6, 0, 0}}, "foot") {
 					if ui.button(c, "Done", .Primary) {
 						open = false

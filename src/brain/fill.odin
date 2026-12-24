@@ -2248,7 +2248,7 @@ read_shift :: proc(r: ^Reader) -> (by: [3]f64, ok: bool) {
 		if t.kind != .Word {
 			continue
 		}
-		if t.low == "back" && is_word(r, i - 1, "go", "the") {
+		if t.low == "back" && (is_word(r, i - 1, "go") || is_word(r, i - 1, "the") && !is_word(r, i - 2, "toward", "towards", "to")) {
 			continue
 		}
 		for d in DIRECTIONS {
@@ -2333,9 +2333,9 @@ fill_move :: proc(f: ^Fill, r: ^Reader) {
 		put_arg(c, vector({}), "to")
 		return
 	}
-	if v, ok := take_plain(r); ok {
-		put_arg(c, vector({v, 0, 0}), "by")
-		return
+	distance := 10.0
+	if v, ok := take_plain(r); ok && v != 0 {
+		distance = abs(v)
 	}
 	if f.ask == "" {
 		f.ask = "Which way should it move?"
@@ -2343,8 +2343,8 @@ fill_move :: proc(f: ^Fill, r: ^Reader) {
 		for d in ([]struct {
 				word: string,
 				by:   [3]f64,
-			}{{"right 10 mm", {10, 0, 0}}, {"left 10 mm", {-10, 0, 0}}, {"up 10 mm", {0, 0, 10}}, {"down 10 mm", {0, 0, -10}}}) {
-			append(&f.options, Choice{kind = .Argument, label = d.word, arg = {"by", vector(d.by)}})
+			}{{"right", {distance, 0, 0}}, {"left", {-distance, 0, 0}}, {"up", {0, 0, distance}}, {"down", {0, 0, -distance}}}) {
+			append(&f.options, Choice{kind = .Argument, label = fmt.tprintf("%s %s mm", d.word, number_text(distance)), arg = {"by", vector(d.by)}})
 		}
 		if _, given := extra_of(r.g, "by"); given {
 			f.ask = ""

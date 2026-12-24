@@ -8,6 +8,8 @@ import "z:brain"
 dictation_is_cleaned :: proc(t: ^T) {
 	cases := [?][2]string {
 		{"um add a box", "add a box"},
+		{"add you know a box", "add a box"},
+		{"which plastics do you know about", "which plastics do you know about"},
 		{"drill too holes five mil wide", "drill 2 holes five mil wide"},
 		{"make it 20 buy 30", "make it 20 by 30"},
 		{"set the wall to 2 millimeters", "set the wall to 2 millimeters"},

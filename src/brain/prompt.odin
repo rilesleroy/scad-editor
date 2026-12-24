@@ -107,7 +107,7 @@ system_prompt :: proc(allocator := context.allocator) -> string {
 	return strings.to_string(b)
 }
 
-write_tools :: proc(b: ^strings.Builder) {
+write_tools :: proc(b: ^strings.Builder, provider := Provider.Anthropic) {
 	schema := tools.schema_json(context.temp_allocator)
 	list, _ := json_get(schema, "tools")
 	items := json_items(list)
@@ -124,6 +124,10 @@ write_tools :: proc(b: ^strings.Builder) {
 			strings.write_byte(b, ',')
 		}
 		first = false
+		if provider == .OpenAI {
+			fmt.sbprintf(b, `{{"type":"function","name":%s,"description":%s,"parameters":%s,"strict":false}}`, name, doc, input)
+			continue
+		}
 		fmt.sbprintf(b, `{{"name":%s,"description":%s,"input_schema":%s}}`, name, doc, input)
 	}
 	strings.write_byte(b, ']')

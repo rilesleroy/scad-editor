@@ -1,0 +1,69 @@
+{
+ "id": "resp_1",
+ "object": "response",
+ "status": "completed",
+ "model": "test-model",
+ "error": null,
+ "incomplete_details": null,
+ "output": [
+  {
+   "content": [],
+   "encrypted_content": "gAAAAABrLOi41zN9yCGnl_67wGFETQR8zY1n5ola-JTaiBR719QuGJiRRy-mvwB6ebeJCXn08PZHaULIa1U-CD1GPVSYY2jcKaYNpAo27u8H0oNrmvQEmvUH",
+   "id": "re_1",
+   "summary": [],
+   "type": "reasoning"
+  },
+  {
+   "content": [],
+   "encrypted_content": "gAAAAABrLOi9CbMKV3T3b-_rtu67PXjp7sYuuOS5RB9KAnnQJ4MB7xhb64nS2M2M3x2_v0XlZcRxjnQJZ2NYmctB5-KelMLyge8xpkh2_uMlXs7iQaZm45C1",
+   "id": "re_2",
+   "summary": [],
+   "type": "reasoning"
+  },
+  {
+   "content": [],
+   "encrypted_content": "gAAAAABrLOjCQJFomLV8D1SbFI87fL4Sy3OAjLq8_4SE7HgRNYC4DUMYf8r964xVO63eb97i_nRrQC3K4fTdzlaMzbgQ9hBavSVFvfW3F9m7Dxzj8VENqhg_",
+   "id": "re_3",
+   "summary": [],
+   "type": "reasoning"
+  },
+  {
+   "content": [],
+   "encrypted_content": "gAAAAABrLOjHJEGazNwXyR8zZebKZTeMP1pqsUDMg8xvKdigZEAzu3CogfA5wbdpx25esqh5DOLT_JoIiheKqDaK_Hz0M7epHWmD8wdAXTYBkgLCUOZnRlMx",
+   "id": "re_4",
+   "summary": [],
+   "type": "reasoning"
+  },
+  {
+   "content": [],
+   "encrypted_content": "gAAAAABrLOjH5qDGf9cxAqMPaGLMKf1Pi18KZ7n8uR3A0EP_pobMfm5TNZW2M7Q2ibsnvcZcjr-i2EBnITgWUxHSMHN0PKfcL7iKYumw15mYUtMRdYPQPODs",
+   "id": "re_5",
+   "summary": [],
+   "type": "reasoning"
+  },
+  {
+   "arguments": "{\"source\":\"part phone_stand(mat=pla_black) {\\n  box([90, 80, 6], r=2, at=[0, 0, 3])\\n  box([74, 6, 100], r=2, at=[0, 24, 55], rot=[-10, 0, 0])\\n  box([76, 20, 4], r=1, at=[0, 7.5, 7.8])\\n  box([76, 4, 14], r=1, at=[0, -0.7, 15])\\n}\"}",
+   "call_id": "call_insert_source",
+   "id": "fu_6",
+   "name": "insert_source",
+   "status": "completed",
+   "type": "function_call"
+  }
+ ],
+ "usage": {
+  "input_tokens": 8791,
+  "input_tokens_details": {
+   "cache_write_tokens": 8788,
+   "cache_write_tokens_details": {
+    "ttl_12h_tokens": 0,
+    "ttl_30m_tokens": 8788
+   },
+   "cached_tokens": 0
+  },
+  "output_tokens": 2268,
+  "output_tokens_details": {
+   "reasoning_tokens": 2112
+  },
+  "total_tokens": 11059
+ }
+}

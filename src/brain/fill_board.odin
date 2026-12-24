@@ -440,18 +440,18 @@ fill_component :: proc(f: ^Fill, r: ^Reader) {
 			}
 		}
 	}
+	if picked, given := extra_of(r.g, "component"); given {
+		if text, is_text := picked.(string); is_text {
+			w, found = component_of(text)
+		}
+	}
 	pins, has_pins := take(r, .Pins)
 	value := value_text(r)
 	if !found && value == "" && footprint == "" {
 		f.ask = "Which component?"
-		f.missing = "footprint"
+		f.missing = "component"
 		for x in ([]string{"resistor", "capacitor", "led", "header", "usbc", "esp32"}) {
-			k, _ := component_of(x)
-			append(&f.options, Choice{kind = .Argument, label = x, arg = {"footprint", k.kind}})
-		}
-		if _, given := extra_of(r.g, "footprint"); given {
-			f.ask = ""
-			clear(&f.options)
+			append(&f.options, Choice{kind = .Argument, label = x, arg = {"component", x}})
 		}
 	}
 	if !found {

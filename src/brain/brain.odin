@@ -82,6 +82,7 @@ Request :: struct {
 	tries:    int,
 	waiting:  bool,
 	retry_at: f64,
+	give_up:  f64,
 	method:   string,
 	url:      string,
 	headers:  []core.Http_Header,
@@ -174,6 +175,7 @@ reset_run :: proc(b: ^Brain) {
 	b.at = 0
 	b.note = ""
 	b.jev.asked = false
+	b.jev.problem = ""
 	llm_reset(b)
 }
 
@@ -190,6 +192,10 @@ submit :: proc(b: ^Brain, s: ^core.Session, prompt: string) {
 cancel :: proc(b: ^Brain) {
 	abandon_request(b)
 	if b.phase != .Idle && b.phase != .Done && b.phase != .Failed {
+		if b.phase == .Asking_Llm && b.llm.provider == .OpenAI {
+			set_phase(b, .Failed, len(b.steps) > 0 ? "Stopped waiting for OpenAI. What was built so far is kept." : "Stopped waiting for OpenAI. Nothing was changed.")
+			return
+		}
 		set_phase(b, .Failed, "Stopped.")
 	}
 }
@@ -284,7 +290,8 @@ has_jev :: proc(b: ^Brain) -> bool {
 
 @(private)
 has_llm :: proc(b: ^Brain) -> bool {
-	return online(b) && secret(b, LLM_SECRET) != ""
+	_, ok := llm_provider(b)
+	return online(b) && ok
 }
 
 doc_names :: proc(s: ^core.Session, allocator := context.temp_allocator) -> Names {
@@ -352,6 +359,9 @@ route_segment :: proc(b: ^Brain, s: ^core.Session, text: string) -> (g: Segment)
 		g.class = "add_shape"
 		g.confidence = max(g.confidence, ACCEPT_PROB)
 		g.sure = true
+	}
+	if g.class == "rename" && compares_size(g.tokens) {
+		g.sure = false
 	}
 	if g.class == "pour_zone" && !mentions_copper(b, s, g.tokens) {
 		g.sure = false
@@ -431,6 +441,21 @@ plain_new_shape :: proc(tokens: []Token, names: Names) -> bool {
 		}
 	}
 	return len(tokens) > 1
+}
+
+@(private)
+compares_size :: proc(tokens: []Token) -> bool {
+	for t in tokens {
+		if one_of(t.low, []string{"called", "named", "name", "call", "rename"}) {
+			return false
+		}
+	}
+	for t, i in tokens {
+		if one_of(t.low, []string{"twice", "half", "double"}) && i + 1 < len(tokens) && one_of(tokens[i + 1].low, []string{"as", "the", "its"}) {
+			return true
+		}
+	}
+	return false
 }
 
 @(private)
@@ -686,7 +711,7 @@ next_segment :: proc(b: ^Brain, s: ^core.Session) {
 escalate :: proc(b: ^Brain, s: ^core.Session) {
 	g := &b.segments[b.at]
 	open_ended := g.class == DESIGN_CLASS && g.sure
-	if !open_ended && has_jev(b) && !b.jev.failed && g.source == .Router && !b.jev.asked {
+	if !open_ended && jev_ready(b) && g.source == .Router && !b.jev.asked {
 		jev_begin_route(b, s)
 		return
 	}
@@ -698,7 +723,7 @@ escalate :: proc(b: ^Brain, s: ^core.Session) {
 		fail_with(b, "That is outside what I can do. I build and edit models, parts, joints and circuit boards.")
 		return
 	}
-	offer_tools(b, s, open_ended ? "That is an open design. Add an Anthropic key for it, or start from one of these." : "I am not sure what you mean. Pick one.")
+	offer_tools(b, s, open_ended ? "That is an open design. Add an Anthropic or OpenAI key for it, or start from one of these." : "I am not sure what you mean. Pick one.")
 }
 
 @(private)
@@ -757,6 +782,16 @@ offer_tools :: proc(b: ^Brain, s: ^core.Session, note: string) {
 		}
 	}
 	add_choice(b, {kind = .Stop, label = LAST_CHOICE})
+	ask_user(b, note)
+}
+
+@(private)
+ask_user :: proc(b: ^Brain, question: string) {
+	note := question
+	if b.jev.problem != "" {
+		note = fmt.tprintf("%s %s", b.jev.problem, question)
+		b.jev.problem = ""
+	}
 	set_phase(b, .Need_Choice, note)
 }
 
@@ -844,7 +879,7 @@ run_segment :: proc(b: ^Brain, s: ^core.Session) {
 	g := &b.segments[b.at]
 	fill := fill_segment(b, s, g)
 	if fill.ask != "" && len(fill.options) > 0 {
-		if !g.jev_filled && g.source == .Jev && jev_begin_params(b, s, &fill) {
+		if !g.jev_filled && g.source != .User && jev_begin_params(b, s, &fill) {
 			return
 		}
 		clear_choices(b)
@@ -852,7 +887,7 @@ run_segment :: proc(b: ^Brain, s: ^core.Session) {
 			add_choice(b, o)
 		}
 		add_choice(b, {kind = .Stop, label = LAST_CHOICE})
-		set_phase(b, .Need_Choice, fill.ask)
+		ask_user(b, fill.ask)
 		return
 	}
 	if fill.ask != "" {

@@ -95,6 +95,9 @@ read_change :: proc(r: ^Reader) -> (c: Change) {
 		if t.kind == .Word {
 			switch t.low {
 			case "twice", "double", "doubled":
+				if is_word(r, i - 1, "is", "are") && says(r, "should", "supposed", "ought") {
+					return {.Multiply, 0.5, c.label, .None}
+				}
 				return {.Multiply, 2, c.label, .None}
 			case "triple":
 				return {.Multiply, 3, c.label, .None}
@@ -135,7 +138,8 @@ read_change :: proc(r: ^Reader) -> (c: Change) {
 		relative := sign != 0 || is_word(r, q.token + 1, "more", "less") || is_word(r, q.token - 1, "add")
 		r.settled[q.token] ||= relative
 		to := is_word(r, q.token - 1, "to") || (q.token > 1 && r.tokens[q.token - 1].low == "=")
-		if sign != 0 && !to {
+		stated := is_word(r, q.token + 1, "across") && (is_word(r, q.token - 1, "say", "about", "at") || q.token > 0 && r.tokens[q.token - 1].low == ",")
+		if sign != 0 && !to && !stated {
 			c.kind = .Add
 			c.value = sign * abs(q.value)
 			return
