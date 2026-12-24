@@ -1,8 +1,0 @@
-2N3904 low-side switch: a 0-5 V square wave through 4k7 into the base switches a 1k load
-Vcc vcc 0 5
-Vin in 0 PULSE(0 5 10u 100n 100n 50u 100u)
-Rb in b 4.7k
-Q1 c b 0 2N3904
-Rc vcc c 1k
-.tran 100n 200u
-.end

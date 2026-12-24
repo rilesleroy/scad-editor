@@ -1,4 +1,8 @@
-node_modules/
-dist/
+/build/
+/dist/
+*.o
+*.obj
+*.wasm
+.DS_Store
 .env
-server-rs/target/
+node_modules/

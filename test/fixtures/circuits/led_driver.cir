@@ -1,7 +1,0 @@
-LED driver: 5 V through 150 ohm into a red LED, so I = (Vcc - Vf) / R, about 20 mA
-Vcc vcc 0 5
-R1 vcc a 150
-D1 a 0 LED
-.op
-.dc Vcc 0 5 0.05
-.end
