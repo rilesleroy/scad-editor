@@ -139,7 +139,7 @@ shape_params :: proc() -> []core.Tool_Param {
 	f, _ := core.field_of(.Sphere, .R)
 	append(&out, plain("diameter", .Length, "alternative to r for round shapes", low = f.min * 2, high = f.max * 2))
 	append(&out, plain("parent", .Name, "part, group or boolean to add it to; the selected part when omitted, or \"model\" for none; inside a subtract it cuts"))
-	append(&out, at_param("centre position in mm"), rot_param(), material_param())
+	append(&out, at_param("centre position in mm; when omitted, a shape that would be hidden is placed on top of or beside what is there"), rot_param(), material_param())
 	return out[:]
 }
 

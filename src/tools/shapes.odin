@@ -1,6 +1,8 @@
 package tools
 
 import "core:fmt"
+import "core:math"
+import "core:math/linalg"
 import "core:strings"
 import "z:core"
 import "z:lang"
@@ -50,7 +52,8 @@ default_parent :: proc(c: ^Call) -> core.Node_Id {
 	}
 	near := c.s.selection[:]
 	last := state_of(c.s).last
-	if len(near) == 0 && last != core.NONE_NODE {
+	built := scene_has_solids(c.s.scene)
+	if len(near) == 0 && last != core.NONE_NODE && !built {
 		near = {last}
 	}
 	for id in near {
@@ -65,10 +68,115 @@ default_parent :: proc(c: ^Call) -> core.Node_Id {
 		}
 	}
 	parts := nodes_of(c.d, core.ROOT, {.Part})
-	if len(parts) == 1 {
+	if len(parts) == 1 && !built {
 		return parts[0]
 	}
 	return core.ROOT
+}
+
+SIDE_GAP :: 10
+
+measurable :: proc(p: ^core.Part_Out) -> bool {
+	if !solid_part(p) || core.aabb_empty(p.tape.bounds) {
+		return false
+	}
+	for i in 0 ..< 3 {
+		if !(abs(p.tape.bounds.min[i]) < 1e5) || !(abs(p.tape.bounds.max[i]) < 1e5) {
+			return false
+		}
+	}
+	return true
+}
+
+scene_has_solids :: proc(scene: ^core.Scene) -> bool {
+	if scene != nil {
+		for &p in scene.parts {
+			if measurable(&p) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+steady :: proc(b: core.Aabb) -> core.Aabb {
+	out := b
+	for i in 0 ..< 3 {
+		out.min[i] = math.round(b.min[i] * 100) / 100
+		out.max[i] = math.round(b.max[i] * 100) / 100
+	}
+	return out
+}
+
+box_holds :: proc(outer, inner: core.Aabb) -> bool {
+	for i in 0 ..< 3 {
+		if inner.min[i] < outer.min[i] - 0.02 || inner.max[i] > outer.max[i] + 0.02 {
+			return false
+		}
+	}
+	return true
+}
+
+place_clear :: proc(s: ^core.Session, id, parent: core.Node_Id, loose: bool) -> string {
+	d := &s.doc
+	if s.scene == nil || (parent != core.ROOT && kind_of(d, parent) != .Part) {
+		return ""
+	}
+	shape, ok := node_bounds(s, id)
+	if !ok {
+		return ""
+	}
+	shape = steady(shape)
+	home := core.Mat4(1)
+	if parent != core.ROOT {
+		i := part_of_node(s.scene, parent)
+		if i >= 0 {
+			home = s.scene.parts[i].xform
+			own := &s.scene.parts[i]
+			if measurable(own) {
+				b := steady(part_measure(s, own).bounds)
+				if box_holds(b, shape) {
+					mid := (b.min + b.max - shape.min - shape.max) / 2
+					set_position(d, id, {f64(mid.x), f64(mid.y), f64(b.max.z - shape.min.z)})
+					return fmt.tprintf("on top of %s", display_name(d, parent))
+				}
+			}
+		} else {
+			for key in ([]core.Key{.At, .Rot, .Scale}) {
+				if core.get_prop(d, parent, key) != core.NONE_EXPR {
+					return ""
+				}
+			}
+		}
+	}
+	placed := core.aabb_transform(shape, home)
+	all := core.EMPTY_AABB
+	hidden := loose
+	mains := 0
+	name := "the model"
+	for &p in s.scene.parts {
+		if !measurable(&p) {
+			continue
+		}
+		local := p.tape.bounds if p.kind == .Component else part_measure(s, &p).bounds
+		b := steady(core.aabb_transform(local, p.xform))
+		core.aabb_add(&all, b.min)
+		core.aabb_add(&all, b.max)
+		hidden |= box_holds(b, placed)
+		if p.kind != .Component {
+			mains += 1
+			if alive(d, p.node) {
+				name = display_name(d, p.node)
+			}
+		}
+	}
+	if !hidden || core.aabb_empty(all) {
+		return ""
+	}
+	shift := core.Vec3{math.ceil(all.max.x) + SIDE_GAP - placed.min.x, (all.min.y + all.max.y - placed.min.y - placed.max.y) / 2, all.min.z - placed.min.z}
+	move := linalg.matrix4_inverse_f32(home) * core.Vec4{shift.x, shift.y, shift.z, 0}
+	set_position(d, id, {math.round(f64(move.x) * 1000) / 1000, math.round(f64(move.y) * 1000) / 1000, math.round(f64(move.z) * 1000) / 1000})
+	return fmt.tprintf("beside %s", name if mains == 1 else "the model")
 }
 
 field_words :: proc(k: core.Kind) -> string {
@@ -247,6 +355,11 @@ run_add_shape :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
 	if c.err != "" {
 		return fail(c.err)
 	}
+	spot := ""
+	if !has(&c, "at") && !has(&c, "parent") && !sketch_only(d, top) && !is_cutter(d, top) && kind != .Plane {
+		loose := parent == core.ROOT && !picked_loose(s)
+		spot = place_clear(s, top, parent, loose)
+	}
 	words := measure_words(d, id)
 	if top != id {
 		h, _ := prop_num(d, top, .H)
@@ -259,7 +372,24 @@ run_add_shape :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
 	if place == "" {
 		place = display_name(d, parent)
 	}
+	if spot != "" {
+		into := fmt.tprintf(" to %s,", place) if parent != core.ROOT && !strings.has_prefix(spot, "on top") else ""
+		return node_result(s, fmt.tprintf("%s %s%s %s.", verb, article(words), into, spot), top)
+	}
 	return node_result(s, fmt.tprintf("%s %s %s %s.", verb, article(words), link, place), top)
+}
+
+sketch_only :: proc(d: ^core.Document, id: core.Node_Id) -> bool {
+	return kind_of(d, id) in SKETCHES
+}
+
+picked_loose :: proc(s: ^core.Session) -> bool {
+	for id in s.selection {
+		if alive(&s.doc, id) && kind_of(&s.doc, id) in PLACED && enclosing(&s.doc, id, {.Part, .Def}) == core.NONE_NODE {
+			return true
+		}
+	}
+	return false
 }
 
 capital :: proc(s: string) -> string {

@@ -639,6 +639,39 @@ components_follow_a_jointed_board :: proc(t: ^T) {
 }
 
 @(test)
+new_shapes_stay_visible :: proc(t: ^T) {
+	HUB :: "part hub(at=[5, 0, 0]) { subtract { cylinder(20, 30) cylinder(15, 40) } }\n"
+	says :: proc(t: ^T, r: core.Tool_Result, want: string, loc := #caller_location) {
+		testing.expectf(t, r.message == want, "said \"%s\", wanted \"%s\"", r.message, want, loc = loc)
+	}
+	s := open_session(HUB)
+	defer tools.session_free(s)
+	good(t, s, "select", `{"target":"none"}`)
+	says(t, good(t, s, "add_shape", `{"kind":"box","size":[20,10,5]}`), "Added a 20 x 10 x 5 mm box beside hub.")
+	has_text(t, s, "\nbox([20, 10, 5], at=[45, 0, -12.5])")
+	testing.expect(t, len(s.selection) == 1 && s.doc.nodes[s.selection[0]].kind == .Box)
+	good(t, s, "cut_hole", `{"diameter":3}`)
+	r := good(t, s, "measure", `{"what":"volume","a":"model"}`)
+	value, _ := json.parse_string(r.json, .JSON, false, context.temp_allocator)
+	got := f64(value.(json.Object)["volume_mm3"].(json.Float))
+	testing.expectf(t, math.abs(got - (1000 - math.PI * 2.25 * 5)) < 10, "drilled volume is %v", got)
+	testing.expect(t, tools.undo(s) && tools.undo(s))
+	good(t, s, "select", `{"target":"hub"}`)
+	says(t, good(t, s, "add_shape", `{"kind":"box","size":[20,10,5]}`), "Added a 20 x 10 x 5 mm box on top of hub.")
+	has_text(t, s, "box([20, 10, 5], at=[0, 0, 17.5])")
+	says(t, good(t, s, "add_shape", `{"kind":"cylinder","r":3,"h":90}`), "Added a cylinder of radius 3 mm and height 90 mm to hub.")
+	says(t, good(t, s, "add_shape", `{"kind":"box","size":[4,4,4],"at":[0,0,0]}`), "Added a 4 x 4 x 4 mm box to hub.")
+	good(t, s, "add_part", `{"name":"pin"}`)
+	r = good(t, s, "add_shape", `{"kind":"sphere","r":2}`)
+	testing.expectf(t, strings.contains(r.message, "to pin, beside"), "%s", r.message)
+	e := open_session()
+	defer tools.session_free(e)
+	says(t, good(t, e, "add_shape", `{"kind":"box","size":[20,10,5]}`), "Added a 20 x 10 x 5 mm box to the model.")
+	testing.expect(t, !strings.contains(source(e), "at="))
+	says(t, good(t, e, "add_shape", `{"kind":"box","size":[20,10,5]}`), "Added a 20 x 10 x 5 mm box beside the model.")
+}
+
+@(test)
 undo_memory_is_capped :: proc(t: ^T) {
 	s := open_session(ARM)
 	defer tools.session_free(s)
