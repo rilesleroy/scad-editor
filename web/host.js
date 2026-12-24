@@ -290,6 +290,8 @@
 					fresh.set(name, values.result[i]);
 				}
 			});
+			clashes.add(clashing);
+			unsaved.add(clashing);
 		};
 	};
 
@@ -316,8 +318,6 @@
 			let clash = false;
 			change.oncomplete = () => {
 				if (clash) {
-					clashes.add(name);
-					unsaved.add(name);
 					wake();
 					return;
 				}

@@ -86,7 +86,7 @@ const twoTabs = async (browser, origin) => {
 	await write(first, 1500, 3);
 	expect(await storedMatches(first, 1500, 3), "the first tab goes on saving");
 	await write(second, 2000, 4);
-	await second.waitForTimeout(200);
+	await second.waitForFunction(() => Boolean(window.zcad.test_matches(1500, 3)), undefined, { timeout: 10000 });
 	expect(await matches(second, 1500, 3), "the second tab reads what the first saved last");
 	expect(!(await clash(second)), "reading settles the clash");
 	await write(second, 2000, 5);
@@ -123,6 +123,33 @@ const failedWrite = async (browser, origin) => {
 	await context.close();
 };
 
+const readDuringClash = async (browser, origin) => {
+	const context = await browser.newContext();
+	const [first, second] = [await context.newPage(), await context.newPage()];
+	for (const page of [first, second]) {
+		await page.goto(origin);
+		await ready(page);
+	}
+	await write(first, 1000, 1);
+	expect(await storedMatches(first, 1000, 1), "the first tab saves before the clash");
+	const result = await second.evaluate(() => new Promise((resolve) => {
+		const getAll = IDBObjectStore.prototype.getAll;
+		IDBObjectStore.prototype.getAll = function (...args) {
+			const request = getAll.apply(this, args);
+			let read = false;
+			this.transaction.addEventListener("complete", () => setTimeout(() => resolve({ read, clash: Boolean(window.zcad.test_clash()) }), 0));
+			queueMicrotask(() => request.addEventListener("success", () => {
+				read = Boolean(window.zcad.test_matches(1000, 1));
+			}));
+			return request;
+		};
+		window.zcad.test_write(2000, 2);
+	}));
+	expect(result.read, "a read while a clash is recorded gets the other tab's work");
+	expect(!result.clash, "a read while a clash is recorded settles it");
+	await context.close();
+};
+
 const noDatabase = async (browser, origin) => {
 	const context = await browser.newContext();
 	const page = await context.newPage();
@@ -145,6 +172,7 @@ const main = async () => {
 		await largeProject(browser, origin);
 		await failedWrite(browser, origin);
 		await twoTabs(browser, origin);
+		await readDuringClash(browser, origin);
 		await noDatabase(browser, origin);
 	} finally {
 		await browser.close();
