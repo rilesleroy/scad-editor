@@ -1137,3 +1137,14 @@ fuzzed_arguments_never_crash :: proc(t: ^T) {
 		}
 	}
 }
+
+@(test)
+thin_parts_weigh_what_they_should :: proc(t: ^T) {
+	s := open_session("part ball(mat=steel) { subtract { sphere(200) sphere(199.98) } }\n")
+	defer tools.session_free(s)
+	r := good(t, s, "measure", `{"what":"volume","a":"ball"}`)
+	value, _ := json.parse_string(r.json, .JSON, false, context.temp_allocator)
+	got := f64(value.(json.Object)["volume_mm3"].(json.Float))
+	want := 4.0 / 3 * math.PI * (200.0 * 200 * 200 - 199.98 * 199.98 * 199.98)
+	testing.expectf(t, math.abs(got / want - 1) < 0.005, "the shell has a volume of %v, wanted %v", got, want)
+}

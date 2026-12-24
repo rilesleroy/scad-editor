@@ -95,7 +95,7 @@ refinement_reports_its_limits :: proc(t: ^testing.T) {
 	run_mesher(&m, &thin, {cell = 1, threads = 1, max_cells = 30000})
 	testing.expect(t, m.stats.capped)
 	run_mesher(&m, &thin, {cell = 1, threads = 1, no_refine = true})
-	testing.expect(t, m.stats.refined == 0 && !m.stats.capped && m.stats.thin > 0)
+	testing.expect(t, m.stats.refined == 0 && m.stats.sheet && m.stats.thin > 0)
 	run_mesher(&m, &thick, {cell = 1, threads = 1})
 	testing.expect(t, m.stats.refined == 0 && !m.stats.capped && m.stats.cell == 1)
 }
@@ -318,5 +318,67 @@ empty_parts_stay_empty :: proc(t: ^testing.T) {
 		defer sdf.mesher_free(&m)
 		run_mesher(&m, &k, {cell = 0.3, threads = 1})
 		testing.expectf(t, len(m.result.indices) == 0 && !m.stats.sheet && !m.stats.capped, "round %d: %v", round, m.stats)
+	}
+}
+
+@(test)
+first_meshes_keep_to_the_cap :: proc(t: ^testing.T) {
+	seed(t, 98)
+	k := kit_make(23)
+	defer kit_free(&k)
+	q := placed(&k, random_rigid(1))
+	shape(&k, .Sphere, q, 1, 20)
+	hole := placed(&k, random_rigid(4))
+	edit := len(k.params) - 3
+	join(&k, .Subtract, 0, shape(&k, .Cylinder, hole, 2, 4, 30, 0))
+	free, m, stepped: sdf.Mesher
+	sdf.mesher_init(&free)
+	defer sdf.mesher_free(&free)
+	sdf.mesher_init(&m)
+	defer sdf.mesher_free(&m)
+	sdf.mesher_init(&stepped)
+	defer sdf.mesher_free(&stepped)
+	run_mesher(&free, &k, {cell = 0.5, threads = 1})
+	whole := free.stats.triangles
+	testing.expect(t, !free.stats.capped && free.stats.cell == 0.5)
+	for cap in ([5]int{whole, whole - 1, whole / 3, whole / 9, 1000}) {
+		run_mesher(&m, &k, {cell = 0.5, threads = 1, max_triangles = cap})
+		testing.expectf(t, m.stats.triangles > cap / 3 && m.stats.triangles <= cap, "%d triangles under a cap of %d", m.stats.triangles, cap)
+		testing.expectf(t, m.stats.capped == (cap < whole) && (m.stats.cell == 0.5) == (cap == whole), "cap %d of %d: cell %v capped %v", cap, whole, m.stats.cell, m.stats.capped)
+		tape := run_mesher(&free, &k, {cell = m.stats.cell, threads = 1, max_triangles = whole * 4})
+		testing.expectf(t, same_mesh(&m.result, &free.result), "cap %d: not the mesh of cell %v", cap, m.stats.cell)
+		sdf.mesh_begin(&stepped, &tape, {cell = 0.5, threads = 3, max_triangles = cap})
+		for !sdf.mesh_step(&stepped, 0.2) {}
+		testing.expectf(t, same_mesh(&m.result, &stepped.result), "cap %d: steps and threads change the mesh", cap)
+	}
+	for _ in 0 ..< 4 {
+		k.params[edit] += 0.4
+		run_mesher(&m, &k, {cell = 0.5, threads = 1, max_triangles = whole / 3})
+		fresh: sdf.Mesher
+		sdf.mesher_init(&fresh)
+		defer sdf.mesher_free(&fresh)
+		run_mesher(&fresh, &k, {cell = 0.5, threads = 1, max_triangles = whole / 3})
+		testing.expect(t, same_mesh(&m.result, &fresh.result) && m.stats.cell == fresh.stats.cell)
+	}
+}
+
+@(test)
+fast_meshes_show_no_scraps :: proc(t: ^testing.T) {
+	seed(t, 99)
+	for round in 0 ..< 12 {
+		k := kit_make({32, 32, 32})
+		defer kit_free(&k)
+		q := placed(&k, random_rigid(3))
+		thick := [3]f32{0.02, 0.2, 0.5}
+		half := thick[round % 3] * 0.5
+		shape(&k, .Box, q, 1, 28, 20, half, 0)
+		m: sdf.Mesher
+		sdf.mesher_init(&m)
+		defer sdf.mesher_free(&m)
+		tape := kit_tape(&k)
+		run_mesher(&m, &k, {cell = sdf.auto_cell(tape.bounds, 44), threads = 1, no_refine = true})
+		want := f64(2 * (56 * 40 + 2 * half * 96))
+		got := sdf.mass_props(&m.result, 1).area
+		testing.expectf(t, m.stats.refined == 0 && abs(got / want - 1) < 0.03, "round %d: area %v want %v", round, got, want)
 	}
 }

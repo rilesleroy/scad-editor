@@ -14,6 +14,7 @@ OVERLAP_COLUMNS :: 8
 OVERLAP_COARSEST :: 6
 PIECE_DEPTH :: 4
 OVERLAP_DEPTH :: f32(2.5e-4)
+OVERLAP_DOUBT :: 0.02
 
 @(private)
 Curving :: enum u8 {
@@ -69,6 +70,7 @@ Overlap :: struct {
 	store:   []V,
 	prune:   Prune_Scratch,
 	volume:  f64,
+	doubt:   f64,
 	deepest: f32,
 	slack:   f32,
 	least:   f32,
@@ -313,7 +315,7 @@ apart :: proc "contextless" (a, b: Piece, ta, tb: ^Corners, x, y, z: V, half: co
 }
 
 @(private)
-overlap_cells :: proc(o: ^Overlap, cells: [][3]f32, half: core.Vec3, next: ^[dynamic][3]f32, crowded, last, coarse: bool) {
+overlap_cells :: proc(o: ^Overlap, cells: [][3]f32, half: core.Vec3, next: ^[dynamic][3]f32, crowded, last, settled, coarse: bool) {
 	for from := 0; from < len(cells); from += W {
 		count := min(W, len(cells) - from)
 		x, y, z: [W]f32
@@ -332,7 +334,7 @@ overlap_cells :: proc(o: ^Overlap, cells: [][3]f32, half: core.Vec3, next: ^[dyn
 		cut_a, cut_b := simd.lanes_ge(ahi, V(0)), simd.lanes_ge(bhi, V(0))
 		fa, fb := plane_batch(&o.a, vx, vy, vz), plane_batch(&o.b, vx, vy, vz)
 		bent: [W]u32
-		if !last {
+		if !settled {
 			slack := V(max(o.slack, -o.deepest * OVERLAP_ERROR))
 			low_a, low_b: Corners
 			bend_a, lift_a := bend_of(&o.a, vx, vy, vz, half, &fa, o.a.curve == .Convex, &low_a)
@@ -349,6 +351,7 @@ overlap_cells :: proc(o: ^Overlap, cells: [][3]f32, half: core.Vec3, next: ^[dyn
 		volumes: [W]f64
 		tried := false
 		waiting: [W]u32
+		unsure: [W]bool
 		for i in 0 ..< count {
 			if open[i] == 0 {
 				continue
@@ -358,7 +361,8 @@ overlap_cells :: proc(o: ^Overlap, cells: [][3]f32, half: core.Vec3, next: ^[dyn
 				tried = true
 				continue
 			}
-			if bent[i] == 0 && !coarse {
+			if (bent[i] == 0 || last) && !coarse {
+				unsure[i] = bent[i] != 0
 				volume, middle := clip_cell(&fa, &fb, i, by_a[i] != 0, by_b[i] != 0, half)
 				if volume > 0 || crowded {
 					if volume > 0 {
@@ -389,6 +393,7 @@ overlap_cells :: proc(o: ^Overlap, cells: [][3]f32, half: core.Vec3, next: ^[dyn
 			worst := simd.max(side_distance(&o.a, px, py, pz), side_distance(&o.b, px, py, pz))
 			depths := transmute([W]f32)worst
 			for i in 0 ..< count {
+				o.doubt += volumes[i] if unsure[i] else 0
 				if volumes[i] > 0 && depths[i] < 0 {
 					o.volume += volumes[i]
 					o.deepest = min(o.deepest, depths[i])
@@ -481,7 +486,7 @@ overlap_region :: proc(o: ^Overlap, half: core.Vec3, levels, cap: int, cells, ne
 		last := level == levels - 1 || settled || (crowded && full)
 		crowded ||= last || full
 		clear(next)
-		overlap_cells(o, cells[:], half, next, crowded, last, !last && OVERLAP_LEVELS - levels + 1 + level < OVERLAP_COARSEST)
+		overlap_cells(o, cells[:], half, next, crowded, last, settled, !last && OVERLAP_LEVELS - levels + 1 + level < OVERLAP_COARSEST)
 		cells^, next^ = next^, cells^
 		if len(cells) == 0 {
 			break
@@ -573,5 +578,13 @@ overlap :: proc(a, b: ^core.Tape, ma, mb: core.Mat4) -> f64 {
 		append(&cells, r.centre)
 		overlap_region(&o, r.half, OVERLAP_LEVELS - r.level + 1, share, &cells, &next)
 	}
-	return o.volume if o.deepest < -o.enough else 0
+	if o.deepest >= -o.enough {
+		return 0
+	}
+	if o.doubt > o.volume * OVERLAP_DOUBT {
+		if exact := shared_volume(a, b, ma, mb, bounds); exact > 0 {
+			return exact
+		}
+	}
+	return o.volume
 }

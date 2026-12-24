@@ -103,7 +103,7 @@ tape_of :: proc(m: ^Model) -> core.Tape {
 
 run :: proc(m: ^sdf.Mesher, t: ^core.Tape, cell: f32, threads: int) -> f64 {
 	start := time.tick_now()
-	sdf.mesh_begin(m, t, {cell = cell, threads = threads})
+	sdf.mesh_begin(m, t, {cell = cell, threads = threads, max_triangles = 4_000_000})
 	for !sdf.mesh_step(m, 1e9) {}
 	return time.duration_milliseconds(time.tick_since(start))
 }

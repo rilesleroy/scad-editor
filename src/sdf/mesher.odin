@@ -105,10 +105,14 @@ Mesher :: struct {
 	folds:      int,
 	made:       int,
 	over:       bool,
+	coarser:    bool,
 	swells:     int,
 	settled:    int,
 	solid:      int,
 	extent:     core.Aabb,
+	instrs:     [dynamic]core.Instr,
+	params:     [dynamic]f32,
+	tape:       core.Tape,
 	result:     core.Mesh,
 	stats:      Mesh_Stats,
 }
@@ -148,6 +152,8 @@ mesher_free :: proc(m: ^Mesher) {
 	delete(m.order)
 	delete(m.stitch)
 	delete(m.gone)
+	delete(m.instrs)
+	delete(m.params)
 	delete(m.result.vertices)
 	delete(m.result.indices)
 	m^ = {}
@@ -226,6 +232,7 @@ prepare :: proc(m: ^Mesher, s: Settings) {
 	m.stats = {}
 	m.made = 0
 	m.over = false
+	m.coarser = false
 	m.swells = 0
 	threads := s.threads if s.threads > 0 else crew_cores()
 	if m.crew.count + 1 != threads && s.threads > 0 {
@@ -246,9 +253,23 @@ prepare :: proc(m: ^Mesher, s: Settings) {
 	m.program = {}
 }
 
+@(private)
+keep_tape :: proc(m: ^Mesher, t: ^core.Tape) {
+	clear(&m.instrs)
+	clear(&m.params)
+	m.tape = {}
+	if t != nil {
+		append(&m.instrs, ..t.instrs)
+		append(&m.params, ..t.params)
+		m.tape = t^
+		m.tape.instrs, m.tape.params = m.instrs[:], m.params[:]
+	}
+}
+
 mesh_begin :: proc(m: ^Mesher, t: ^core.Tape, s: Settings) {
 	context.allocator = locked_allocator(&m.locked)
 	prepare(m, s)
+	keep_tape(m, t)
 	if t != nil && usable(t.bounds) && compile(&m.builder, t) {
 		begin(m, t.bounds, s)
 	}
@@ -717,6 +738,25 @@ finish :: proc(m: ^Mesher) -> bool {
 }
 
 @(private)
+coarsen :: proc(m: ^Mesher) {
+	crew_cancel(&m.crew)
+	clear(&m.roots)
+	clear(&m.work)
+	clear(&m.work_code)
+	clear(&m.stack)
+	clear(&m.order)
+	clear(&m.stitch)
+	for w in m.workers {
+		w.built = 0
+	}
+	m.stamp += 1
+	m.stats = {}
+	m.made = 0
+	m.coarser = true
+	begin_grid(m, m.grid.cell * COARSER)
+}
+
+@(private)
 give_up :: proc(m: ^Mesher) {
 	crew_cancel(&m.crew)
 	forget_all(m)
@@ -798,6 +838,10 @@ mesh_step :: proc(m: ^Mesher, budget_ms: f64) -> (done: bool) {
 				return false
 			}
 			if m.made > overflow_limit(m) {
+				if m.depth == 0 {
+					coarsen(m)
+					break
+				}
 				give_up(m)
 				return true
 			}
@@ -812,12 +856,20 @@ mesh_step :: proc(m: ^Mesher, budget_ms: f64) -> (done: bool) {
 			m.phase = .Layout
 		case .Layout:
 			layout(m)
-			if m.depth > 0 && m.stats.triangles > triangle_limit(m) {
-				give_up(m)
-				return true
+			if m.stats.triangles > triangle_limit(m) {
+				if m.depth > 0 {
+					give_up(m)
+					return true
+				}
+				if may_coarsen(m) {
+					coarsen(m)
+					break
+				}
+				m.coarser = true
 			}
+			m.stats.capped = m.coarser
 			levels := 0
-			if !m.settings.no_refine && too_thin(m) {
+			if !m.coarser && !m.settings.no_refine && too_thin(m) {
 				levels = levels_needed(m)
 				m.stats.capped = levels == 0
 			}

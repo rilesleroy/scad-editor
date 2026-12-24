@@ -117,10 +117,23 @@ label of whichever operand forms the surface. Every op must keep the field a low
 
 ## Meshing
 
-Sparse 8x8x8 bricks with narrow-band int8 distance and 8-bit material, hash indexed, following the reference SDF
-engine document. Octree descent evaluates the tape at a cell centre and drops branches that cannot matter inside the
+Sparse 8x8x8 bricks, hash indexed, following the reference SDF engine document with one deliberate change: a brick keeps
+the sign of each corner and the exact crossings and vertices on its surface, not an int8 distance and an 8-bit material.
+Rounded distances would move walls and blunt edges. Octree descent evaluates the tape at a cell centre and drops branches that cannot matter inside the
 cell (distance bound), so each brick runs a short pruned tape. Surface cells get a dual-contouring vertex so CAD edges stay
 sharp. Edits remesh only bricks whose pruned tape changed.
+
+A mesh never holds more than `max_triangles` (500,000 when it is 0; exports pass 4,000,000):
+
+- When the first mesh passes the cap, the cell grows by the square root of two until the mesh fits, and `stats.capped` is set.
+- When walls are thinner than the cell, up to three finer levels are tried. A finer mesh that passes the cap is dropped, the
+  coarser one is kept and `stats.capped` is set. `no_refine` turns these finer levels off.
+- When only scraps or nothing would be left of a part that has volume, the part is swollen by about one cell, meshed, and
+  every vertex is moved back onto the true walls. `stats.sheet` and `stats.capped` are set, with `no_refine` too. Such a mesh
+  is for showing: slots narrower than about two cells are filled in.
+
+Never weigh a capped mesh with `mass_props`. `mesher_props` and `measure` integrate the tape itself along rays when the mesh
+is capped and use the mesh otherwise. `gap` and `overlap` only read tapes.
 
 ## Package APIs
 
@@ -140,9 +153,11 @@ package sdf
 eval         :: proc(t: ^core.Tape, p: core.Vec3) -> f32
 eval_label   :: proc(t: ^core.Tape, p: core.Vec3) -> (d: f32, material: core.Material_Id, node: core.Node_Id)
 eval_grid    :: proc(t: ^core.Tape, origin: core.Vec3, step: f32, n: [3]int, out: []f32)
+eval_points  :: proc(t: ^core.Tape, points: []core.Vec3, out: []f32)
 normal       :: proc(t: ^core.Tape, p: core.Vec3) -> core.Vec3
 Settings     :: struct { cell: f32, max_cells: int, threads: int, max_triangles: int, no_refine: bool }
-Mesher       :: struct { ... }
+Mesh_Stats   :: struct { ..., vertices, triangles, thin, inward, refined: int, cell: f32, capped, sheet: bool }
+Mesher       :: struct { ..., stats: Mesh_Stats }
 mesher_init  :: proc(m: ^Mesher, allocator := context.allocator)
 mesher_free  :: proc(m: ^Mesher)
 mesh_begin   :: proc(m: ^Mesher, t: ^core.Tape, s: Settings)
@@ -152,6 +167,8 @@ mesh_now     :: proc(t: ^core.Tape, s: Settings, allocator := context.allocator)
 auto_cell    :: proc(b: core.Aabb, target := 96) -> f32
 raycast      :: proc(t: ^core.Tape, origin, dir: core.Vec3, tmax: f32) -> (hit: bool, dist: f32)
 mass_props   :: proc(m: ^core.Mesh, density: f32) -> core.Mass_Props
+mesher_props :: proc(m: ^Mesher, density: f32) -> core.Mass_Props
+measure      :: proc(t: ^core.Tape, s: Settings, density: f32) -> (r: core.Mass_Props, bounds: core.Aabb)
 gap          :: proc(a, b: ^core.Tape, ma, mb: core.Mat4) -> f32
 overlap      :: proc(a, b: ^core.Tape, ma, mb: core.Mat4) -> f64
 write_stl    :: proc(m: ^core.Mesh, allocator := context.allocator) -> []u8

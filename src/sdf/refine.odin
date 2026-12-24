@@ -14,8 +14,9 @@ SIZABLE :: f32(0.02)
 WALL_BATCH :: CHUNK * W / 2
 SWELL :: f32(0.9)
 SCRAP_THICKNESS :: 0.25
-SCRAP_SHARE :: 8
+SCRAP_SHARE :: 64
 SCRAP_TRIANGLES :: 256
+COARSER :: f32(math.SQRT_TWO)
 SETTLE_GROUP :: 512
 SETTLE_STEPS :: 6
 SWELL_TRIES :: 3
@@ -191,8 +192,14 @@ triangle_limit :: #force_inline proc "contextless" (m: ^Mesher) -> int {
 }
 
 @(private)
-overflow_limit :: #force_inline proc "contextless" (m: ^Mesher) -> int {
-	return 2 * triangle_limit(m) if m.depth > 0 else max(int)
+overflow_limit :: proc "contextless" (m: ^Mesher) -> int {
+	return 2 * triangle_limit(m) if m.depth > 0 || may_coarsen(m) else max(int)
+}
+
+@(private)
+may_coarsen :: proc "contextless" (m: ^Mesher) -> bool {
+	size := m.bounds.max - m.bounds.min
+	return m.depth == 0 && m.grid.cell * COARSER < max(size.x, size.y, size.z) * 0.25
 }
 
 @(private)
@@ -259,7 +266,7 @@ missing_walls :: proc(m: ^Mesher) -> bool {
 	if m.stats.triangles == 0 {
 		return true
 	}
-	if m.settings.no_refine || (m.stats.thin * SCRAP_SHARE <= m.stats.vertices && m.stats.triangles > SCRAP_TRIANGLES) {
+	if m.stats.thin * SCRAP_SHARE <= m.stats.vertices && m.stats.triangles > SCRAP_TRIANGLES {
 		return false
 	}
 	solid := mass_props(&m.result, 1)

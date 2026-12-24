@@ -137,18 +137,13 @@ part_measure :: proc(s: ^core.Session, p: ^core.Part_Out) -> Mass_Entry {
 		bounds = p.tape.bounds,
 	}
 	if len(p.tape.instrs) > 0 && !core.aabb_empty(p.tape.bounds) {
-		m := sdf.mesh_now(&p.tape, {cell = mass_cell(p.tape.bounds), threads = 1})
-		defer core.mesh_destroy(&m)
-		if len(m.indices) > 0 {
-			props := sdf.mass_props(&m, 1)
+		props, bounds := sdf.measure(&p.tape, {cell = mass_cell(p.tape.bounds), threads = 1}, 1)
+		if props.volume > 0 && !core.aabb_empty(bounds) {
 			e.volume = props.volume
 			e.area = props.area
 			e.center = props.center
 			e.inertia = props.inertia
-			e.bounds = core.EMPTY_AABB
-			for v in m.vertices {
-				core.aabb_add(&e.bounds, v.pos)
-			}
+			e.bounds = bounds
 		} else {
 			e.bounds = {}
 		}

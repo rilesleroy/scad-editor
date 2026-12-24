@@ -260,7 +260,7 @@ meshes_update :: proc(m: ^Meshes, scene: ^core.Scene, shown: []bool, live: bool,
 			break
 		}
 		e := meshes_store(m, m.job.hash, sdf.mesh_result(mesher), m.job.quality)
-		e.thin = m.job.quality == .Fine && mesher.stats.capped
+		e.thin = m.job.quality == .Fine && mesher.stats.capped && mesher.stats.thin > 0
 		m.latest[m.job.key] = m.job.hash
 		m.job.active = false
 		m.built += 1
