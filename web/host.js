@@ -396,6 +396,11 @@
 		}
 		deliver();
 		const printable = name.length === 1 || name === "Space";
+		if (event.type === "keydown" && printable && !command && !event.altKey && document.activeElement !== typing) {
+			event.preventDefault();
+			type(event.key);
+			return;
+		}
 		if (event.type === "keydown" && ((command && "sofgkpzy".includes(name.toLowerCase())) || (!printable && !/^F\d+$/.test(name)))) {
 			event.preventDefault();
 		}

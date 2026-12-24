@@ -294,6 +294,19 @@ RESERVED_WORDS := []string {
 }
 
 to_identifier :: proc(s: string) -> string {
+	text := plain_name(s)
+	if core.kind_from_word(text) != .None {
+		return ""
+	}
+	for w in RESERVED_WORDS {
+		if w == text {
+			return ""
+		}
+	}
+	return text
+}
+
+plain_name :: proc(s: string) -> string {
 	b := strings.builder_make(context.temp_allocator)
 	for c in strings.trim_space(s) {
 		switch c {
@@ -311,14 +324,6 @@ to_identifier :: proc(s: string) -> string {
 	}
 	if text[0] >= '0' && text[0] <= '9' && !digit_name(text) {
 		text = strings.concatenate({"_", text}, context.temp_allocator)
-	}
-	if core.kind_from_word(text) != .None {
-		return ""
-	}
-	for w in RESERVED_WORDS {
-		if w == text {
-			return ""
-		}
 	}
 	return text
 }

@@ -1,10 +1,10 @@
 package main
 
-import "../stub"
 import "core:fmt"
 import "core:os"
 import "core:strconv"
 import "core:strings"
+import "z:app"
 import "z:platform"
 
 USAGE :: `usage: zcad [file.zcad | file.z] [options]
@@ -30,7 +30,7 @@ main :: proc() {
 		fmt.eprintln(USAGE)
 		os.exit(2)
 	}
-	platform.run(stub.callbacks(), options)
+	platform.run(app.callbacks(), options)
 }
 
 parse_arguments :: proc(arguments: []string) -> (options: platform.Options, message: string) {

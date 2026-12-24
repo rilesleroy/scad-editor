@@ -344,7 +344,7 @@ toasts_build :: proc(c: ^Ctx) {
 			return
 		}
 	}
-	i, _ := open(c, .Column, {gap = 8, align = .Center, at = at_top(16)}, TOAST_ID, false)
+	i, _ := open(c, .Column, {gap = 8, align = .Center, at = at_top(max(c.toast_top, 16))}, TOAST_ID, false)
 	c.boxes[i].z = 200
 	previous: u64
 	for _ in 0 ..< MAX_TOASTS {

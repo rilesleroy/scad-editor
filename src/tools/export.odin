@@ -80,11 +80,9 @@ run_export :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
 	files_clear(state_of(s))
 	format := arg_text(&c, "format")
 	quality := arg_text(&c, "quality", "normal")
-	base := arg_text(&c, "name", "model")
-	if clean := to_identifier(base); clean != "" {
-		base = clean
-	} else {
-		return failf("\"%s\" cannot be used as a file name.", base)
+	base := plain_name(arg_text(&c, "name", "model"))
+	if base == "" {
+		base = "model"
 	}
 	switch format {
 	case "source":

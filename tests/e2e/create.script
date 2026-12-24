@@ -1,0 +1,15 @@
+settle 300
+shot start.png
+key ctrl+N
+settle
+prompt add a 20x10x5 box and drill a 3mm hole through it
+settle 400
+shot created.png
+click 1342 34
+settle 60
+click 1300 256
+settle 200
+prompt undo
+settle
+shot undone.png
+quit

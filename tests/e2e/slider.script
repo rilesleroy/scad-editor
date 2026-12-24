@@ -1,0 +1,17 @@
+settle 300
+key ctrl+P
+settle 200
+shot adjust.png
+drag 1219 145 1300 145 20
+settle 300
+shot slid.png
+key ctrl+P
+settle
+click 1342 34
+settle 60
+click 1300 256
+settle 200
+key ctrl+Z
+settle 300
+shot undone.png
+quit

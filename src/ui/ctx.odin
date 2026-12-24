@@ -180,7 +180,6 @@ Ctx :: struct {
 	press_pos:            Vec2,
 	press_time:           f64,
 	moved:                bool,
-	down:                 bool,
 	hot:                  Id,
 	active:               Id,
 	focus:                Id,
@@ -255,6 +254,7 @@ Ctx :: struct {
 	ghosts:               [MAX_GHOSTS]Ghost,
 	toasts:               [MAX_TOASTS]Toast,
 	toast_serial:         u64,
+	toast_top:            f32,
 	pen:                  Pen,
 	ring:                 Spring(Vec4),
 	ring_alpha:           f32,
@@ -742,7 +742,7 @@ hit_test :: proc(c: ^Ctx, p: Vec2) -> ^Hit {
 		return found
 	}
 	#reverse for &h in c.hits {
-		if found != nil && h.z < found.z {
+		if &h == found {
 			break
 		}
 		if .Hit in h.flags && rect_has(h.vis, p) {
@@ -753,7 +753,7 @@ hit_test :: proc(c: ^Ctx, p: Vec2) -> ^Hit {
 		best: ^Hit
 		best_distance := f32(1e9)
 		#reverse for &h in c.hits {
-			if found != nil && h.z < found.z {
+			if &h == found {
 				break
 			}
 			if .Hit not_in h.flags || h.target.z <= 0 || h.target.w <= 0 {

@@ -1,8 +1,8 @@
 package main
 
-import "../stub"
+import "z:app"
 import "z:platform"
 
 main :: proc() {
-	platform.run(stub.callbacks())
+	platform.run(app.callbacks())
 }
