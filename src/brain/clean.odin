@@ -218,7 +218,7 @@ fix_homophone :: proc(w: ^Clean_Word, prev, next: string, k: int) {
 	case "to", "too":
 		if between_dims(prev, next) && (w.low == "too" || !is_numberish(next)) {
 			set(w, "2")
-		} else if unit_next || (w.low == "too" && one_of(next, COUNTED_NOUNS[:])) || prev == "point" {
+		} else if unit_next || (w.low == "too" && one_of(next, COUNTED_NOUNS[:])) || prev == "point" || (next == "point" && (prev == "to" || prev == "too")) {
 			set(w, "2")
 		}
 	case "for", "fore":
@@ -228,7 +228,7 @@ fix_homophone :: proc(w: ^Clean_Word, prev, next: string, k: int) {
 			set(w, "4")
 		}
 	case "ate":
-		if between_dims(prev, next) || unit_next || prev == "point" || prev == "to" || prev == "radius" || prev == "diameter" {
+		if between_dims(prev, next) || unit_next || prev == "point" || prev == "to" || prev == "radius" || prev == "diameter" || prev == "height" || prev == "width" || prev == "length" || prev == "depth" || prev == "thickness" {
 			set(w, "8")
 		}
 	case "won":

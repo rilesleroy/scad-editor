@@ -121,7 +121,10 @@ perforate {it}
 (make|drill) holes {len} from (each|the) edge
 put bolt holes in {it}
 {cnt} evenly spaced holes in {it}`},
-	{"add_pattern", `repeat {it} {cnt} times
+	{"add_pattern", `(make|create|add) a (ring|circle) of {cnt} {part}s [with radius {len}|{len} across]
+(ring|circle) of {cnt} {part}s (around|with radius|at radius) {len}
+(put|place|space) {cnt} {part}s (in a circle|in a ring|around a circle) [of radius {len}]
+repeat {it} {cnt} times
 repeat {it} {cnt} times along (x|y|z)
 repeat {it} {cnt} times every {len}
 (make|create|add) a (row|line|column) of {cnt} (of them|{shape}s|{part}s|)
@@ -149,7 +152,8 @@ tile {it} {dim2}
 space {cnt} of them {len} apart
 distribute {cnt} {part}s evenly
 bolt circle of {cnt} holes`},
-	{"boolean", `the (overlap|intersection|union|difference) (of|between) {ref} and {ref}
+	{"boolean", `[keep] [the] (overlap|intersection) (of|between) [the] {shape} and [the] {shape}
+the (overlap|intersection|union|difference) (of|between) {ref} and {ref}
 (keep|only|just) the overlap (of|between) {ref} and {ref}
 {ref} minus {ref}
 {ref} plus {ref}
@@ -222,7 +226,10 @@ it should be hollow [inside]
 dont make {it} solid
 make {it} thin walled {len}
 hollow inside`},
-	{"set_field", `make the {part} {dimname} {len}
+	{"set_field", `set the (elbow|shoulder|wrist|hinge|{part}) [joint] limits to {num} and {num}
+(limit|restrict) the (elbow|shoulder|wrist|hinge) to {num} (to|and) {num} [degrees]
+set the (elbow|shoulder|wrist|hinge) (minimum|maximum|min|max) to {deg}
+make the {part} {dimname} {len}
 make the {shape} {dimname} {len}
 {it} {dimname} (to|=|should be|needs to be) {len}
 (stretch|lengthen|extend) it out to {len} [long|wide|tall]
@@ -412,7 +419,8 @@ same (thing|again|part) [on the other side]
 make two of {it}
 two of those
 do {it} again {len} over`},
-	{"delete", `get {one} out of (here|there|the scene|the model|the way)
+	{"delete", `(scrap|bin|trash|ditch|nuke|kill|toss|chuck) (the {part}|{ref}|{shape}|it)
+get {one} out of (here|there|the scene|the model|the way)
 take {one} out of (here|the model)
 delete {one}
 (remove|erase|trash|scrap|drop|kill|discard|destroy|ditch|lose|nuke|bin) {one}
@@ -430,7 +438,7 @@ we dont need {one}
 (delete|remove) the {net} trace
 delete that part
 (remove|delete) the board`},
-	{"hide_show", `hide {it}
+	{"set_visibility", `hide {it}
 show {it}
 unhide {it}
 show {it} again
@@ -664,6 +672,30 @@ electrical rule[s] [check]
 did i (miss|forget) any (connections|wires|pins)
 does the circuit pass erc
 whats not connected`},
+	{"add_supply", `(add|create|put|attach) a {num} volt supply [to {net}]
+(add|create|attach|connect) a (power supply|voltage source|current source|battery|bench supply|supply) [of {num}V] [to|on|between] [{net}] [and {net}]
+(power|supply|feed) {net} (with|from|at) {num} (V|volts|volt)
+(power|supply) the (board|circuit) (with|from|at) {num} (V|volts)
+{num} (V|volt) (supply|source|battery) (on|between|to|across) {net} [and {net}]
+apply {num} volts (to|across) {net}
+(add|create) a (sine|square|pulse|pwm) (source|signal|generator) [on {net}] [at {num} hertz]
+drive {net} with a {num} (khz|hz) (square wave|pwm|sine wave)
+add a {num} (amp|milliamp) current source
+set up a battery (of|at) {num} volts`},
+	{"add_probe", `(add|put|place|attach|stick) a (probe|voltage probe|scope probe|test probe) (on|at|to) {net}
+probe {net}
+(add|put) a probe [called {name}]
+watch the voltage (on|at|of) {net}
+monitor {net}
+put the scope on {net}
+add a (voltage|scope) probe`},
+	{"move_into", `(put|move|place|nest) {it} (into|inside) the {name} (part|group|union)
+reparent {it} (to|under|into) {ref}
+make {it} a child of {ref}
+(nest|group) {it} (under|inside|into) {ref}
+make {it} part of {ref}
+move {it} into {ref}
+attach {it} under {ref} in the tree`},
 	{"simulate", `simulate
 simulate (it|the circuit|the board|this|that circuit)
 (run|do|start) (a|the) (simulation|sim|circuit simulation|spice simulation|transient|dc simulation|dc sweep|transient analysis)
@@ -888,13 +920,16 @@ something to hold (a|the|my) (sensor|camera)`},
 (make|build|design) (a|an) (board|pcb|circuit|circuit board) (with|for|that has|to light) ({cnt} leds|an led and a resistor|a led and resistor|some leds|an led)
 (make|build|design) (a|an) (board|pcb|circuit) that (blinks|lights up|flashes) [an led|leds]
 simple led circuit
-(blinking|flashing) led (circuit|board)`},
+(blinking|flashing) led (circuit|board)
+{add} {a} led (board|pcb)`},
 	{"template:motor_driver", `(make|build|design|create|give me|i want|i need|generate) (a|an|me a) [little|small|dual|stepper|brushed|{dim2}] (motor driver board|motor driver|motor driver pcb|motor controller|motor controller board|h bridge|h bridge board|esc|motor control board|motor driver circuit)
 (motor driver|motor controller|h bridge|motor driver board|motor driver pcb) [{dim2}|for {cnt} motors]
 (make|build|design) (a|an) (board|pcb|circuit|circuit board) (that drives|to drive|to control|for driving|for|that controls) (a motor|{cnt} motors|dc motors|two motors|a stepper|motors)
 (board|pcb|circuit) (to drive|that drives|for) [the|my|a|two] motor(s|)
 drv8833 board
-(dual|single) h bridge (board|pcb)`},
+(dual|single) h bridge (board|pcb)
+[make|build|add|give me] [a|one|another] motor (driver|controller) (board|pcb)
+{add} {a} motor (driver|controller) (board|pcb)`},
 	{"@design", `(design|make|build|create) (a|an) (drone|quadcopter|hexapod|robot dog|walking robot|gimbal|gearbox|robot hand) with (folding arms|six legs|five fingers|a camera|two motors|long legs|a {num} to {num} ratio|{cnt} {part}s)
 (design|make|build) a planetary gearbox [with a {num} to {num} ratio]
 make the {part} look (sleeker|better|cooler|more modern|nicer|more aggressive)

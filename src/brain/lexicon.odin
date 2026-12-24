@@ -99,7 +99,7 @@ COMPONENTS := [?]Component_Word {
 	{"pushbutton", "sw", "button", "", 0},
 	{"header", "conn", "header", "", 4},
 	{"connector", "conn", "header", "", 4},
-	{"jst", "conn", "jst", "", 2},
+	{"jst", "conn", "jst_ph", "", 2},
 	{"terminal", "conn", "header", "", 2},
 	{"usb", "conn", "usbc", "", 0},
 	{"usbc", "conn", "usbc", "", 0},
@@ -124,7 +124,7 @@ COMPONENTS := [?]Component_Word {
 	{"tb6612", "ic", "tssop24", "TB6612", 0},
 	{"drv8825", "ic", "tssop28", "DRV8825", 0},
 	{"mpu6050", "ic", "qfn24", "MPU6050", 0},
-	{"bme280", "ic", "lga8", "BME280", 0},
+	{"bme280", "ic", "module", "BME280", 0},
 	{"imu", "ic", "qfn24", "MPU6050", 0},
 	{"555", "ic", "soic8", "NE555", 0},
 	{"ne555", "ic", "soic8", "NE555", 0},
@@ -133,7 +133,7 @@ COMPONENTS := [?]Component_Word {
 
 FOOTPRINTS := [?]string {
 	"0201", "0402", "0603", "0805", "1206", "1210", "sot23", "sot223", "soic8", "soic16", "sop8", "tssop16", "tssop20", "qfn16", "qfn24", "qfn32", "qfn48", "qfn56",
-	"lqfp32", "lqfp48", "lqfp64", "qfp48", "dip8", "dip16", "usbc", "sod123", "bga", "header", "jst",
+	"lqfp32", "lqfp48", "lqfp64", "qfp48", "dip8", "dip16", "usbc", "sod123", "bga", "bga64", "2512", "sma", "dpak", "msop8", "ssop20", "sod323", "jst_ph", "jst_sh", "led_0603", "led_0805", "led_5mm",
 }
 
 Material_Word :: struct {

@@ -12,6 +12,7 @@ import "z:brain"
 BUCKETS :: 8192
 SAMPLES :: 520
 EPOCHS :: 14
+TEMPERATURE :: 2.2
 OUTPUT :: "assets/brain.bin"
 
 Example :: struct {
@@ -188,6 +189,8 @@ build_words :: proc() -> []string {
 	return out[:]
 }
 
+BUILT_NAMES := [?]string{"motor_driver", "led_board", "gripper", "motor_bracket", "chassis", "wheel", "wheel_left1", "gear", "sensor_mount", "arm_base", "case", "lid", "palm"}
+
 EXTRA_WORDS :: "here there where every between underneath beneath outside inside around across along against within without through toward towards before after during while because should would could might must will shall cannot these those their there other others such same different very really quite only just maybe perhaps still already again yet also both either neither each few many much more most less least enough several various whole entire half third quarter first second last next previous current other bigger biggest smallest printed printing machine machined screw screws bolt bolts nut nuts washer bearing bearings insert inserts thread threads threaded cable cables battery voltage current power signal ground sensor sensors robot robots something anything nothing everything someone thing things make makes making made look looks looking want wants wanted need needs needed like likes liked keep keeps kept leave leaves left right"
 
 main :: proc() {
@@ -227,6 +230,9 @@ main :: proc() {
 					}
 				}
 				names.list = known[:]
+			}
+			if strings.has_prefix(p.class, brain.TEMPLATE_PREFIX) && rand.float32() < 0.25 {
+				names.list = BUILT_NAMES[:]
 			}
 			append(&examples, Example{class, prepare(&model, text, names, context.allocator)})
 			free_all(context.temp_allocator)
@@ -303,7 +309,7 @@ main :: proc() {
 	put(&out, u32(n))
 	put(&out, u32(len(model.words)))
 	put(&out, BUCKETS)
-	put(&out, transmute(u32)f32(1))
+	put(&out, transmute(u32)f32(TEMPERATURE))
 	for c in classes {
 		append(&out, u8(len(c)))
 		append(&out, c)

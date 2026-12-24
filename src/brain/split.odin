@@ -118,6 +118,10 @@ verb_at :: proc(tokens: []Token, j: int) -> bool {
 	}
 	if j + 1 < len(tokens) {
 		n := tokens[j + 1].low
+		face := j + 2 < len(tokens) && n == "the" ? tokens[j + 2].low : n
+		if t.low == "open" && one_of(face, []string{"top", "bottom", "front", "back", "left", "right", "face"}) {
+			return false
+		}
 		if (t.low == "round" || t.low == "drill" || t.low == "cut" || t.low == "shell" || t.low == "mirror" || t.low == "check") && one_of(n, NOUN_AFTER[:]) && t.low != "cut" && t.low != "drill" {
 			return false
 		}

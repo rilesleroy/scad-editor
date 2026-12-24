@@ -8,6 +8,7 @@ import "z:tools"
 
 ACCEPT_PROB :: f32(0.42)
 ACCEPT_MARGIN :: f32(0.12)
+CLEAR_PROB :: f32(0.85)
 OTHER_CLASS :: "@none"
 DESIGN_CLASS :: "@design"
 TEMPLATE_PREFIX :: "template:"
@@ -104,6 +105,7 @@ Brain :: struct {
 	llm:       Llm_State,
 	recent:    [dynamic]string,
 	ticks:     u64,
+	stale:     [dynamic]u32,
 }
 
 init :: proc(b: ^Brain, host: ^core.Host) {
@@ -112,6 +114,7 @@ init :: proc(b: ^Brain, host: ^core.Host) {
 	mem.dynamic_arena_init(&b.arena, block_allocator = b.allocator, array_allocator = b.allocator, block_size = 64 * 1024, out_band_size = 16 * 1024)
 	model_read(&b.model, MODEL_BYTES, b.allocator)
 	b.recent = make([dynamic]string, b.allocator)
+	b.stale = make([dynamic]u32, b.allocator)
 	b.phase = .Idle
 	reset_run(b)
 }
@@ -122,6 +125,7 @@ destroy :: proc(b: ^Brain) {
 		delete(r, b.allocator)
 	}
 	delete(b.recent)
+	delete(b.stale)
 	delete(b.jev.model, b.allocator)
 	llm_free(b)
 	mem.dynamic_arena_destroy(&b.arena)
@@ -134,7 +138,32 @@ scratch :: proc(b: ^Brain) -> mem.Allocator {
 }
 
 @(private)
+abandon_request :: proc(b: ^Brain) {
+	if b.request.kind != .None && b.request.waiting {
+		append(&b.stale, b.request.id)
+	}
+	b.request = {}
+}
+
+@(private)
+drain_stale :: proc(b: ^Brain) {
+	if !online(b) {
+		clear(&b.stale)
+		return
+	}
+	for i := 0; i < len(b.stale); {
+		response, known := b.host.http_poll(b.stale[i])
+		if !known || response.done {
+			unordered_remove(&b.stale, i)
+			continue
+		}
+		i += 1
+	}
+}
+
+@(private)
 reset_run :: proc(b: ^Brain) {
+	abandon_request(b)
 	mem.dynamic_arena_free_all(&b.arena)
 	a := scratch(b)
 	b.segments = make([dynamic]Segment, 0, 4, a)
@@ -142,7 +171,6 @@ reset_run :: proc(b: ^Brain) {
 	b.choices = make([dynamic]Choice, 0, 8, a)
 	b.labels = make([dynamic]string, 0, 8, a)
 	b.at = 0
-	b.request = {}
 	b.note = ""
 	b.jev.asked = false
 	llm_reset(b)
@@ -159,7 +187,7 @@ submit :: proc(b: ^Brain, s: ^core.Session, prompt: string) {
 }
 
 cancel :: proc(b: ^Brain) {
-	b.request = {}
+	abandon_request(b)
 	if b.phase != .Idle && b.phase != .Done && b.phase != .Failed {
 		set_phase(b, .Failed, "Stopped.")
 	}
@@ -190,6 +218,9 @@ busy :: proc(b: ^Brain) -> bool {
 
 tick :: proc(b: ^Brain, s: ^core.Session) -> (changed: bool) {
 	b.ticks += 1
+	if len(b.stale) > 0 {
+		drain_stale(b)
+	}
 	switch b.phase {
 	case .Idle, .Need_Choice, .Done, .Failed:
 		return false
@@ -305,12 +336,56 @@ route_segment :: proc(b: ^Brain, s: ^core.Session, text: string) -> (g: Segment)
 	g.confidence = scores[0].prob
 	g.sure = scores[0].prob >= ACCEPT_PROB && scores[0].prob - scores[1].prob >= ACCEPT_MARGIN
 	adjust_route(b, s, &g)
+	known, strange := word_evidence(&b.model, g.tokens, names)
+	if strange > 0 && (known == 0 || strange >= known && g.confidence < CLEAR_PROB) {
+		g.sure = false
+	}
+	if g.class == "clear_model" && (g.confidence < CLEAR_PROB || mentions_name(g.tokens, names)) {
+		g.sure = false
+	}
 	if g.class[0] != '@' {
 		if _, ok := tools.find(class_tool(g.class)); !ok {
 			g.sure = false
 		}
 	}
 	return
+}
+
+FUNCTION_WORDS := [?]string {
+	"the", "a", "an", "it", "that", "this", "them", "those", "these", "and", "or", "of", "to", "my", "on", "in", "at", "with", "for", "by", "is", "please", "some", "all", "from", "into", "onto", "up", "out",
+}
+
+@(private)
+word_evidence :: proc(m: ^Model, tokens: []Token, names: Names) -> (known, strange: int) {
+	for i := 0; i < len(tokens); i += 1 {
+		t := tokens[i]
+		if t.kind != .Word || len(t.low) < 2 || one_of(t.low, FUNCTION_WORDS[:]) {
+			continue
+		}
+		if _, count := match_name(names, tokens, i); count > 0 {
+			i += count - 1
+			continue
+		}
+		if _, shaped := shape_of(t.low); shaped || is_refdes(t.low) || is_pin_ref(t.low) || is_net_word(t.low) {
+			continue
+		}
+		if known_word(m, t.low) || known_word(m, stem(t.low)) || strings.contains_rune(t.low, '_') {
+			known += 1
+		} else if len(t.low) >= 3 {
+			strange += 1
+		}
+	}
+	return
+}
+
+@(private)
+mentions_name :: proc(tokens: []Token, names: Names) -> bool {
+	for i in 0 ..< len(tokens) {
+		if _, count := match_name(names, tokens, i); count > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 @(private)
@@ -406,9 +481,10 @@ closing_note :: proc(b: ^Brain) -> string {
 	}
 	parts := make([dynamic]string, 0, 8, context.temp_allocator)
 	for st in b.steps {
-		if st.result.message != "" {
-			append(&parts, st.result.message)
+		if st.result.message == "" || len(parts) > 0 && parts[len(parts) - 1] == st.result.message {
+			continue
 		}
+		append(&parts, st.result.message)
 	}
 	return strings.join(parts[:], " ", context.temp_allocator)
 }

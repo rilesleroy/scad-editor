@@ -523,6 +523,46 @@ open_pin :: proc(r: ^Reader, comp: core.Node_Id, avoid: []string) -> string {
 	return len(names) > 0 ? names[0] : "1"
 }
 
+PIN_WORDS := [?][3]string {
+	{"anode", "A", "2"},
+	{"positive", "A", "2"},
+	{"a", "A", "2"},
+	{"cathode", "K", "1"},
+	{"negative", "K", "1"},
+	{"k", "K", "1"},
+	{"c", "K", "1"},
+	{"gate", "G", ""},
+	{"drain", "D", ""},
+	{"source", "S", ""},
+	{"base", "B", ""},
+	{"collector", "C", ""},
+	{"emitter", "E", ""},
+}
+
+@(private)
+known_pin :: proc(r: ^Reader, node: core.Node_Id, pin: string) -> string {
+	if node == core.NONE_NODE {
+		return pin
+	}
+	names := tools.pin_names(tools.board_out(r.s, tools.enclosing(r.d, node, {.Board})), tools.name_of(r.d, node))
+	for n in names {
+		if strings.equal_fold(n, pin) {
+			return n
+		}
+	}
+	for w in PIN_WORDS {
+		if !strings.equal_fold(pin, w[0]) {
+			continue
+		}
+		for n in names {
+			if strings.equal_fold(n, w[1]) || (len(names) == 2 && n == w[2]) {
+				return n
+			}
+		}
+	}
+	return pin
+}
+
 read_pins :: proc(r: ^Reader) -> []string {
 	out := make([dynamic]string, 0, 4, context.temp_allocator)
 	for i := 0; i < len(r.tokens); i += 1 {
@@ -532,7 +572,9 @@ read_pins :: proc(r: ^Reader) -> []string {
 		}
 		if is_pin_ref(t.low) {
 			dot := strings.index_byte(t.raw, '.')
-			append(&out, strings.concatenate({strings.to_upper(t.raw[:dot], context.temp_allocator), t.raw[dot:]}, context.temp_allocator))
+			owner := strings.to_upper(t.raw[:dot], context.temp_allocator)
+			pin := known_pin(r, core.find_named(r.d, owner, .Comp), t.raw[dot + 1:])
+			append(&out, strings.concatenate({owner, ".", pin}, context.temp_allocator))
 			continue
 		}
 		comp := t.low
@@ -568,34 +610,8 @@ read_pins :: proc(r: ^Reader) -> []string {
 			} else {
 				pin = open_pin(r, node, out[:])
 			}
-		} else if node != core.NONE_NODE {
-			names := tools.pin_names(tools.board_out(r.s, tools.enclosing(r.d, node, {.Board})), tools.name_of(r.d, node))
-			alias := ""
-			switch strings.to_lower(pin, context.temp_allocator) {
-			case "anode", "positive":
-				alias = "A"
-			case "cathode", "negative":
-				alias = "K"
-			case "gate":
-				alias = "G"
-			case "drain":
-				alias = "D"
-			case "source":
-				alias = "S"
-			case "base":
-				alias = "B"
-			case "collector":
-				alias = "C"
-			case "emitter":
-				alias = "E"
-			}
-			if alias != "" {
-				for n in names {
-					if strings.equal_fold(n, alias) {
-						pin = n
-					}
-				}
-			}
+		} else {
+			pin = known_pin(r, node, pin)
 		}
 		append(&out, strings.concatenate({upper, ".", pin}, context.temp_allocator))
 	}

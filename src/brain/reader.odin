@@ -109,6 +109,8 @@ Ref :: struct {
 	count: int,
 	node:  core.Node_Id,
 	named: bool,
+	kind:  core.Kind,
+	maybe: []core.Node_Id,
 }
 
 Reader :: struct {
@@ -430,7 +432,7 @@ read_quantities :: proc(r: ^Reader) {
 COUNTED := [?]string {
 	"holes", "hole", "copies", "copy", "times", "of", "vias", "cubes", "boxes", "spheres", "cylinders", "pegs", "resistors", "capacitors", "caps", "leds", "buttons", "items", "instances", "screws", "bolts",
 	"posts", "standoffs", "rods", "discs", "disks", "rings", "cones", "blocks", "balls", "wheels", "motors", "headers", "connectors", "diodes", "transistors", "mosfets", "openings", "slots", "evenly", "equally", "plates", "bars",
-	"steps", "mounting", "switches", "chips", "servos", "axis", "axes", "dof", "joint", "joints", "wheeled", "fingers", "finger", "channel", "channels",
+	"mounting", "switches", "chips", "servos", "dof", "wheeled", "fingers", "finger", "channel", "channels",
 }
 
 @(private)
@@ -438,6 +440,12 @@ read_count :: proc(r: ^Reader) {
 	for &q in r.quantities {
 		if (q.unit != .None && q.unit != .Factor) || q.label != .None || q.value < 1 || q.value > 1000 || q.value != f64(int(q.value)) {
 			continue
+		}
+		if (q.unit == .Factor && one_of(r.g.class, []string{"add_pattern", "duplicate", "cut_hole", "add_component", "add_shape"})) || is_word(r, q.token + 1, "axis", "axes", "joint", "joints", "steps") {
+			r.count = int(q.value)
+			q.used = true
+			q.label = .Taken
+			return
 		}
 		for k in q.token + 1 ..< min(len(r.tokens), q.token + 6) {
 			t := r.tokens[k]
@@ -477,6 +485,55 @@ new_item_word :: proc(r: ^Reader, i: int) -> bool {
 }
 
 @(private)
+find_component :: proc(r: ^Reader, type: string) -> core.Node_Id {
+	found := core.NONE_NODE
+	for id in tools.nodes_of(r.d, core.ROOT, {.Comp}) {
+		if tools.prop_word(r.d, id, .Type) != type {
+			continue
+		}
+		if found != core.NONE_NODE {
+			return core.NONE_NODE
+		}
+		found = id
+	}
+	return found
+}
+
+@(private)
+likely_node :: proc(r: ^Reader, kind: core.Kind) -> (core.Node_Id, []core.Node_Id) {
+	all := tools.nodes_of(r.d, core.ROOT, {kind})
+	if len(all) == 0 {
+		return core.NONE_NODE, nil
+	}
+	for id in tools.current_nodes(r.s, tools.EVERYTHING) {
+		inside := core.NONE_NODE
+		count := 0
+		for n in all {
+			if n == id {
+				return n, all
+			}
+			for up := r.d.nodes[n].parent; up != core.NONE_NODE && up != core.ROOT; up = r.d.nodes[up].parent {
+				if up == id {
+					inside = n
+					count += 1
+					break
+				}
+			}
+		}
+		if count == 1 {
+			return inside, all
+		}
+	}
+	loose := core.NONE_NODE
+	for n in all {
+		if r.d.nodes[n].parent == core.ROOT {
+			loose = n
+		}
+	}
+	return loose, all
+}
+
+@(private)
 read_refs :: proc(r: ^Reader) {
 	names := doc_names(r.s)
 	making := one_of(r.g.class, []string{"add_shape", "add_component", "add_board"})
@@ -501,6 +558,12 @@ read_refs :: proc(r: ^Reader) {
 		if making && !is_word(r, i - 1, "the") {
 			continue
 		}
+		if part, is_part := component_of(t.low); is_part && !making && is_word(r, i - 1, "the", "that", "this", "my") {
+			if id := find_component(r, part.type); id != core.NONE_NODE {
+				append(&r.refs, Ref{text = tools.name_of(r.d, id), token = i, count = 1, node = id, named = true})
+				continue
+			}
+		}
 		s, shaped := shape_of(t.low)
 		if !shaped && !is_word(r, i, "hole", "holes", "cut", "pattern", "joint", "board", "pcb", "via", "trace", "zone") {
 			continue
@@ -522,7 +585,7 @@ read_refs :: proc(r: ^Reader) {
 			phrase = strings.concatenate({r.tokens[i - 1].low, " ", phrase}, context.temp_allocator)
 			first = i - 1
 		}
-		append(&r.refs, Ref{text = phrase, token = first, count = i - first + 1})
+		append(&r.refs, Ref{text = phrase, token = first, count = i - first + 1, kind = shaped && first == i ? s.kind : .None})
 	}
 	for &ref in r.refs {
 		if ref.node != core.NONE_NODE {
@@ -531,10 +594,12 @@ read_refs :: proc(r: ^Reader) {
 		id, problem := tools.resolve_ref(r.s, ref.text, tools.EVERYTHING)
 		if problem == "" {
 			ref.node = id
+		} else if ref.kind != .None {
+			ref.node, ref.maybe = likely_node(r, ref.kind)
 		}
 	}
 	#reverse for ref, i in r.refs {
-		if ref.node == core.NONE_NODE && !ref.named && len(r.refs) > 1 {
+		if ref.node == core.NONE_NODE && !ref.named && len(ref.maybe) == 0 && len(r.refs) > 1 {
 			ordered_remove(&r.refs, i)
 		}
 	}

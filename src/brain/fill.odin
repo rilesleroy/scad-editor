@@ -159,6 +159,10 @@ find_target :: proc(r: ^Reader, f: ^Fill, accept: tools.Kinds, skip := -1, name 
 			}
 			continue
 		}
+		if len(ref.maybe) > 1 {
+			ask_which(r, f, fmt.tprintf("Which %s do you mean?", ref.text), ref.maybe, name)
+			return core.NONE_NODE, "", false
+		}
 		if ref.named || len(r.refs) == 1 {
 			return core.NONE_NODE, ref.text, true
 		}
@@ -185,13 +189,25 @@ find_target :: proc(r: ^Reader, f: ^Fill, accept: tools.Kinds, skip := -1, name 
 		return core.NONE_NODE, "", true
 	}
 	noun := unknown_noun(r)
-	f.ask = noun != "" ? fmt.tprintf("There is nothing called %s. Which one do you mean?", noun) : "Which one do you mean?"
+	ask_which(r, f, noun != "" ? fmt.tprintf("There is nothing called %s. Which one do you mean?", noun) : "Which one do you mean?", candidates, name)
+	return core.NONE_NODE, "", false
+}
+
+@(private)
+ask_which :: proc(r: ^Reader, f: ^Fill, question: string, candidates: []core.Node_Id, name: string) {
+	f.ask = question
 	f.missing = name
 	clear(&f.options)
 	for id in candidates[:min(len(candidates), 6)] {
-		append(&f.options, Choice{kind = .Argument, label = tools.display_name(r.d, id), arg = {name, node_ref(r.d, id)}})
+		label := tools.display_name(r.d, id)
+		if tools.name_of(r.d, id) == "" {
+			label = fmt.tprintf("%s #%d", label, u32(id))
+			if owner := tools.enclosing(r.d, id, {.Part, .Board}); owner != core.NONE_NODE {
+				label = fmt.tprintf("%s in %s", label, tools.name_of(r.d, owner))
+			}
+		}
+		append(&f.options, Choice{kind = .Argument, label = label, arg = {name, node_ref(r.d, id)}})
 	}
-	return core.NONE_NODE, "", false
 }
 
 @(private)
@@ -212,7 +228,12 @@ fill_segment :: proc(b: ^Brain, s: ^core.Session, g: ^Segment) -> (f: Fill) {
 	r := read_segment(b, s, g)
 	if strings.has_prefix(g.class, TEMPLATE_PREFIX) {
 		c := add_call(&f, "insert_source")
-		put_arg(c, template_source(&r, g.class), "source")
+		source, board := template_source(&r, g.class)
+		put_arg(c, source, "source")
+		if board != "" {
+			route := add_call(&f, "route_trace")
+			put_arg(route, board, "board")
+		}
 	} else {
 		fill_tool(&f, &r, g.class)
 	}
@@ -354,6 +375,9 @@ fill_tool :: proc(f: ^Fill, r: ^Reader, class: string) {
 		name := name_after(r, "called", "named", "call", "for")
 		if name == "" {
 			name = name_after(r, "part", "body")
+		}
+		if name == "" {
+			name = tools.unique_name(r.d, "part1")
 		}
 		put_arg(c, name, "name")
 		if m, _, _, ok := find_material_phrase(r.tokens); ok {
@@ -848,6 +872,7 @@ fill_shape :: proc(f: ^Fill, r: ^Reader) {
 		}
 		if is_word(r, before, "top", "on", "onto", "atop") {
 			onto = 0
+			put_arg(c, "model", "parent")
 		} else if b, ok := quick_bounds(r, ref.node, false); ok {
 			gap := 5.0
 			if x, given := take(r, .Spacing, .Edge); given {
@@ -874,6 +899,7 @@ fill_shape :: proc(f: ^Fill, r: ^Reader) {
 				p.x = hi.x + size.x / 2 + gap
 			}
 			put_arg(c, vector(p), "at")
+			put_arg(c, "model", "parent")
 		}
 	}
 	count := clamp(r.count, 1, 24)
@@ -983,6 +1009,16 @@ fill_hole :: proc(f: ^Fill, r: ^Reader, class: string) {
 	node: core.Node_Id
 	text: string
 	ok: bool
+	body := core.NONE_NODE
+	for ref in r.refs {
+		if ref.node != core.NONE_NODE && r.d.nodes[ref.node].kind in tools.BODIES {
+			body = ref.node
+		}
+	}
+	class := class
+	if class == "add_mounting_hole" && body != core.NONE_NODE {
+		class = "cut_hole"
+	}
 	if class == "add_mounting_hole" {
 		boards := tools.nodes_of(r.d, core.ROOT, {.Board})
 		if len(boards) > 0 {
@@ -1241,6 +1277,28 @@ fill_pattern :: proc(f: ^Fill, r: ^Reader) {
 	put_arg(c, vector(step), "step", "spacing")
 }
 
+@(private)
+pair_up :: proc(r: ^Reader, shapes: []core.Node_Id) {
+	parent :: proc(r: ^Reader, n: core.Node_Id) -> core.Node_Id {
+		return r.d.nodes[n].parent
+	}
+	if parent(r, shapes[0]) == parent(r, shapes[1]) {
+		return
+	}
+	single_a := []core.Node_Id{shapes[0]}
+	single_b := []core.Node_Id{shapes[1]}
+	left := len(r.refs[0].maybe) > 0 ? r.refs[0].maybe : single_a
+	right := len(r.refs[1].maybe) > 0 ? r.refs[1].maybe : single_b
+	#reverse for x in left {
+		#reverse for y in right {
+			if x != y && parent(r, x) == parent(r, y) {
+				shapes[0], shapes[1] = x, y
+				return
+			}
+		}
+	}
+}
+
 fill_boolean :: proc(f: ^Fill, r: ^Reader) {
 	c := add_call(f, "boolean")
 	op := "union"
@@ -1266,6 +1324,9 @@ fill_boolean :: proc(f: ^Fill, r: ^Reader) {
 			append(&shapes, ref.node)
 		}
 	}
+	if len(shapes) == 2 && len(r.refs) == 2 {
+		pair_up(r, shapes[:])
+	}
 	if len(shapes) >= 2 {
 		if op == "subtract" {
 			between := -1
@@ -1280,9 +1341,18 @@ fill_boolean :: proc(f: ^Fill, r: ^Reader) {
 		}
 	} else {
 		all := make([dynamic]core.Node_Id, 0, 8, context.temp_allocator)
+		parts := 0
 		for n := r.d.nodes[core.ROOT].first_child; n != core.NONE_NODE; n = r.d.nodes[n].next {
 			if r.d.nodes[n].kind in tools.BODIES {
 				append(&all, n)
+				parts += int(r.d.nodes[n].kind == .Part)
+			}
+		}
+		if parts > 1 && len(all) > parts {
+			#reverse for n, i in all {
+				if r.d.nodes[n].kind != .Part {
+					ordered_remove(&all, i)
+				}
 			}
 		}
 		if len(all) == 1 {
@@ -1409,6 +1479,15 @@ fill_new_param :: proc(f: ^Fill, r: ^Reader) {
 	if name == "" {
 		name = name_after(r, "called", "named", "parameter", "param", "variable", "slider", "for")
 	}
+	if len(name) > 2 && r.quantities != nil {
+		for q in r.quantities {
+			tail := fmt.tprintf("_%s", r.tokens[q.token].raw)
+			if strings.has_suffix(name, tail) {
+				name = name[:len(name) - len(tail)]
+				break
+			}
+		}
+	}
 	if name == "" {
 		for t, i in r.tokens {
 			if t.kind == .Word && (is_word(r, i - 1, "the", "a") || r.tokens[min(i + 1, len(r.tokens) - 1)].low == "=") && !is_word(r, i, "parameter", "param", "variable", "slider", "new") {
@@ -1457,6 +1536,10 @@ fill_field :: proc(f: ^Fill, r: ^Reader) {
 		return
 	}
 	accept := tools.EVERYTHING - tools.Kinds{.Param, .Let, .Material, .Check}
+	if r.at_count > 0 && says(r, "position", "location", "coordinates", "origin") {
+		fill_move(f, r)
+		return
+	}
 	if len(r.refs) == 0 && len(tools.current_nodes(r.s, accept)) != 1 || says(r, "param", "parameter", "variable", "slider") {
 		if name := find_param(r); name != "" {
 			fill_param(f, r)
@@ -1479,6 +1562,38 @@ fill_field :: proc(f: ^Fill, r: ^Reader) {
 		put_arg(c, field_guess(change.label), "field")
 		put_arg(c, change.value, "value")
 		return
+	}
+	if r.d.nodes[node].kind == .Joint {
+		joint := node_ref(r.d, node)
+		low, has_low := take(r, .Low)
+		high, has_high := take(r, .High)
+		if !has_low && !has_high && says(r, "limit", "limits", "range", "between", "restrict") {
+			numbers := make([dynamic]f64, 0, 4, context.temp_allocator)
+			for t in r.tokens {
+				if t.kind == .Number {
+					append(&numbers, t.num)
+				}
+			}
+			if len(numbers) == 2 {
+				low, high = min(numbers[0], numbers[1]), max(numbers[0], numbers[1])
+				has_low, has_high = true, true
+			}
+		}
+		if has_low {
+			c := add_call(f, "set_field")
+			put_arg(c, joint, "target")
+			put_arg(c, "min", "field")
+			put_arg(c, low, "value")
+		}
+		if has_high {
+			c := add_call(f, "set_field")
+			put_arg(c, joint, "target")
+			put_arg(c, "max", "field")
+			put_arg(c, high, "value")
+		}
+		if has_low || has_high {
+			return
+		}
 	}
 	if r.d.nodes[node].kind == .Comp {
 		c := add_call(f, "set_field")

@@ -110,6 +110,13 @@ known_word :: proc(m: ^Model, w: string) -> bool {
 }
 
 correct_word :: proc(m: ^Model, w: string) -> string {
+	if len(w) == 3 && !known_word(m, w) {
+		for x in SHAPES {
+			if len(x.word) == 3 && edit_distance(w, x.word, 1) <= 1 && w[0] == x.word[0] && (w[1] == x.word[2] && w[2] == x.word[1]) {
+				return x.word
+			}
+		}
+	}
 	if len(w) < 4 || len(m.words) == 0 || known_word(m, w) || is_refdes(w) || strings.contains_rune(w, '.') || strings.contains_rune(w, '_') {
 		return w
 	}
@@ -222,6 +229,9 @@ symbol_of :: proc(tokens: []Token, i: int, names: Names) -> (sym: Symbol, used: 
 	if t.kind == .Number {
 		if one_of(t.raw, FOOTPRINTS[:]) {
 			return {text = "<foot>"}, 1
+		}
+		if t.raw == "555" && t.unit == .None {
+			return {text = "<chip>", extra = "<comp>"}, 1
 		}
 		n := 1
 		j := i + 1

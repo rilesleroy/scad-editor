@@ -40,6 +40,9 @@ TOOL_LABELS := [?][2]string {
 	{"scale", "Scale it"},
 	{"set_material", "Change the material"},
 	{"set_color", "Change the colour"},
+	{"move_into", "Move it into another part"},
+	{"add_supply", "Add a power supply"},
+	{"add_probe", "Add a voltage probe"},
 	{"rename", "Rename it"},
 	{"duplicate", "Copy it"},
 	{"delete", "Delete it"},
@@ -96,10 +99,13 @@ Sheet :: struct {
 	b:    strings.Builder,
 	mat:  string,
 	name: string,
+	used: [dynamic]string,
+	board: string,
 }
 
-template_source :: proc(r: ^Reader, class: string) -> string {
+template_source :: proc(r: ^Reader, class: string) -> (source, board: string) {
 	t := Sheet{r = r, b = strings.builder_make(context.temp_allocator)}
+	t.used = make([dynamic]string, context.temp_allocator)
 	t.mat, _, _, _ = find_material_phrase(r.tokens)
 	t.name = name_after(r, "called", "named")
 	for x in TEMPLATES {
@@ -108,7 +114,7 @@ template_source :: proc(r: ^Reader, class: string) -> string {
 			break
 		}
 	}
-	return strings.to_string(t.b)
+	return strings.to_string(t.b), t.board
 }
 
 @(private)
@@ -124,7 +130,23 @@ nt :: proc(v: f64) -> string {
 
 @(private)
 fresh :: proc(t: ^Sheet, name: string) -> string {
-	return tools.unique_name(t.r.d, name)
+	free := tools.unique_name(t.r.d, name)
+	stem_end := len(name)
+	for stem_end > 0 && is_digit(name[stem_end - 1]) {
+		stem_end -= 1
+	}
+	next := 2
+	for one_of(free, t.used[:]) {
+		for {
+			next += 1
+			free = fmt.tprintf("%s%d", name[:stem_end], next)
+			if tools.unique_name(t.r.d, free) == free {
+				break
+			}
+		}
+	}
+	append(&t.used, free)
+	return free
 }
 
 @(private)
@@ -269,7 +291,7 @@ build_arm :: proc(t: ^Sheet) {
 	base_h := r * 2
 	put(t, "part %s(mat=alu_black, at=[0, 0, %s]) {{", base, nt(base_h / 2))
 	put(t, "  subtract {{")
-	put(t, "    union(k=2) {{")
+	put(t, "    union {{")
 	put(t, "      cylinder(r=%s, h=%s, k=1)", nt(r * 2), nt(base_h))
 	put(t, "      cylinder(r=%s, h=%s, at=[0, 0, %s])", nt(r * 3), nt(base_h * 0.3), nt(-base_h * 0.35))
 	put(t, "    }}")
@@ -413,7 +435,7 @@ build_bracket :: proc(t: ^Sheet) {
 	base := max(30, width * 0.7)
 	put(t, "part %s(mat=%s) {{", name, body)
 	put(t, "  subtract(k=0.3) {{")
-	put(t, "    union(k=2) {{")
+	put(t, "    union {{")
 	put(t, "      box([%s, %s, %s], r=%s, at=[0, 0, %s])", nt(width), nt(thick), nt(height), nt(min(1, thick / 4)), nt(height / 2))
 	put(t, "      box([%s, %s, %s], r=%s, at=[0, %s, %s])", nt(width), nt(base), nt(thick), nt(min(1, thick / 4)), nt(base / 2 - thick / 2), nt(thick / 2))
 	for s in ([]f64{-1, 1}) {
@@ -453,7 +475,7 @@ build_sensor_mount :: proc(t: ^Sheet) {
 	base := 26.0
 	put(t, "part %s(mat=%s) {{", name, material_or(t, "pla_black"))
 	put(t, "  subtract(k=0.3) {{")
-	put(t, "    union(k=2) {{")
+	put(t, "    union {{")
 	put(t, "      box([%s, %s, %s], r=%s, at=[0, 0, %s])", nt(width), nt(thick), nt(height), nt(min(1, thick / 4)), nt(height / 2))
 	put(t, "      box([%s, %s, %s], r=%s, at=[0, %s, %s])", nt(width), nt(base), nt(thick), nt(min(1, thick / 4)), nt(base / 2 - thick / 2), nt(thick / 2))
 	put(t, "    }}")
@@ -648,6 +670,7 @@ build_led_board :: proc(t: ^Sheet) {
 	size := board_size(t, {max(24, f64(leds) * 5 + 16), 20})
 	name := t.name != "" ? t.name : fresh(t, "led_board")
 	d := t.r.d
+	t.board = name
 	put(t, "board %s([%s, %s], r=2) {{", name, nt(size.x), nt(size.y))
 	j := fresh(t, "J1")
 	put(t, "  comp %s(header2, value=\"%s V\", type=conn, at=[%s, 0], rot=90)", j, nt(volts), nt(-size.x / 2 + 4))
@@ -709,31 +732,31 @@ build_motor_driver :: proc(t: ^Sheet) {
 	d := t.r.d
 	u, j, c := next_index(d, "U"), next_index(d, "J"), next_index(d, "C")
 	x, y := size.x / 2 - 4, size.y / 2 - 4
+	t.board = name
 	put(t, "board %s([%s, %s], r=2) {{", name, nt(size.x), nt(size.y))
-	put(t, "  comp U%d(tssop16, value=\"DRV8833\", type=ic, at=[0, 0], power=0.8)", u)
-	put(t, "  comp J%d(header7, value=\"CONTROL\", type=conn, at=[%s, 0])", j, nt(-x))
-	put(t, "  comp J%d(header2, value=\"MOTOR A\", type=conn, at=[%s, %s])", j + 1, nt(x), nt(y * 0.5))
-	put(t, "  comp J%d(header2, value=\"MOTOR B\", type=conn, at=[%s, %s])", j + 2, nt(x), nt(-y * 0.5))
-	put(t, "  comp C%d(\"0805\", value=10u, type=c, at=[8, %s])", c, nt(y - 1))
-	put(t, "  comp C%d(\"0603\", value=100n, type=c, at=[-6, %s])", c + 1, nt(y - 1))
-	put(t, "  comp C%d(\"0603\", value=2.2u, type=c, at=[0, %s])", c + 2, nt(-y + 1))
-	put(t, "  comp C%d(\"0603\", value=10n, type=c, at=[8, %s])", c + 3, nt(-y + 1))
+	put(t, "  comp U%d(tssop16, value=\"DRV8833\", type=ic, at=[0, 0], rot=180, power=0.8)", u)
+	put(t, "  comp J%d(header7, value=\"CONTROL\", type=conn, at=[%s, 0], rot=90)", j, nt(-x))
+	put(t, "  comp J%d(header2, value=\"MOTOR A\", type=conn, at=[%s, %s], rot=90)", j + 1, nt(x), nt(-y * 0.5))
+	put(t, "  comp J%d(header2, value=\"MOTOR B\", type=conn, at=[%s, %s], rot=90)", j + 2, nt(x), nt(y * 0.5))
+	put(t, "  comp C%d(\"0805\", value=10u, type=c, at=[-9, 9])", c)
+	put(t, "  comp C%d(\"0603\", value=100n, type=c, at=[-4, 9])", c + 1)
+	put(t, "  comp C%d(\"0603\", value=2.2u, type=c, at=[-4, -9])", c + 2)
+	put(t, "  comp C%d(\"0603\", value=10n, type=c, at=[2, 9])", c + 3)
 	gnd, vm := fresh(t, "GND"), fresh(t, "VM")
-	put(t, "  net %s([J%d.1, U%d.3, U%d.6, U%d.13, C%d.2, C%d.2, C%d.2], w=0.4)", gnd, j, u, u, u, c, c + 1, c + 2)
-	put(t, "  net %s([J%d.2, U%d.12, C%d.1, C%d.1, C%d.1], w=0.6)", vm, j, u, c, c + 1, c + 3)
+	put(t, "  net %s([J%d.4, U%d.3, U%d.6, U%d.13, C%d.2, C%d.2, C%d.2], w=0.4)", gnd, j, u, u, u, c, c + 1, c + 2)
+	put(t, "  net %s([J%d.5, U%d.12, C%d.1, C%d.1, C%d.1], w=0.4)", vm, j, u, c, c + 1, c + 3)
 	put(t, "  net %s([U%d.11, C%d.2])", fresh(t, "VCP"), u, c + 3)
-	put(t, "  net %s([J%d.7, U%d.1])", fresh(t, "NSLEEP"), j, u)
-	inputs := [4]int{16, 15, 9, 10}
-	labels := [4]string{"AIN1", "AIN2", "BIN1", "BIN2"}
+	inputs := [5]int{1, 16, 15, 10, 9}
+	rows := [5]int{1, 2, 3, 6, 7}
+	labels := [5]string{"NSLEEP", "AIN1", "AIN2", "BIN2", "BIN1"}
 	for pin, i in inputs {
-		put(t, "  net %s([J%d.%d, U%d.%d])", fresh(t, labels[i]), j, i + 3, u, pin)
+		put(t, "  net %s([J%d.%d, U%d.%d])", fresh(t, labels[i]), j, rows[i], u, pin)
 	}
 	put(t, "  net %s([U%d.14, C%d.1])", fresh(t, "VINT"), u, c + 2)
-	put(t, "  net %s([U%d.2, J%d.1], w=0.6)", fresh(t, "AOUT1"), u, j + 1)
-	put(t, "  net %s([U%d.4, J%d.2], w=0.6)", fresh(t, "AOUT2"), u, j + 1)
-	put(t, "  net %s([U%d.7, J%d.1], w=0.6)", fresh(t, "BOUT1"), u, j + 2)
-	put(t, "  net %s([U%d.5, J%d.2], w=0.6)", fresh(t, "BOUT2"), u, j + 2)
+	put(t, "  net %s([U%d.2, J%d.1], w=0.4)", fresh(t, "AOUT1"), u, j + 1)
+	put(t, "  net %s([U%d.4, J%d.2], w=0.4)", fresh(t, "AOUT2"), u, j + 1)
+	put(t, "  net %s([U%d.7, J%d.2], w=0.4)", fresh(t, "BOUT1"), u, j + 2)
+	put(t, "  net %s([U%d.5, J%d.1], w=0.4)", fresh(t, "BOUT2"), u, j + 2)
 	put(t, "  zone(%s, layer=bottom)", gnd)
-	put(t, "  zone(%s, layer=top)", gnd)
 	put(t, "}}")
 }

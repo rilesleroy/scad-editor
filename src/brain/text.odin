@@ -488,7 +488,8 @@ normalize_numbers :: proc(in_tokens: []Token, allocator := context.temp_allocato
 					continue
 				}
 			}
-			if (t.low == "a" || t.low == "an" || t.low == "one") && i + 1 < len(in_tokens) && in_tokens[i + 1].kind == .Word {
+			half := len(merged) > 0 && merged[len(merged) - 1].kind == .Number && merged[len(merged) - 1].spoken && merged[len(merged) - 1].num < 1
+			if !half && (t.low == "a" || t.low == "an" || t.low == "one") && i + 1 < len(in_tokens) && in_tokens[i + 1].kind == .Word {
 				next := in_tokens[i + 1]
 				if u, ok := unit_of(next.low, false); ok && len(next.low) > 2 && next.low != "times" {
 					append(&merged, Token{kind = .Number, spoken = true, si = true, unit = u.unit, num = u.scale, scale = u.scale, raw = next.raw, low = next.low, begin = t.begin, end = next.end})
@@ -504,6 +505,18 @@ normalize_numbers :: proc(in_tokens: []Token, allocator := context.temp_allocato
 	i = 0
 	for i < len(merged) {
 		t := merged[i]
+		if t.kind == .Word && t.low == "point" && i > 0 && i + 1 < len(merged) && merged[i + 1].kind == .Number && merged[i + 1].num >= 1 && merged[i + 1].num < 100 && merged[i + 1].num == f64(int(merged[i + 1].num)) && one_of(merged[i - 1].low, []string{"to", "by", "at", "is", "=", "of"}) && (i + 2 >= len(merged) || merged[i + 2].kind == .Word) {
+			frac := merged[i + 1]
+			scale := 1.0
+			for scale <= frac.num {
+				scale *= 10
+			}
+			frac.num /= scale
+			frac.begin = t.begin
+			merged[i + 1] = frac
+			i += 1
+			continue
+		}
 		if t.kind == .Number && t.unit == .None {
 			j := i + 1
 			if j + 1 < len(merged) && merged[j].kind == .Word && (merged[j].low == "a" || merged[j].low == "an" || merged[j].low == "of") && t.num < 1 {

@@ -8,9 +8,7 @@ LEXICAL_FLOOR :: 0.6
 LEXICAL_GAIN :: 1.2
 
 @(private)
-phrase_hits :: proc(stems: []string, phrase: string) -> f32 {
-	words := 0
-	hits := 0
+word_hits :: proc(stems: []string, phrase: string) -> (hits, words: f32) {
 	rest := phrase
 	for word in strings.fields_iterator(&rest) {
 		words += 1
@@ -22,10 +20,7 @@ phrase_hits :: proc(stems: []string, phrase: string) -> f32 {
 			}
 		}
 	}
-	if words == 0 || hits < words {
-		return 0
-	}
-	return f32(words)
+	return
 }
 
 @(private)
@@ -51,11 +46,9 @@ word_share :: proc(stems: []string, text: string) -> f32 {
 
 lexical_score :: proc(stems: []string, t: ^core.Tool) -> f32 {
 	name, _ := strings.replace_all(t.name, "_", " ", context.temp_allocator)
-	score := phrase_hits(stems, name) * 1.2
-	rest := t.synonyms
-	for phrase in strings.split_iterator(&rest, ",") {
-		score = max(score, phrase_hits(stems, phrase))
-	}
+	in_name, name_words := word_hits(stems, name)
+	score := in_name == name_words ? in_name * 1.2 : in_name * 0.6
+	score += word_share(stems, t.synonyms) * 0.6
 	score += word_share(stems, t.doc) * 0.15
 	extra: f32
 	for p in t.params {
@@ -63,16 +56,36 @@ lexical_score :: proc(stems: []string, t: ^core.Tool) -> f32 {
 			extra += word_share(stems, p.options)
 		}
 		if p.name != "at" && p.name != "to" && p.name != "by" {
-			extra += phrase_hits(stems, p.name)
+			hit, _ := word_hits(stems, p.name)
+			extra += hit
 		}
 	}
 	return score + min(extra, 3) * 0.1
+}
+
+EDIT_PAIR := [?]string{"set_field", "set_param"}
+
+@(private)
+settle_pair :: proc(b: ^Brain, g: ^Segment) {
+	if g.sure || len(g.scores) < 3 {
+		return
+	}
+	first, second := g.scores[0], g.scores[1]
+	if !one_of(b.model.classes[first.class], EDIT_PAIR[:]) || !one_of(b.model.classes[second.class], EDIT_PAIR[:]) {
+		return
+	}
+	both := first.prob + second.prob
+	if both >= ACCEPT_PROB && both - g.scores[2].prob >= ACCEPT_MARGIN {
+		g.confidence = both
+		g.sure = true
+	}
 }
 
 adjust_route :: proc(b: ^Brain, s: ^core.Session, g: ^Segment) {
 	if g.sure || len(g.scores) == 0 {
 		return
 	}
+	defer settle_pair(b, g)
 	stems := make([dynamic]string, 0, len(g.tokens), context.temp_allocator)
 	for t in g.tokens {
 		if t.kind == .Word {
