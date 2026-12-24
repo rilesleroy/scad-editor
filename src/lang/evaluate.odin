@@ -29,6 +29,8 @@ Ctx :: struct {
 	board:    ^Board_Build,
 	use:      ^Use_Frame,
 	scope:    int,
+	flat:     ^Sketch_Frame,
+	half:     f64,
 }
 
 @(private)
@@ -64,6 +66,9 @@ Eval :: struct {
 	arguments:  [dynamic]Argument,
 	diag_keys:  [dynamic]core.Key,
 	part_refs:  [dynamic]Part_Ref,
+	part_builders: [dynamic]int,
+	capture:    ^Capture,
+	builders:   int,
 	joint_refs: [dynamic]Joint_Ref,
 	pin_texts:  [dynamic]core.Pin_Ref,
 	instrs:     [dynamic]core.Instr,
@@ -83,6 +88,11 @@ Eval :: struct {
 }
 
 evaluate :: proc(d: ^core.Document, allocator := context.allocator) -> ^core.Scene {
+	return run(d, allocator, nil)
+}
+
+@(private)
+run :: proc(d: ^core.Document, allocator: runtime.Allocator, c: ^Capture) -> ^core.Scene {
 	scene, err := virtual.arena_growing_bootstrap_new_by_name(core.Scene, "arena", SCENE_BLOCK)
 	if err != nil {
 		return nil
@@ -104,6 +114,7 @@ evaluate :: proc(d: ^core.Document, allocator := context.allocator) -> ^core.Sce
 	e: Eval
 	eval_begin(&e, d, scene, arena, allocator)
 	defer eval_end(&e, allocator)
+	e.capture = c
 	collect(&e)
 	root: Builder
 	builder_begin(&e, &root, UNIT)
@@ -113,12 +124,20 @@ evaluate :: proc(d: ^core.Document, allocator := context.allocator) -> ^core.Sce
 	}
 	ctx: Ctx
 	shape := emit_children(&e, core.ROOT, &frame, &ctx, 0)
+	if c != nil && is_wanted(c, core.ROOT) {
+		capture(&e, core.ROOT, shape, &ctx)
+	}
+	capture_part(&e, &root, shape, core.ROOT, core.Mat4(1))
 	if shape.some {
 		e.node = core.ROOT
 		e.field = .None
 		finish_part(&e, &root, shape, core.Part_Out{name = unique_part_name(&e, "model"), node = core.ROOT, joint = -1, board = -1}, UNIT)
 	}
 	resolve_joints(&e)
+	if c != nil {
+		capture_joints(&e)
+		capture_defs(&e)
+	}
 	verify_checks(&e)
 	return scene
 }
@@ -168,6 +187,7 @@ eval_begin :: proc(e: ^Eval, d: ^core.Document, scene: ^core.Scene, arena, scrat
 	e.arguments.allocator = scratch
 	e.diag_keys.allocator = scratch
 	e.part_refs.allocator = scratch
+	e.part_builders.allocator = scratch
 	e.joint_refs.allocator = scratch
 	e.pin_texts.allocator = scratch
 	e.instrs.allocator = scratch
@@ -182,6 +202,7 @@ eval_end :: proc(e: ^Eval, scratch: runtime.Allocator) {
 	delete(e.arguments)
 	delete(e.diag_keys)
 	delete(e.part_refs)
+	delete(e.part_builders)
 	delete(e.joint_refs)
 	delete(e.pin_texts)
 	delete(e.instrs)
@@ -497,7 +518,7 @@ emit_node :: proc(e: ^Eval, id: core.Node_Id, f: ^Frame, ctx: ^Ctx) -> (out: Sha
 		return
 	}
 	e.steps += 1
-	if e.halted || .Hidden in n.flags && kind != .Part && kind != .Board {
+	if e.halted || .Hidden in n.flags && kind != .Part && kind != .Board && !revealed(e, id) {
 		return
 	}
 	e.node = id
@@ -528,6 +549,9 @@ emit_node :: proc(e: ^Eval, id: core.Node_Id, f: ^Frame, ctx: ^Ctx) -> (out: Sha
 		out = emit_placed(e, id, kind, &g, &inner)
 	}
 	e.depth -= 1
+	if e.capture != nil && out.some && is_wanted(e.capture, id) {
+		capture(e, id, out, ctx)
+	}
 	frame_end(e, &g)
 	return
 }
@@ -836,6 +860,12 @@ emit_part :: proc(e: ^Eval, id: core.Node_Id, f: ^Frame, ctx: ^Ctx) {
 		inner.material = core.Material_Id(len(e.scene.materials) - 1)
 	}
 	shape := emit_children(e, id, &frame, &inner, get_number(e, id, .K) * local.scale)
+	if e.capture != nil {
+		if is_wanted(e.capture, id) {
+			capture(e, id, shape, &inner)
+		}
+		capture_part(e, &b, shape, id, xform_mat4(world))
+	}
 	e.node = id
 	e.field = .None
 	if shape.some && !box_empty(shape.box) {
@@ -901,6 +931,7 @@ finish_part :: proc(e: ^Eval, b: ^Builder, shape: Shape, part: core.Part_Out, wo
 		append(&e.part_refs, Part_Ref{core.NONE_STR, 0})
 	}
 	append(&e.scene.parts, p)
+	append(&e.part_builders, b.serial)
 	resize(&e.instrs, b.first_instr)
 	resize(&e.params, b.first_param)
 }

@@ -148,7 +148,7 @@ jobs:
           npm install --global playwright@1.63.0
           playwright install --with-deps chromium
       - name: Test in the browser
-        run: node tests/web/page.js
+        run: scripts/test_web.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

@@ -121,4 +121,5 @@ Host :: struct {
 	now:          proc() -> f64,
 	store_get:    proc(name: string) -> []u8,
 	store_set:    proc(name: string, data: []u8) -> bool,
+	store_failed: proc(name: string) -> bool,
 }

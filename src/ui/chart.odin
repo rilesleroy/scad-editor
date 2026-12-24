@@ -104,10 +104,17 @@ sparkline :: proc(c: ^Ctx, values: []f32, w := FILL, h: f32 = 28, col := Color{}
 	id, auto := container_id(c, key, loc)
 	_, s, p := leaf(c, id, auto, w, px(h), {64, h}, {}, paint_spark)
 	lo, hi := range_of(values)
-	p.floats = values
+	p.floats = keep_floats(c, values)
 	p.v[0] = aux_spring(c, s, 0, lo)
 	p.v[1] = aux_spring(c, s, 1, hi)
 	p.color = col if col.a > 0 else c.theme.text
+}
+
+@(private)
+keep_floats :: proc(c: ^Ctx, values: []f32) -> []f32 {
+	out := scratch_slice(&c.scratch, f32, len(values))
+	copy(out, values)
+	return out
 }
 
 @(private)
@@ -244,6 +251,7 @@ plot :: proc(c: ^Ctx, key: string, series: []Series, x_from, x_to: f32, unit := 
 	for q, k in series {
 		kept[k] = q
 		kept[k].name = keep_text(c, q.name)
+		kept[k].values = keep_floats(c, q.values)
 		if q.color.a == 0 {
 			kept[k].color = colors[k % len(colors)]
 		}

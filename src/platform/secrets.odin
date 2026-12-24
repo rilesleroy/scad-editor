@@ -3,8 +3,9 @@ package platform
 import "core:strings"
 
 Secret_Cache :: struct {
-	names:  [dynamic]string,
-	values: [dynamic]string,
+	names:       [dynamic]string,
+	values:      [dynamic]string,
+	memory_only: bool,
 }
 
 secrets: Secret_Cache
@@ -15,7 +16,7 @@ secret_get :: proc(name: string) -> string {
 			return secrets.values[i]
 		}
 	}
-	value := secret_load(name)
+	value := "" if secrets.memory_only else secret_load(name)
 	append(&secrets.names, strings.clone(name))
 	append(&secrets.values, value)
 	return value
@@ -25,7 +26,7 @@ secret_set :: proc(name, value: string) {
 	if secret_get(name) == value {
 		return
 	}
-	if !secret_store(name, value) {
+	if !secrets.memory_only && !secret_store(name, value) {
 		return
 	}
 	for n, i in secrets.names {

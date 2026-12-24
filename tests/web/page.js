@@ -1,45 +1,8 @@
 "use strict";
 
 const fs = require("node:fs");
-const http = require("node:http");
 const path = require("node:path");
-const { execFileSync } = require("node:child_process");
-
-const load = () => {
-	try {
-		return require("playwright");
-	} catch {
-		const root = execFileSync("npm", ["root", "-g"], { encoding: "utf8" }).trim();
-		return require(path.join(root, "playwright"));
-	}
-};
-
-const { chromium } = load();
-const root = path.resolve(__dirname, "../..");
-const dist = path.join(root, "dist");
-const out = path.join(root, "build");
-const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm" };
-
-const expect = (condition, message) => {
-	if (!condition) {
-		throw new Error(message);
-	}
-	console.log("ok", message);
-};
-
-const serve = () => new Promise((resolve) => {
-	const server = http.createServer((request, response) => {
-		const name = path.normalize(decodeURIComponent(new URL(request.url, "http://localhost").pathname));
-		const file = path.join(dist, name === "/" ? "index.html" : name);
-		if (!file.startsWith(dist) || !fs.existsSync(file)) {
-			response.writeHead(404).end();
-			return;
-		}
-		response.writeHead(200, { "Content-Type": types[path.extname(file)] || "application/octet-stream" });
-		fs.createReadStream(file).pipe(response);
-	});
-	server.listen(0, "127.0.0.1", () => resolve(server));
-});
+const { chromium, expect, flags, out, root, serve } = require("./browser.js");
 
 const picture = async (browser, png) => {
 	const page = await browser.newPage();
@@ -97,9 +60,7 @@ const withoutWebGpu = async (origin) => {
 };
 
 const withWebGpu = async (origin) => {
-	const browser = await chromium.launch({
-		args: ["--enable-unsafe-webgpu", "--use-webgpu-adapter=swiftshader", "--enable-features=Vulkan", "--use-vulkan=swiftshader", "--use-angle=swiftshader"],
-	});
+	const browser = await chromium.launch({ args: flags });
 	const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
 	const problems = [];
 	const outside = [];
@@ -156,7 +117,7 @@ const withWebGpu = async (origin) => {
 
 const main = async () => {
 	fs.mkdirSync(out, { recursive: true });
-	const server = await serve();
+	const server = await serve(path.join(root, "dist"));
 	const origin = `http://127.0.0.1:${server.address().port}`;
 	try {
 		await withoutWebGpu(origin);

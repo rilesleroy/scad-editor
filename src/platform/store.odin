@@ -11,6 +11,7 @@ Store :: struct {
 	folder:      string,
 	memory_only: bool,
 	entries:     map[string][]u8,
+	failed:      [dynamic]string,
 }
 
 store: Store
@@ -73,6 +74,27 @@ store_set :: proc(name: string, data: []u8) -> bool {
 	if !store_name_ok(name) {
 		return false
 	}
+	saved := store_write(name, data)
+	store_note(name, !saved)
+	return saved
+}
+
+store_failed :: proc(name: string) -> bool {
+	return slice.contains(store.failed[:], name)
+}
+
+store_note :: proc(name: string, failed: bool) {
+	context.allocator = shared_allocator()
+	at, known := slice.linear_search(store.failed[:], name)
+	if failed && !known {
+		append(&store.failed, strings.clone(name))
+	} else if !failed && known {
+		delete(store.failed[at])
+		unordered_remove(&store.failed, at)
+	}
+}
+
+store_write :: proc(name: string, data: []u8) -> bool {
 	if store.memory_only {
 		store_keep(name, data)
 		return true
@@ -119,6 +141,10 @@ store_forget :: proc() {
 		delete(key)
 		delete(data)
 	}
+	for name in store.failed {
+		delete(name)
+	}
+	delete(store.failed)
 	delete(store.entries)
 	delete(store.folder)
 	store = {}

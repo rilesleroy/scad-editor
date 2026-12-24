@@ -43,10 +43,9 @@ run :: proc(app: App_Callbacks, options := Options{}) {
 		state.options.title = "ZCAD"
 	}
 	input_init(&state.input)
-	state.host = native_host()
+	headless := prepare_host(options)
 	win.ctx = context
-	if options.screenshot != "" || options.script != "" || options.frames > 0 {
-		store.memory_only = true
+	if headless {
 		if !run_headless() {
 			os.exit(1)
 		}
@@ -68,6 +67,18 @@ run :: proc(app: App_Callbacks, options := Options{}) {
 	}
 }
 
+prepare_host :: proc(options: Options) -> (headless: bool) {
+	state.host = native_host()
+	headless = options.screenshot != "" || options.script != "" || options.frames > 0
+	if headless {
+		secrets_forget()
+		secrets.memory_only = true
+		store_forget()
+		store.memory_only = true
+	}
+	return
+}
+
 native_host :: proc() -> core.Host {
 	return {
 		http_start = http_start,
@@ -85,6 +96,7 @@ native_host :: proc() -> core.Host {
 		now = now,
 		store_get = store_get,
 		store_set = store_set,
+		store_failed = store_failed,
 	}
 }
 

@@ -85,6 +85,11 @@ emit_board :: proc(e: ^Eval, id: core.Node_Id, f: ^Frame, ctx: ^Ctx) {
 	}
 	inner := ctx^
 	inner.sketch = true
+	flat := Sketch_Frame {
+		xf = UNIT,
+	}
+	inner.flat = &flat
+	inner.half = half
 	inner.board = &build
 	e.board = &build
 	defer e.board = nil
@@ -125,6 +130,14 @@ emit_board :: proc(e: ^Eval, id: core.Node_Id, f: ^Frame, ctx: ^Ctx) {
 		hidden   = .Hidden in n.flags,
 	}
 	append(&e.part_refs, Part_Ref{n.name, ctx.scope})
+	if e.capture != nil {
+		if is_wanted(e.capture, id) {
+			solid := ctx^
+			solid.sketch = false
+			capture(e, id, shape, &solid)
+		}
+		capture_part(e, &b, shape, id, xform_mat4(world))
+	}
 	finish_part(e, &b, shape, part, world)
 	append(&e.scene.boards, build.out)
 	e.b = outer

@@ -70,6 +70,7 @@ Builder :: struct {
 	points:      Regs,
 	dists:       Regs,
 	world:       Xform,
+	serial:      int,
 }
 
 @(private)
@@ -102,7 +103,9 @@ builder_begin :: proc(e: ^Eval, b: ^Builder, world: Xform) {
 		first_instr = len(e.instrs),
 		first_param = len(e.params),
 		world       = world,
+		serial      = e.builders,
 	}
+	e.builders += 1
 	b.points.used[0] = 1
 	b.points.peak = 1
 }
@@ -576,6 +579,12 @@ emit_extrude :: proc(e: ^Eval, id: core.Node_Id, f: ^Frame, ctx: ^Ctx) -> Shape 
 	taper := get_number(e, id, .Taper)
 	inner := ctx^
 	inner.sketch = true
+	profile := Sketch_Frame {
+		xf     = f.xf,
+		warped = twist != 0 || taper != 1,
+	}
+	inner.flat = &profile
+	inner.half = h
 	if twist == 0 && taper == 1 {
 		g := child_frame(f, f.xf)
 		g.share = f
@@ -634,6 +643,12 @@ emit_revolve :: proc(e: ^Eval, id: core.Node_Id, f: ^Frame, ctx: ^Ctx) -> Shape 
 	d := get_number(e, id, .D) * f.xf.scale
 	inner := ctx^
 	inner.sketch = true
+	upright := Xform{Rot{1, 0, 0, 0, 0, -1, 0, 1, 0}, {d, 0, 0}, 1, true}
+	profile := Sketch_Frame {
+		xf     = xform_mul({f.xf.rot, f.xf.pos, 1, f.xf.turned}, upright),
+		warped = true,
+	}
+	inner.flat = &profile
 	start := mark(e)
 	p := frame_point(e, f)
 	q := reg_take(e, &e.b.points)
@@ -742,7 +757,7 @@ emit_boolean :: proc(e: ^Eval, id: core.Node_Id, f: ^Frame, ctx: ^Ctx) -> Shape 
 @(private)
 is_operand :: proc(e: ^Eval, id: core.Node_Id) -> bool {
 	n := &e.d.nodes[id]
-	if .Hidden in n.flags {
+	if .Hidden in n.flags && !revealed(e, id) {
 		return false
 	}
 	#partial switch n.kind {

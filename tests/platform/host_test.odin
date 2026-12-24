@@ -6,6 +6,7 @@ import "core:math"
 import "core:net"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -91,8 +92,11 @@ transcription_request_and_reply :: proc(t: ^testing.T) {
 	testing.expect(t, refused != "")
 }
 
+user_data: sync.Mutex
+
 @(test)
 secrets_survive_and_are_private :: proc(t: ^testing.T) {
+	sync.guard(&user_data)
 	when ODIN_OS == .Linux {
 		folder, _ := os.make_directory_temp("", "zcad-test-*", context.temp_allocator)
 		os.set_env("XDG_CONFIG_HOME", folder)
@@ -121,7 +125,46 @@ secrets_survive_and_are_private :: proc(t: ^testing.T) {
 }
 
 @(test)
+headless_runs_never_see_real_secrets :: proc(t: ^testing.T) {
+	sync.guard(&user_data)
+	when ODIN_OS == .Linux {
+		folder, _ := os.make_directory_temp("", "zcad-headless-*", context.temp_allocator)
+		os.set_env("XDG_CONFIG_HOME", folder)
+		defer os.remove_all(folder)
+	}
+	name := fmt.tprintf("test-real-%d", os.get_pid())
+	platform.secrets_forget()
+	platform.secret_set(name, "real key")
+	testing.expect_value(t, platform.secret_get(name), "real key")
+	defer {
+		platform.secrets_forget()
+		platform.secret_set(name, "")
+		platform.secrets_forget()
+		platform.store_forget()
+	}
+
+	for options in ([?]platform.Options{{script = "a"}, {screenshot = "a.png"}, {frames = 1}}) {
+		testing.expect(t, platform.prepare_host(options))
+		host := &platform.state.host
+		testing.expect_value(t, host.secret_get(name), "")
+		host.secret_set(name, "typed in a script")
+		testing.expect_value(t, host.secret_get(name), "typed in a script")
+		testing.expect(t, platform.store.memory_only)
+		platform.secrets_forget()
+		testing.expect_value(t, platform.secret_get(name), "real key")
+	}
+
+	testing.expect(t, platform.prepare_host({script = "a", frames = 3}))
+	platform.state.host.secret_set(name, "")
+	platform.secrets_forget()
+	testing.expect_value(t, platform.secret_get(name), "real key")
+	testing.expect(t, !platform.prepare_host({open_path = "a.zcad"}))
+	testing.expect_value(t, platform.state.host.secret_get(name), "real key")
+}
+
+@(test)
 store_keeps_files_and_headless_does_not :: proc(t: ^testing.T) {
+	sync.guard(&user_data)
 	folder, _ := os.make_directory_temp("", "zcad-store-*", context.temp_allocator)
 	defer os.remove_all(folder)
 	platform.store_forget()
@@ -146,6 +189,16 @@ store_keeps_files_and_headless_does_not :: proc(t: ^testing.T) {
 	for name in ([?]string{"", "../x", "a/b", "a\\b", ".hidden", "c:x"}) {
 		testing.expect(t, !platform.store_set(name, big[:1]), name)
 	}
+
+	delete(platform.store.folder, platform.shared_allocator())
+	platform.store.folder = strings.clone("/nonexistent/zcad", platform.shared_allocator())
+	testing.expect(t, !platform.store_set("current.zcad", big[:1]))
+	testing.expect(t, platform.store_failed("current.zcad"), "a failed save is remembered")
+	testing.expect(t, !platform.store_failed("settings"))
+	delete(platform.store.folder, platform.shared_allocator())
+	platform.store.folder = strings.clone(folder, platform.shared_allocator())
+	testing.expect(t, platform.store_set("current.zcad", big))
+	testing.expect(t, !platform.store_failed("current.zcad"))
 
 	platform.store.memory_only = true
 	testing.expect(t, platform.store_get("current.zcad") == nil, "a headless run starts empty")

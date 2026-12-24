@@ -231,13 +231,30 @@
 		}
 	};
 
+	const unsaved = new Set();
+
+	const storeSettle = (name, error) => {
+		const known = unsaved.has(name);
+		if (error) {
+			unsaved.add(name);
+			console.warn(`${name} could not be saved`, error);
+		} else {
+			unsaved.delete(name);
+		}
+		if (known !== unsaved.has(name)) {
+			wake();
+		}
+	};
+
 	const storeSet = (name, bytes) => {
 		if (!database) {
+			unsaved.add(name);
 			return false;
 		}
 		try {
 			const change = database.transaction("files", "readwrite");
-			change.onabort = () => console.warn("Work could not be saved", change.error);
+			change.oncomplete = () => storeSettle(name, null);
+			change.onabort = () => storeSettle(name, change.error || new Error("The write was stopped"));
 			const entries = change.objectStore("files");
 			if (bytes.length) {
 				entries.put(bytes, name);
@@ -247,11 +264,11 @@
 				files.delete(name);
 			}
 			change.commit?.();
-			return true;
 		} catch (error) {
-			console.warn("Work could not be saved", error);
-			return false;
+			console.warn(`${name} could not be saved`, error);
+			unsaved.add(name);
 		}
+		return !unsaved.has(name);
 	};
 
 	const stored = "zcad.secret.";
@@ -300,6 +317,7 @@
 			memory.storeU32(out + 4, size);
 		},
 		page_store_set: (name, nameLength, data, length) => storeSet(memory.loadString(name, nameLength), copyOut(data, length)),
+		page_store_failed: (name, length) => unsaved.has(memory.loadString(name, length)),
 		page_save: (name, nameLength, data, length) => {
 			const link = document.createElement("a");
 			link.download = memory.loadString(name, nameLength);
