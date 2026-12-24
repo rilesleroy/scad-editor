@@ -183,6 +183,32 @@ new_project :: proc(a: ^App) {
 	a.focus_prompt = true
 }
 
+project_meshes :: proc(a: ^App, mesh_room: int) -> [dynamic]zcad.Cached_Mesh {
+	out := make([dynamic]zcad.Cached_Mesh, 0, len(a.meshes.wants), context.temp_allocator)
+	room := mesh_room
+	outer: for w in a.meshes.wants {
+		e, found := a.meshes.entries[w.hash]
+		if !found || e.quality != .Fine || e.bytes > room {
+			continue
+		}
+		for m in out {
+			if m.hash == w.hash {
+				continue outer
+			}
+		}
+		room -= e.bytes
+		append(&out, zcad.Cached_Mesh{w.hash, e.mesh, e.thin})
+	}
+	return out
+}
+
+meshes_print :: proc(meshes: []zcad.Cached_Mesh) -> (sum: u64) {
+	for m in meshes {
+		sum ~= m.hash
+	}
+	return
+}
+
 project_bytes :: proc(a: ^App, mesh_room: int, allocator := context.allocator) -> []u8 {
 	p := zcad.Project {
 		doc    = a.session.doc,
@@ -193,21 +219,7 @@ project_bytes :: proc(a: ^App, mesh_room: int, allocator := context.allocator) -
 	for l in a.thread.lines {
 		append(&p.chat, zcad.Chat_Line{l.kind == .User, line_pack(l)})
 	}
-	p.meshes = make([dynamic]zcad.Cached_Mesh, 0, len(a.meshes.wants), context.temp_allocator)
-	room := mesh_room
-	outer: for w in a.meshes.wants {
-		e, found := a.meshes.entries[w.hash]
-		if !found || e.quality != .Fine || e.bytes > room {
-			continue
-		}
-		for m in p.meshes {
-			if m.hash == w.hash {
-				continue outer
-			}
-		}
-		room -= e.bytes
-		append(&p.meshes, zcad.Cached_Mesh{w.hash, e.mesh, e.thin})
-	}
+	p.meshes = project_meshes(a, mesh_room)
 	return zcad.encode(&p, allocator)
 }
 
@@ -260,15 +272,18 @@ unsaved :: proc(a: ^App) -> bool {
 	if previous_failed(a) {
 		return true
 	}
-	return a.host != nil && a.host.store_failed != nil && a.host.store_failed(AUTOSAVE_NAME)
+	return !a.guest && a.host != nil && a.host.store_failed != nil && a.host.store_failed(AUTOSAVE_NAME)
 }
 
 autosave_tick :: proc(a: ^App) {
 	revision := a.session.doc.revision
-	meshed := a.meshes.built != a.autosaved_meshes && !a.meshes.pending
+	meshed := false
+	if a.meshes.built != a.autosaved_meshes && !a.meshes.pending {
+		a.autosaved_meshes = a.meshes.built
+		meshed = meshes_print(project_meshes(a, AUTOSAVE_MESHES)[:]) != a.stored_meshes
+	}
 	if revision != a.autosaved_revision || a.dirty_chat || meshed {
 		a.autosaved_revision = revision
-		a.autosaved_meshes = a.meshes.built if meshed else a.autosaved_meshes
 		a.dirty_chat = false
 		a.autosave_at = now_of(a) + AUTOSAVE_SECONDS
 	}
@@ -297,9 +312,18 @@ autosave_write :: proc(a: ^App) {
 	if a.host == nil || a.host.store_set == nil {
 		return
 	}
+	if a.guest {
+		guest_store(a)
+		return
+	}
+	a.stored_meshes = meshes_print(project_meshes(a, AUTOSAVE_MESHES)[:])
 	data := project_bytes(a, AUTOSAVE_MESHES)
 	defer delete(data)
 	a.host.store_set(AUTOSAVE_NAME, data)
+	if store_clashed(a, AUTOSAVE_NAME) {
+		guest_begin(a)
+		return
+	}
 	if unsaved(a) {
 		a.autosave_at = now_of(a) + AUTOSAVE_RETRY
 	}
@@ -316,6 +340,9 @@ start_project :: proc(a: ^App) {
 					defer zcad.project_free(&p)
 					open_decoded(a, &p, .Never)
 					previous_match(a)
+					a.stored_meshes = meshes_print(p.meshes[:])
+					a.autosaved_revision = a.session.doc.revision
+					a.dirty_chat = false
 					return
 				}
 				previous_set_aside(a, data, err)
@@ -365,5 +392,13 @@ settings_store :: proc(a: ^App) {
 		},
 		context.temp_allocator,
 	)
-	a.host.store_set(SETTINGS_NAME, transmute([]u8)text)
+	for _ in 0 ..< 3 {
+		if store_clashed(a, SETTINGS_NAME) {
+			delete(a.host.store_get(SETTINGS_NAME))
+		}
+		a.host.store_set(SETTINGS_NAME, transmute([]u8)text)
+		if !store_clashed(a, SETTINGS_NAME) {
+			return
+		}
+	}
 }

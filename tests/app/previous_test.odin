@@ -1,5 +1,6 @@
 package test_app
 
+import "core:hash"
 import "core:strings"
 import "core:testing"
 import "z:app"
@@ -375,13 +376,15 @@ the_unreadable_notice_saves_a_copy :: proc(t: ^testing.T) {
 
 @(test)
 ages_read_well :: proc(t: ^testing.T) {
-	now := i64(10_000_000)
+	now := i64(10_000_000_000)
 	testing.expect_value(t, app.age_text(0, now), "Earlier")
 	testing.expect_value(t, app.age_text(now + 500, now), "Just now")
-	testing.expect_value(t, app.age_text(now - 120, now), "2 min ago")
-	testing.expect_value(t, app.age_text(now - 7200, now), "2 h ago")
-	testing.expect_value(t, app.age_text(now - 90000, now), "Yesterday")
-	testing.expect_value(t, app.age_text(now - 86400 * 9, now), "9 days ago")
+	testing.expect_value(t, app.age_text(now - 120_000, now), "2 min ago")
+	testing.expect_value(t, app.age_text(now - 7_200_000, now), "2 h ago")
+	testing.expect_value(t, app.age_text(now - 90_000_000, now), "Yesterday")
+	testing.expect_value(t, app.age_text(now - 86_400_000 * 9, now), "9 days ago")
+	e, ok := app.kept_read("3 0 a b 1798099559 4608 My robot")
+	testing.expect(t, ok && e.at == 1798099559000 && e.name == "My robot" && e.slot == 3)
 }
 
 @(test)
@@ -457,10 +460,116 @@ a_store_that_answers_late_is_believed :: proc(t: ^testing.T) {
 	app.new_project(a)
 	settle(b)
 	testing.expect(t, app.previous_failed(a))
-	note(app.kept_name(kept().slot), false)
+	note(&b.failing, app.kept_name(kept().slot), false)
 	put(&b.store, app.kept_name(kept().slot), kept().held)
 	tick(b)
 	testing.expect(t, kept().held == nil && !app.previous_failed(a))
 	app.bring_back(a)
 	testing.expect(t, source_now() == work)
+}
+
+@(test)
+two_windows_keep_both_projects :: proc(t: ^testing.T) {
+	b := bench_make()
+	defer bench_free(b)
+	settle(b)
+	delete(make_work(b, "Shared"))
+	settle(b)
+	switch_window(b)
+	settle(b)
+	testing.expect_value(t, app.the_app.name, "Shared")
+	testing.expect(t, !app.the_app.guest)
+	switch_window(b)
+	first := make_work(b, "First")
+	defer delete(first)
+	settle(b)
+	testing.expect(t, !app.the_app.guest)
+	switch_window(b)
+	second := make_work(b, "Second")
+	defer delete(second)
+	settle(b)
+	testing.expect(t, app.the_app.guest && !app.unsaved(app.the_app))
+	testing.expect(t, stored_source(b, app.AUTOSAVE_NAME) == first)
+	testing.expect(t, kept_source(b) == second)
+	for _ in 0 ..< 6 {
+		prompt(b, "add a 7x7x7 box")
+		settle(b)
+		switch_window(b)
+		prompt(b, "add a 6x6x6 box")
+		settle(b)
+		switch_window(b)
+		testing.expect_value(t, kept_files(b), 1)
+	}
+	mine := strings.clone(source_now(), context.allocator)
+	defer delete(mine)
+	testing.expect(t, kept_source(b) == mine)
+	switch_window(b)
+	testing.expect(t, !app.the_app.guest)
+	theirs := strings.clone(source_now(), context.allocator)
+	defer delete(theirs)
+	testing.expect(t, stored_source(b, app.AUTOSAVE_NAME) == theirs)
+	restart(b)
+	settle(b)
+	testing.expect(t, source_now() == theirs)
+	testing.expect_value(t, kept_names(), "Second")
+	app.bring_back(app.the_app)
+	testing.expect(t, source_now() == mine)
+}
+
+@(test)
+two_windows_share_one_list :: proc(t: ^testing.T) {
+	b := bench_make()
+	defer bench_free(b)
+	settle(b)
+	switch_window(b)
+	settle(b)
+	for name in ([?]string{"A", "B"}) {
+		switch_window(b)
+		leave_work(b, name)
+		b.clock += 2
+	}
+	for _ in 0 ..< 2 {
+		switch_window(b)
+		restart(b)
+		settle(b)
+		testing.expectf(t, strings.contains(kept_names(), "A") && strings.contains(kept_names(), "B"), "%s", kept_names())
+	}
+	for name in ([?]string{"C", "D", "E", "F", "G", "H", "I"}) {
+		switch_window(b)
+		leave_work(b, name)
+		testing.expectf(t, strings.contains(kept_names(), name), "%s: %s", name, kept_names())
+	}
+	restart(b)
+	settle(b)
+	for name in ([?]string{"I", "H", "G", "F", "E"}) {
+		testing.expectf(t, strings.contains(kept_names(), name), "%s: %s", name, kept_names())
+	}
+	testing.expectf(t, kept_files(b) <= 6, "%v files, %s", kept_files(b), kept_names())
+}
+
+@(test)
+a_second_window_only_looking_changes_nothing :: proc(t: ^testing.T) {
+	b := bench_make()
+	defer bench_free(b)
+	settle(b)
+	delete(make_work(b, "Shared"))
+	settle(b)
+	bare := app.project_bytes(app.the_app, 0)
+	defer delete(bare)
+	put(&b.store, app.AUTOSAVE_NAME, bare)
+	delete(b.host.store_get(app.AUTOSAVE_NAME))
+	switch_window(b)
+	settle(b)
+	testing.expect(t, stamp_of(app.AUTOSAVE_NAME) != hash.fnv64a(bare), "missing meshes are added")
+	switch_window(b)
+	delete(b.host.store_get(app.AUTOSAVE_NAME))
+	before := stamp_of(app.AUTOSAVE_NAME)
+	switch_window(b)
+	restart(b)
+	settle(b)
+	testing.expect_value(t, stamp_of(app.AUTOSAVE_NAME), before)
+	switch_window(b)
+	prompt(b, "add a 7x7x7 box")
+	settle(b)
+	testing.expect(t, !app.the_app.guest && len(app.the_app.previous.list) == 0)
 }

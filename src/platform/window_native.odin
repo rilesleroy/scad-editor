@@ -97,6 +97,7 @@ native_host :: proc() -> core.Host {
 		store_get = store_get,
 		store_set = store_set,
 		store_failed = store_failed,
+		store_clash = store_clash,
 	}
 }
 

@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "core:time"
 import sdl "vendor:sdl3"
 
 Store :: struct {
@@ -12,6 +13,14 @@ Store :: struct {
 	memory_only: bool,
 	entries:     map[string][]u8,
 	failed:      [dynamic]string,
+	clashed:     [dynamic]string,
+	seen:        map[string]Store_Stamp,
+}
+
+Store_Stamp :: struct {
+	inode: u128,
+	size:  i64,
+	time:  time.Time,
 }
 
 store: Store
@@ -62,6 +71,12 @@ store_get :: proc(name: string) -> []u8 {
 	if path == "" {
 		return nil
 	}
+	locked, held := store_lock()
+	defer if held {
+		store_unlock(locked)
+	}
+	store_see(name, store_stamp(path))
+	store_mark(&store.clashed, name, false)
 	data, err := os.read_entire_file(path, context.allocator)
 	if err != nil {
 		delete(data)
@@ -75,22 +90,40 @@ store_set :: proc(name: string, data: []u8) -> bool {
 		return false
 	}
 	saved := store_write(name, data)
-	store_note(name, !saved)
+	store_mark(&store.failed, name, !saved)
 	return saved
+}
+
+store_clash :: proc(name: string) -> bool {
+	return slice.contains(store.clashed[:], name)
+}
+
+store_stamp :: proc(path: string) -> Store_Stamp {
+	info, err := os.stat(path, context.temp_allocator)
+	return {} if err != nil else {info.inode, info.size, info.modification_time}
+}
+
+store_see :: proc(name: string, stamp: Store_Stamp) {
+	context.allocator = shared_allocator()
+	if name in store.seen {
+		store.seen[name] = stamp
+	} else {
+		store.seen[strings.clone(name)] = stamp
+	}
 }
 
 store_failed :: proc(name: string) -> bool {
 	return slice.contains(store.failed[:], name)
 }
 
-store_note :: proc(name: string, failed: bool) {
+store_mark :: proc(list: ^[dynamic]string, name: string, on: bool) {
 	context.allocator = shared_allocator()
-	at, known := slice.linear_search(store.failed[:], name)
-	if failed && !known {
-		append(&store.failed, strings.clone(name))
-	} else if !failed && known {
-		delete(store.failed[at])
-		unordered_remove(&store.failed, at)
+	at, known := slice.linear_search(list[:], name)
+	if on && !known {
+		append(list, strings.clone(name))
+	} else if !on && known {
+		delete(list[at])
+		unordered_remove(list, at)
 	}
 }
 
@@ -103,8 +136,21 @@ store_write :: proc(name: string, data: []u8) -> bool {
 	if path == "" {
 		return false
 	}
+	locked, held := store_lock()
+	if !held {
+		return false
+	}
+	defer store_unlock(locked)
+	if store_stamp(path) != store.seen[name] {
+		store_mark(&store.clashed, name, true)
+		return false
+	}
 	if len(data) == 0 {
-		return !os.exists(path) || os.remove(path) == nil
+		if os.exists(path) && os.remove(path) != nil {
+			return false
+		}
+		store_see(name, {})
+		return true
 	}
 	owner := 0 when IS_IOS else os.get_pid()
 	staged := store_path(fmt.tprintf(".%s.%d.new", name, owner))
@@ -120,7 +166,30 @@ store_write :: proc(name: string, data: []u8) -> bool {
 		os.remove(staged)
 		return false
 	}
+	store_see(name, store_stamp(path))
 	return true
+}
+
+STORE_LOCK :: ".lock"
+STORE_LOCK_TRIES :: 100
+
+store_lock :: proc() -> (file: ^os.File, ok: bool) {
+	opened, err := os.open(store_path(STORE_LOCK), {.Read, .Write, .Create}, {.Read_User, .Write_User})
+	if err != nil {
+		return nil, false
+	}
+	for _ in 0 ..< STORE_LOCK_TRIES {
+		if store_lock_take(opened) {
+			return opened, true
+		}
+		time.sleep(5 * time.Millisecond)
+	}
+	os.close(opened)
+	return nil, false
+}
+
+store_unlock :: proc(file: ^os.File) {
+	os.close(file)
 }
 
 store_keep :: proc(name: string, data: []u8) {
@@ -144,7 +213,15 @@ store_forget :: proc() {
 	for name in store.failed {
 		delete(name)
 	}
+	for name in store.clashed {
+		delete(name)
+	}
+	for name in store.seen {
+		delete(name)
+	}
 	delete(store.failed)
+	delete(store.clashed)
+	delete(store.seen)
 	delete(store.entries)
 	delete(store.folder)
 	store = {}

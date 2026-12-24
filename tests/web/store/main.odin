@@ -35,6 +35,12 @@ expected :: proc(i: int, seed: u32) -> u8 {
 }
 
 @(export)
+test_clash :: proc "c" () -> bool {
+	context = platform.win.ctx
+	return host.store_clash(NAME)
+}
+
+@(export)
 test_write :: proc "c" (size: int, seed: u32) -> bool {
 	context = platform.win.ctx
 	data := make([]u8, size)

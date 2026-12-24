@@ -203,6 +203,9 @@
 	};
 
 	const files = new Map();
+	const seen = new Map();
+	const fresh = new Map();
+	const clashes = new Set();
 	let database = null;
 
 	const finished = (task) => new Promise((resolve, reject) => {
@@ -217,7 +220,10 @@
 			const opened = await finished(opening);
 			const entries = opened.transaction("files").objectStore("files");
 			const [names, values] = await Promise.all([finished(entries.getAllKeys()), finished(entries.getAll())]);
-			names.forEach((name, i) => files.set(name, values[i]));
+			names.forEach((name, i) => {
+				files.set(name, values[i]);
+				seen.set(name, values[i]);
+			});
 			opened.onclose = () => {
 				database = null;
 			};
@@ -246,6 +252,57 @@
 		}
 	};
 
+	const same = (a, b) => {
+		if (!a || !b || a.length !== b.length) {
+			return !a && !b;
+		}
+		const words = a.length >> 2;
+		const left = new Uint32Array(a.buffer, a.byteOffset, words);
+		const right = new Uint32Array(b.buffer, b.byteOffset, words);
+		for (let i = 0; i < words; i += 1) {
+			if (left[i] !== right[i]) {
+				return false;
+			}
+		}
+		for (let i = words << 2; i < a.length; i += 1) {
+			if (a[i] !== b[i]) {
+				return false;
+			}
+		}
+		return true;
+	};
+
+	const remember = (into, name, bytes) => {
+		if (bytes && bytes.length) {
+			into.set(name, bytes);
+		} else {
+			into.delete(name);
+		}
+	};
+
+	const storeRefresh = (entries, clashing) => {
+		const keys = entries.getAllKeys();
+		const values = entries.getAll();
+		values.onsuccess = () => {
+			fresh.set(clashing, undefined);
+			keys.result.forEach((name, i) => {
+				if (!same(values.result[i], seen.get(name))) {
+					fresh.set(name, values.result[i]);
+				}
+			});
+		};
+	};
+
+	const storeRead = (name) => {
+		if (fresh.has(name)) {
+			remember(files, name, fresh.get(name));
+			remember(seen, name, fresh.get(name));
+			fresh.delete(name);
+		}
+		clashes.delete(name);
+		return files.get(name);
+	};
+
 	const storeSet = (name, bytes) => {
 		if (!database) {
 			unsaved.add(name);
@@ -253,17 +310,41 @@
 		}
 		try {
 			const change = database.transaction("files", "readwrite");
-			change.oncomplete = () => storeSettle(name, null);
-			change.onabort = () => storeSettle(name, change.error || new Error("The write was stopped"));
 			const entries = change.objectStore("files");
-			if (bytes.length) {
-				entries.put(bytes, name);
-				files.set(name, bytes);
-			} else {
-				entries.delete(name);
-				files.delete(name);
-			}
-			change.commit?.();
+			const reading = entries.get(name);
+			let before = null;
+			let clash = false;
+			change.oncomplete = () => {
+				if (clash) {
+					clashes.add(name);
+					unsaved.add(name);
+					wake();
+					return;
+				}
+				storeSettle(name, null);
+			};
+			change.onabort = () => {
+				if (before) {
+					remember(seen, name, before.bytes);
+				}
+				storeSettle(name, change.error || new Error("The write was stopped"));
+			};
+			reading.onsuccess = () => {
+				if (!same(reading.result, seen.get(name))) {
+					clash = true;
+					storeRefresh(entries, name);
+					return;
+				}
+				before = { bytes: reading.result };
+				remember(seen, name, bytes);
+				if (bytes.length) {
+					entries.put(bytes, name);
+				} else {
+					entries.delete(name);
+				}
+				change.commit?.();
+			};
+			remember(files, name, bytes);
 		} catch (error) {
 			console.warn(`${name} could not be saved`, error);
 			unsaved.add(name);
@@ -311,13 +392,14 @@
 			}
 		},
 		page_store_get: (name, length, out) => {
-			const bytes = files.get(memory.loadString(name, length));
+			const bytes = storeRead(memory.loadString(name, length));
 			const [pointer, size] = bytes ? send(bytes) : [0, 0];
 			memory.storeU32(out, pointer);
 			memory.storeU32(out + 4, size);
 		},
 		page_store_set: (name, nameLength, data, length) => storeSet(memory.loadString(name, nameLength), copyOut(data, length)),
 		page_store_failed: (name, length) => unsaved.has(memory.loadString(name, length)),
+		page_store_clash: (name, length) => clashes.has(memory.loadString(name, length)),
 		page_save: (name, nameLength, data, length) => {
 			const link = document.createElement("a");
 			link.download = memory.loadString(name, nameLength);

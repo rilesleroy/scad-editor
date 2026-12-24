@@ -19,6 +19,7 @@ foreign page {
 	page_store_get :: proc(name: string, out: ^[]u8) ---
 	page_store_set :: proc(name: string, data: []u8) -> bool ---
 	page_store_failed :: proc(name: string) -> bool ---
+	page_store_clash :: proc(name: string) -> bool ---
 	page_save :: proc(name: string, data: []u8) ---
 	page_open :: proc() ---
 	page_copy :: proc(text: string) ---
@@ -62,6 +63,7 @@ run :: proc(app: App_Callbacks, options := Options{}) {
 		store_get     = store_get,
 		store_set     = store_set,
 		store_failed  = store_failed,
+		store_clash   = store_clash,
 	}
 	win.ctx = context
 	win.instance = wgpu.CreateInstance(nil)
@@ -142,6 +144,10 @@ store_set :: proc(name: string, data: []u8) -> bool {
 
 store_failed :: proc(name: string) -> bool {
 	return page_store_failed(name)
+}
+
+store_clash :: proc(name: string) -> bool {
+	return page_store_clash(name)
 }
 
 http_send :: proc(job: ^Http_Job, req: core.Http_Request) {

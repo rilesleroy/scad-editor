@@ -2,6 +2,7 @@ package app
 
 import "core:fmt"
 import "core:hash"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:time"
@@ -12,13 +13,14 @@ import "z:zcad"
 
 KEPT_INDEX :: "kept"
 KEPT_MOST :: 5
-KEPT_SLOTS :: 8
+KEPT_SLOTS :: 16
 KEPT_BYTES :: 16 << 20 when WEB else 128 << 20
 KEPT_SHARE :: 2 << 20 when WEB else 16 << 20
 KEPT_SETTLE :: 2.0 when WEB else 0.0
 KEPT_LETTERS :: 28
 LEGACY_SLOT :: -1
 LEGACY_NAME :: "previous.zcad"
+SECONDS_BELOW :: 100_000_000_000
 UNREADABLE :: "Unreadable project"
 
 Keep :: enum u8 {
@@ -42,11 +44,17 @@ Kept :: struct {
 	written:  bool,
 	plain:    bool,
 	raw:      bool,
+	listed:   bool,
+}
+
+Drop :: struct {
+	slot, bytes: int,
 }
 
 Previous :: struct {
 	list:       [dynamic]Kept,
-	drops:      [dynamic]int,
+	drops:      [dynamic]Drop,
+	taken:      [dynamic]int,
 	last_id:    u64,
 	origin:     u64,
 	guard:      u64,
@@ -57,7 +65,7 @@ Previous :: struct {
 }
 
 wall_now :: proc() -> i64 {
-	return time.time_to_unix(time.now())
+	return time.time_to_unix_nano(time.now()) / 1_000_000
 }
 
 fingerprint :: proc(a: ^App) -> u64 {
@@ -105,7 +113,7 @@ age_text :: proc(at, now: i64) -> string {
 	if at <= 0 {
 		return "Earlier"
 	}
-	gone := max(now - at, 0)
+	gone := max(now - at, 0) / 1000
 	switch {
 	case gone < 60:
 		return "Just now"
@@ -149,9 +157,12 @@ kept_free_slot :: proc(p: ^Previous) -> int {
 			}
 		}
 		for gone in p.drops {
-			if gone == slot {
+			if gone.slot == slot {
 				continue search
 			}
+		}
+		if slice.contains(p.taken[:], slot) {
+			continue
 		}
 		return slot
 	}
@@ -173,7 +184,48 @@ previous_free :: proc(p: ^Previous) {
 	}
 	delete(p.list)
 	delete(p.drops)
+	delete(p.taken)
 	p^ = {}
+}
+
+kept_encode :: proc(a: ^App) -> []u8 {
+	data := project_bytes(a, KEPT_SHARE)
+	if len(data) > KEPT_SHARE {
+		delete(data)
+		data = project_bytes(a, 0)
+	}
+	return data
+}
+
+store_clashed :: proc(a: ^App, name: string) -> bool {
+	return a.host != nil && a.host.store_clash != nil && a.host.store_clash(name)
+}
+
+guest_begin :: proc(a: ^App) {
+	a.guest = true
+	ui.toast(&a.gui, "Another ZCAD window has saved its own project, so both are kept: this one will be under Previous projects.", .Warning)
+	guest_store(a)
+}
+
+guest_store :: proc(a: ^App) {
+	p := &a.previous
+	i := kept_find(p, p.origin)
+	if i < 0 && !touched(a) {
+		return
+	}
+	if i < 0 {
+		p.origin = kept_add(p, {slot = kept_free_slot(p)})
+		i = 0
+	}
+	e := &p.list[i]
+	delete(e.held)
+	delete(e.name)
+	e.name = strings.clone(a.name)
+	e.held = kept_encode(a)
+	e.bytes = len(e.held)
+	e.print, e.chat, e.at = fingerprint(a), chat_print(a), wall_now()
+	e.plain = false
+	kept_store(a, e.id)
 }
 
 previous_keep :: proc(a: ^App, keep: Keep) {
@@ -203,15 +255,11 @@ previous_keep :: proc(a: ^App, keep: Keep) {
 			kept_index_store(a)
 		}
 	} else {
-		data := project_bytes(a, KEPT_SHARE)
-		if len(data) > KEPT_SHARE {
-			delete(data)
-			data = project_bytes(a, 0)
-		}
+		data := kept_encode(a)
 		id = kept_add(p, {slot = kept_free_slot(p), name = a.name, print = print, chat = chat, at = wall_now(), bytes = len(data), held = data, replaces = origin, plain = plain})
 		first := !previous_failed(a)
 		kept_store(a, id)
-		if first && previous_failed(a) && a.host != nil && a.host.store_set != nil {
+		if first && !a.guest && previous_failed(a) && a.host != nil && a.host.store_set != nil {
 			a.host.store_set(AUTOSAVE_NAME, p.list[kept_find(p, id)].held)
 		}
 	}
@@ -246,8 +294,11 @@ previous_tell :: proc(a: ^App, id: u64, back := false) {
 	if i < 0 {
 		return
 	}
-	ui.toast_dismiss(&a.gui, p.toast)
 	e := p.list[i]
+	if e.failed && id == p.origin {
+		return
+	}
+	ui.toast_dismiss(&a.gui, p.toast)
 	p.toast_for = id
 	p.toast_save = e.raw
 	name := short_name(e.name)
@@ -288,9 +339,19 @@ store_refused :: proc(a: ^App, name: string, ok: bool) -> bool {
 }
 
 kept_store :: proc(a: ^App, id: u64) {
-	e := &a.previous.list[kept_find(&a.previous, id)]
+	p := &a.previous
+	e := &p.list[kept_find(p, id)]
 	name := kept_name(e.slot)
 	ok := a.host != nil && a.host.store_set != nil && a.host.store_set(name, e.held)
+	for _ in 0 ..< KEPT_SLOTS {
+		if !store_clashed(a, name) {
+			break
+		}
+		append(&p.taken, e.slot)
+		e.slot = kept_free_slot(p)
+		name = kept_name(e.slot)
+		ok = a.host.store_set(name, e.held)
+	}
 	e.failed = store_refused(a, name, ok)
 	e.written = true
 	e.next = now_of(a) + (AUTOSAVE_RETRY if e.failed else KEPT_SETTLE)
@@ -335,7 +396,7 @@ kept_settled :: proc(a: ^App, id: u64) {
 }
 
 kept_drop :: proc(p: ^Previous, i: int) {
-	append(&p.drops, p.list[i].slot)
+	append(&p.drops, Drop{p.list[i].slot, p.list[i].bytes})
 	delete(p.list[i].name)
 	ordered_remove(&p.list, i)
 }
@@ -368,6 +429,61 @@ kept_trim :: proc(a: ^App) {
 }
 
 kept_index_store :: proc(a: ^App) {
+	for _ in 0 ..< 4 {
+		if store_clashed(a, KEPT_INDEX) {
+			kept_merge(a)
+		}
+		kept_index_write(a)
+		if !store_clashed(a, KEPT_INDEX) {
+			return
+		}
+	}
+}
+
+kept_merge :: proc(a: ^App) {
+	p := &a.previous
+	data := a.host.store_get(KEPT_INDEX)
+	defer delete(data)
+	present: map[int]bool
+	defer delete(present)
+	rest := string(data)
+	merging: for line in strings.split_lines_iterator(&rest) {
+		e, ok := kept_read(line)
+		if !ok {
+			continue
+		}
+		present[e.slot] = true
+		for gone in p.drops {
+			if gone.slot == e.slot {
+				continue merging
+			}
+		}
+		for &mine in p.list {
+			if mine.slot != e.slot {
+				continue
+			}
+			if mine.held == nil && mine.id != p.origin {
+				delete(mine.name)
+				e.id = mine.id
+				e.name = strings.clone(e.name)
+				mine = e
+			}
+			continue merging
+		}
+		kept_add(p, e, len(p.list))
+	}
+	for i := len(p.list) - 1; i >= 0; i -= 1 {
+		e := p.list[i]
+		if e.listed && !present[e.slot] && e.held == nil && e.id != p.origin && e.id != p.guard {
+			delete(e.name)
+			ordered_remove(&p.list, i)
+		}
+	}
+	slice.stable_sort_by(p.list[:], proc(x, y: Kept) -> bool {return x.at > y.at})
+	kept_trim(a)
+}
+
+kept_index_write :: proc(a: ^App) {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, "zcad kept 1\n")
 	for e in a.previous.list {
@@ -390,8 +506,15 @@ kept_index_store :: proc(a: ^App) {
 kept_clean :: proc(a: ^App) {
 	p := &a.previous
 	p.index_next = 0
-	for slot in p.drops {
-		a.host.store_set(kept_name(slot), nil)
+	for &e in p.list {
+		e.listed ||= e.held == nil
+	}
+	for gone in p.drops {
+		data := a.host.store_get(kept_name(gone.slot))
+		if len(data) == gone.bytes {
+			a.host.store_set(kept_name(gone.slot), nil)
+		}
+		delete(data)
 	}
 	clear(&p.drops)
 }
@@ -419,7 +542,15 @@ previous_tick :: proc(a: ^App) {
 		}
 		return
 	}
-	if p.index_next > 0 && now_of(a) >= p.index_next {
+	if !a.guest && store_clashed(a, AUTOSAVE_NAME) {
+		guest_begin(a)
+	}
+	if store_clashed(a, SETTINGS_NAME) {
+		settings_store(a)
+	}
+	if store_clashed(a, KEPT_INDEX) {
+		kept_index_store(a)
+	} else if p.index_next > 0 && now_of(a) >= p.index_next {
 		if store_refused(a, KEPT_INDEX, true) {
 			kept_index_store(a)
 		} else {
@@ -439,6 +570,10 @@ previous_tick :: proc(a: ^App) {
 
 kept_tick :: proc(a: ^App, id: u64) {
 	e := &a.previous.list[kept_find(&a.previous, id)]
+	if store_clashed(a, kept_name(e.slot)) {
+		kept_store(a, id)
+		return
+	}
 	refused := store_refused(a, kept_name(e.slot), !e.failed)
 	if refused && !e.failed {
 		e.failed = true
@@ -585,9 +720,13 @@ kept_read :: proc(line: string) -> (e: Kept, ok: bool) {
 	e.print = strconv.parse_u64_of_base(parts[2], 16) or_return
 	e.chat = strconv.parse_u64_of_base(parts[3], 16) or_return
 	e.at = strconv.parse_i64_of_base(parts[4], 10) or_return
+	if e.at < SECONDS_BELOW {
+		e.at *= 1000
+	}
 	e.bytes = strconv.parse_int(parts[5], 10) or_return
 	e.plain = kind == 1
 	e.raw = kind == 2
+	e.listed = true
 	e.name = rest
 	return e, e.slot >= LEGACY_SLOT && rest != ""
 }

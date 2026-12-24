@@ -1,5 +1,6 @@
 package test_app
 
+import "core:hash"
 import "core:strings"
 import "core:sync"
 import "z:app"
@@ -7,6 +8,13 @@ import "z:core"
 import "z:lang"
 
 STEP :: f32(1.0 / 60)
+
+Window :: struct {
+	app:     ^app.App,
+	failing: map[string]bool,
+	clashed: map[string]bool,
+	seen:    map[string]u64,
+}
 
 Bench :: struct {
 	host:     core.Host,
@@ -21,6 +29,9 @@ Bench :: struct {
 	broken:   bool,
 	only:     string,
 	failing:  map[string]bool,
+	clashed:  map[string]bool,
+	seen:     map[string]u64,
+	other:    Window,
 	opened:   int,
 }
 
@@ -53,6 +64,8 @@ bench_make :: proc(size := core.Vec2{1440, 900}) -> ^Bench {
 		text_input = proc(on: bool, rect: core.Vec4) {},
 		now = proc() -> f64 {return bench.clock},
 		store_get = proc(name: string) -> []u8 {
+			note(&bench.seen, name, stamp_of(name))
+			note(&bench.clashed, name, false)
 			data, found := bench.store[name]
 			if !found {
 				return nil
@@ -63,10 +76,20 @@ bench_make :: proc(size := core.Vec2{1440, 900}) -> ^Bench {
 		},
 		store_set = proc(name: string, data: []u8) -> bool {
 			refused := bench.broken || name == bench.only
-			note(name, refused)
-			return !refused && put(&bench.store, name, data)
+			clash := !refused && stamp_of(name) != bench.seen[name]
+			note(&bench.failing, name, refused || clash)
+			if clash {
+				note(&bench.clashed, name, true)
+			}
+			if refused || clash {
+				return false
+			}
+			put(&bench.store, name, data)
+			note(&bench.seen, name, stamp_of(name))
+			return true
 		},
 		store_failed = proc(name: string) -> bool {return bench.failing[name]},
+		store_clash = proc(name: string) -> bool {return bench.clashed[name]},
 		speech_start = proc() {bench.speech = .Listening},
 		speech_stop = proc() {bench.speech = .Idle},
 		speech_poll = proc() -> (core.Speech_State, string, string, f32) {
@@ -97,17 +120,46 @@ put :: proc(into: ^map[string][]u8, name: string, data: []u8) -> bool {
 	return true
 }
 
-note :: proc(name: string, failed: bool) {
-	if name in bench.failing {
-		bench.failing[name] = failed
+note :: proc(into: ^map[string]$V, name: string, value: V) {
+	if name in into {
+		into[name] = value
 	} else {
-		bench.failing[strings.clone(name)] = failed
+		into[strings.clone(name)] = value
 	}
 }
 
-restart :: proc(b: ^Bench) {
+stamp_of :: proc(name: string) -> u64 {
+	data, found := bench.store[name]
+	return hash.fnv64a(data) if found else 0
+}
+
+forget :: proc(m: ^map[string]$V) {
+	for k in m {
+		delete(k)
+	}
+	delete(m^)
+	m^ = nil
+}
+
+close_window :: proc(b: ^Bench) {
 	app.callbacks().shutdown()
+	forget(&b.failing)
+	forget(&b.clashed)
+	forget(&b.seen)
+}
+
+restart :: proc(b: ^Bench) {
+	close_window(b)
 	start(b)
+}
+
+switch_window :: proc(b: ^Bench) {
+	here := Window{app.the_app, b.failing, b.clashed, b.seen}
+	app.the_app, b.failing, b.clashed, b.seen = b.other.app, b.other.failing, b.other.clashed, b.other.seen
+	b.other = here
+	if app.the_app == nil {
+		start(b)
+	}
 }
 
 start :: proc(b: ^Bench) {
@@ -115,7 +167,11 @@ start :: proc(b: ^Bench) {
 }
 
 bench_free :: proc(b: ^Bench) {
-	app.callbacks().shutdown()
+	close_window(b)
+	if b.other.app != nil {
+		switch_window(b)
+		close_window(b)
+	}
 	for k, v in b.files {
 		delete(k)
 		delete(v)
@@ -131,10 +187,6 @@ bench_free :: proc(b: ^Bench) {
 	delete(b.files)
 	delete(b.store)
 	delete(b.secrets)
-	for k in b.failing {
-		delete(k)
-	}
-	delete(b.failing)
 	free(b)
 	bench = nil
 	sync.unlock(&lock)

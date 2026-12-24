@@ -68,6 +68,32 @@ const largeProject = async (browser, origin) => {
 	await page.close();
 };
 
+const twoTabs = async (browser, origin) => {
+	const context = await browser.newContext();
+	const [first, second] = [await context.newPage(), await context.newPage()];
+	for (const page of [first, second]) {
+		await page.goto(origin);
+		await ready(page);
+	}
+	const clash = (page) => page.evaluate(() => Boolean(window.zcad.test_clash()));
+	const until = (page, name) => page.waitForFunction((n) => Boolean(window.zcad[n]()), name, { timeout: 10000 });
+	await write(first, 1000, 1);
+	expect(await storedMatches(first, 1000, 1), "the first tab saves");
+	await write(second, 2000, 2);
+	await until(second, "test_clash");
+	expect(await storedMatches(second, 1000, 1), "the second tab does not overwrite the first");
+	expect(!(await clash(first)), "the first tab has no clash");
+	await write(first, 1500, 3);
+	expect(await storedMatches(first, 1500, 3), "the first tab goes on saving");
+	await write(second, 2000, 4);
+	await second.waitForTimeout(200);
+	expect(await matches(second, 1500, 3), "the second tab reads what the first saved last");
+	expect(!(await clash(second)), "reading settles the clash");
+	await write(second, 2000, 5);
+	expect(await storedMatches(second, 2000, 5), "after reading, the second tab may save");
+	await context.close();
+};
+
 const failedWrite = async (browser, origin) => {
 	const context = await browser.newContext();
 	const page = await context.newPage();
@@ -118,6 +144,7 @@ const main = async () => {
 	try {
 		await largeProject(browser, origin);
 		await failedWrite(browser, origin);
+		await twoTabs(browser, origin);
 		await noDatabase(browser, origin);
 	} finally {
 		await browser.close();

@@ -185,7 +185,10 @@ store_keeps_files_and_headless_does_not :: proc(t: ^testing.T) {
 	testing.expect(t, bytes.equal(back, big))
 	delete(back)
 	left, _ := os.read_all_directory_by_path(folder, context.temp_allocator)
-	testing.expect_value(t, len(left), 1)
+	testing.expect_value(t, len(left), 2)
+	for f in left {
+		testing.expect(t, f.name == "current.zcad" || f.name == platform.STORE_LOCK, f.name)
+	}
 	for name in ([?]string{"", "../x", "a/b", "a\\b", ".hidden", "c:x"}) {
 		testing.expect(t, !platform.store_set(name, big[:1]), name)
 	}
@@ -200,6 +203,16 @@ store_keeps_files_and_headless_does_not :: proc(t: ^testing.T) {
 	testing.expect(t, platform.store_set("current.zcad", big))
 	testing.expect(t, !platform.store_failed("current.zcad"))
 
+	other := os.write_entire_file(platform.store_path("current.zcad"), "from another window")
+	testing.expect(t, other == nil)
+	testing.expect(t, !platform.store_set("current.zcad", big), "another window's save is not overwritten")
+	testing.expect(t, platform.store_clash("current.zcad") && platform.store_failed("current.zcad"))
+	testing.expect(t, !platform.store_set("current.zcad", nil), "nor removed")
+	theirs := platform.store_get("current.zcad")
+	testing.expect_value(t, string(theirs), "from another window")
+	delete(theirs)
+	testing.expect(t, !platform.store_clash("current.zcad"))
+	testing.expect(t, platform.store_set("current.zcad", big), "once read it can be replaced")
 	platform.store.memory_only = true
 	testing.expect(t, platform.store_get("current.zcad") == nil, "a headless run starts empty")
 	testing.expect(t, platform.store_set("current.zcad", big[:3]))
