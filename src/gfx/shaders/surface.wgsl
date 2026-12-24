@@ -125,18 +125,29 @@ fn accent_tint(c: vec3f, world: vec3f, n: vec3f, ids: vec3u) -> vec3f {
   return mix(c, view.accent.rgb, saturate(k)) + view.accent.rgb * (it.look.y * rim * 0.22);
 }
 
-fn surface(f: Frag, front: bool, cut: bool) -> vec4f {
-  let it = items[f.ids.z];
-  var m = materials[min(f.ids.x, arrayLength(&materials) - 1u)];
+struct Change {
+  facet: vec3f,
+  slope: f32,
+  bump: f32,
+  line: f32,
+};
+
+fn change(f: Frag) -> Change {
   let wn = normalize(f.normal);
-  let slope = length(vec2f(dpdx(f.depth), dpdy(f.depth)));
   let ndx = dpdx(wn);
   let ndy = dpdy(wn);
+  let slope = length(vec2f(dpdx(f.depth), dpdy(f.depth)));
   let bump = min(0.18, 0.5 * (dot(ndx, ndx) + dot(ndy, ndy)));
-  let n = crease_normal(f.world, f.normal, front);
-  let p = select(f.world, cap_point(f.world), cut);
-  let line = hatch(p);
+  return Change(facet(f.world), slope, bump, hatch(cap_point(f.world)));
+}
+
+fn surface(f: Frag, by: Change, front: bool, cut: bool) -> vec4f {
+  let it = items[f.ids.z];
+  var m = materials[min(f.ids.x, arrayLength(&materials) - 1u)];
+  let slope = by.slope;
+  let n = crease_normal(f.world, f.normal, by.facet, front);
   if (cut && !front) {
+    let p = cap_point(f.world);
     let z = -(view.view * vec4f(p, 1.0)).z;
     let occ = upsampled(f.clip.xy, z, slope + z * 0.004);
     m.color = mix(max(m.color, vec3f(0.05)), vec3f(0.36), 0.25);
@@ -145,28 +156,37 @@ fn surface(f: Frag, front: bool, cut: bool) -> vec4f {
     m.clear = 0.0;
     m.emit = 0.0;
     let lit = shade(p, view.section.xyz, m, it.tint, vec2f(mix(1.0, occ.x, 0.5), 1.0), 0.0);
-    let c = lit * mix(1.0, 0.45, line);
+    let c = lit * mix(1.0, 0.45, by.line);
     return encode_light(accent_tint(c, p, view.section.xyz, f.ids), it.look.z);
   }
   let occ = upsampled(f.clip.xy, f.depth, slope);
-  let c = shade(f.world, n, m, it.tint, occ, bump);
+  let c = shade(f.world, n, m, it.tint, occ, by.bump);
   return encode_light(accent_tint(c, f.world, n, f.ids), it.look.z);
 }
 
 @fragment
 fn fs_surface(f: Frag, @builtin(front_facing) facing: bool) -> @location(0) vec4f {
-  return surface(f, facing != (items[f.ids.z].ids.y != 0u), false);
+  return surface(f, change(f), facing != (items[f.ids.z].ids.y != 0u), false);
 }
 
-struct Cut {
-  @location(0) color: vec4f,
-  @builtin(sample_mask) mask: u32,
-};
+@fragment
+fn fs_surface_cut(f: Frag, @builtin(front_facing) facing: bool) -> @location(0) vec4f {
+  let by = change(f);
+  if (!whole_pixel_kept(f.world)) {
+    discard;
+  }
+  return surface(f, by, facing != (items[f.ids.z].ids.y != 0u), true);
+}
 
 @fragment
-fn fs_surface_cut(f: Frag, @builtin(front_facing) facing: bool) -> Cut {
-  let c = surface(f, facing != (items[f.ids.z].ids.y != 0u), true);
-  return Cut(c, kept_samples(f.world));
+fn fs_surface_edge(s: Sampled, @builtin(front_facing) facing: bool) -> @location(0) vec4f {
+  let f = Frag(s.clip, s.world, s.normal, s.depth, s.ids);
+  let by = change(f);
+  let whole = whole_pixel_kept(f.world);
+  if (whole || section_distance(s.exact) > 0.0) {
+    discard;
+  }
+  return surface(f, by, facing != (items[f.ids.z].ids.y != 0u), true);
 }
 
 struct Floor {

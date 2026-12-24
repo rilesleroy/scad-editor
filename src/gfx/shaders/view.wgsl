@@ -60,9 +60,12 @@ fn oct_decode(e: vec2f) -> vec3f {
   return normalize(n);
 }
 
-fn crease_normal(world: vec3f, smooth_normal: vec3f, front: bool) -> vec3f {
+fn facet(world: vec3f) -> vec3f {
+  return cross(dpdx(world), dpdy(world));
+}
+
+fn crease_normal(world: vec3f, smooth_normal: vec3f, raw: vec3f, front: bool) -> vec3f {
   let n = normalize(smooth_normal);
-  let raw = cross(dpdx(world), dpdy(world));
   let len = length(raw);
   if (len < 1e-12) {
     return n;

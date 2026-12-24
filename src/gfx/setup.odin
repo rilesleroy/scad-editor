@@ -181,20 +181,22 @@ build_pipes :: proc(r: ^Renderer) {
 	d.blend = .Over
 	d.depth = .Test_Near
 	p[.Fade] = make_pipeline(r, d)
-	d = base
-	d.fragment = "fs_surface_cut"
-	p[.Surface_Cut] = make_pipeline(r, d)
-	d.cull = true
-	p[.Surface_Front] = make_pipeline(r, d)
-	d.cap = true
-	p[.Surface_Cap] = make_pipeline(r, d)
-	d.cull = false
-	d.cap = false
-	d.blend = .Hidden
-	p[.Fade_Depth_Cut] = make_pipeline(r, d)
-	d.blend = .Over
-	d.depth = .Test_Near
-	p[.Fade_Cut] = make_pipeline(r, d)
+	for edge in ([2]bool{false, true}) {
+		d = base
+		d.fragment = "fs_surface_edge" if edge else "fs_surface_cut"
+		p[.Edge if edge else .Surface_Cut] = make_pipeline(r, d)
+		d.cull = true
+		p[.Edge_Front if edge else .Surface_Front] = make_pipeline(r, d)
+		d.cap = true
+		p[.Edge_Cap if edge else .Surface_Cap] = make_pipeline(r, d)
+		d.cull = false
+		d.cap = false
+		d.blend = .Hidden
+		p[.Fade_Depth_Edge if edge else .Fade_Depth_Cut] = make_pipeline(r, d)
+		d.blend = .Over
+		d.depth = .Test_Near
+		p[.Fade_Edge if edge else .Fade_Cut] = make_pipeline(r, d)
+	}
 	p[.Floor] = make_pipeline(r, {module = surface, vertex = "vs_floor", fragment = "fs_floor", groups = lit, targets = hdr, blend = .Over, depth = .Test_Near, samples = 4, strip = true})
 	line := Pipe_Desc {
 		module   = lines,
@@ -208,7 +210,9 @@ build_pipes :: proc(r: ^Renderer) {
 	}
 	p[.Line_Near] = make_pipeline(r, line)
 	p[.Mask_All] = make_pipeline(r, {module = mesh, vertex = "vs_mesh", fragment = "fs_mask_all", groups = scene, targets = mask, blend = .Max, depth = .Any, samples = 4, mesh = true})
+	p[.Mask_All_Cut] = make_pipeline(r, {module = mesh, vertex = "vs_mesh", fragment = "fs_mask_all_cut", groups = scene, targets = mask, blend = .Max, depth = .Any, samples = 4, mesh = true})
 	p[.Mask_Node] = make_pipeline(r, {module = mesh, vertex = "vs_mesh", fragment = "fs_mask_node", groups = scene, targets = mask, blend = .Max, depth = .Test_Near, samples = 4, mesh = true, lift = true})
+	p[.Mask_Node_Cut] = make_pipeline(r, {module = mesh, vertex = "vs_mesh", fragment = "fs_mask_node_cut", groups = scene, targets = mask, blend = .Max, depth = .Test_Near, samples = 4, mesh = true, lift = true})
 	light := Pipe_Desc {
 		module  = bloom,
 		vertex  = "vs_screen",

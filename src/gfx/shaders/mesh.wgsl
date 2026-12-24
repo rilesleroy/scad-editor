@@ -14,6 +14,15 @@ struct Frag {
   @location(3) @interpolate(flat) ids: vec3u,
 };
 
+struct Sampled {
+  @invariant @builtin(position) clip: vec4f,
+  @location(0) world: vec3f,
+  @location(1) normal: vec3f,
+  @location(2) depth: f32,
+  @location(3) @interpolate(flat) ids: vec3u,
+  @location(4) @interpolate(perspective, sample) exact: vec3f,
+};
+
 fn item_normal(m: mat4x4f, n: vec3f) -> vec3f {
   let a = m[0].xyz;
   let b = m[1].xyz;
@@ -23,15 +32,16 @@ fn item_normal(m: mat4x4f, n: vec3f) -> vec3f {
 }
 
 @vertex
-fn vs_mesh(v: Vert) -> Frag {
+fn vs_mesh(v: Vert) -> Sampled {
   let m = items[v.item].xform;
   let world = m * vec4f(v.pos, 1.0);
-  var out: Frag;
+  var out: Sampled;
   out.clip = view.view_proj * world;
   out.world = world.xyz;
   out.normal = normalize(item_normal(m, v.normal));
   out.depth = -(view.view * world).z;
   out.ids = vec3u(v.material, v.node, v.item);
+  out.exact = world.xyz;
   return out;
 }
 
@@ -79,7 +89,7 @@ struct Thin {
 fn fs_prepass(f: Frag, @builtin(front_facing) facing: bool) -> Thin {
   let front = facing != (items[f.ids.z].ids.y != 0u);
   var world = f.world;
-  let n = crease_normal(f.world, f.normal, front);
+  let n = crease_normal(f.world, f.normal, facet(f.world), front);
   if (view.shade.y > 0.5) {
     if (section_distance(f.world) > 0.0) {
       discard;
@@ -92,37 +102,46 @@ fn fs_prepass(f: Frag, @builtin(front_facing) facing: bool) -> Thin {
   return Thin(f.depth, oct_encode(n));
 }
 
-fn kept_samples(world: vec3f) -> u32 {
+fn whole_pixel_kept(world: vec3f) -> bool {
   let d = section_distance(world);
-  let g = vec2f(dpdx(d), dpdy(d));
-  if (view.shade.y < 0.5) {
-    return 15u;
-  }
-  var mask = 0u;
-  if (d + dot(g, vec2f(-0.125, -0.375)) <= 0.0) { mask |= 1u; }
-  if (d + dot(g, vec2f(0.375, -0.125)) <= 0.0) { mask |= 2u; }
-  if (d + dot(g, vec2f(-0.375, 0.125)) <= 0.0) { mask |= 4u; }
-  if (d + dot(g, vec2f(0.125, 0.375)) <= 0.0) { mask |= 8u; }
-  return mask;
+  return d + (abs(dpdx(d)) + abs(dpdy(d))) * 0.375 <= 0.0;
 }
 
-struct Marks {
-  @location(0) mask: vec4f,
-  @builtin(sample_mask) kept: u32,
-};
+fn mask_all(item: u32) -> vec4f {
+  let look = items[item].look;
+  return vec4f(saturate(look.x), saturate(look.y), 0.0, 1.0);
+}
 
-@fragment
-fn fs_mask_all(f: Frag) -> Marks {
-  let look = items[f.ids.z].look;
-  return Marks(vec4f(saturate(look.x), saturate(look.y), 0.0, 1.0), kept_samples(f.world));
+fn node_marked(ids: vec3u) -> bool {
+  let id = items[ids.z].ids.x;
+  return id != 0u && id == ids.y;
 }
 
 @fragment
-fn fs_mask_node(f: Frag) -> Marks {
-  let id = items[f.ids.z].ids.x;
-  let kept = kept_samples(f.world);
-  if (id == 0u || id != f.ids.y) {
+fn fs_mask_all(f: Frag) -> @location(0) vec4f {
+  return mask_all(f.ids.z);
+}
+
+@fragment
+fn fs_mask_all_cut(f: Sampled) -> @location(0) vec4f {
+  if (section_distance(f.exact) > 0.0) {
     discard;
   }
-  return Marks(vec4f(0.0, 0.0, 1.0, 1.0), kept);
+  return mask_all(f.ids.z);
+}
+
+@fragment
+fn fs_mask_node(f: Frag) -> @location(0) vec4f {
+  if (!node_marked(f.ids)) {
+    discard;
+  }
+  return vec4f(0.0, 0.0, 1.0, 1.0);
+}
+
+@fragment
+fn fs_mask_node_cut(f: Sampled) -> @location(0) vec4f {
+  if (!node_marked(f.ids) || section_distance(f.exact) > 0.0) {
+    discard;
+  }
+  return vec4f(0.0, 0.0, 1.0, 1.0);
 }

@@ -535,6 +535,37 @@ section_shows_a_cap :: proc(t: ^testing.T) {
 }
 
 @(test)
+cut_solids_hide_the_background :: proc(t: ^testing.T) {
+	s: Scene
+	begin(t, &s, {300, 300})
+	defer end(&s)
+	items := []core.Draw_Item{{mesh = 1, xform = 1, opacity = 1}}
+	v := view(&s, items)
+	v.camera = {yaw = -1.2, pitch = 0.3, distance = 80, fov = 0.5}
+	v.section = {0, -1, 0, 0}
+	v.section_on = true
+	draw(&s)
+	black := s.pixels
+	s.pixels = nil
+	defer delete(black, runtime.default_context().allocator)
+	s.list.clear = {0, 0, 1, 1}
+	draw(&s)
+	testing.expect(t, at(&s, 10, 10).b > 250)
+	leaks, worst, seam := 0, 0, 0
+	for y in 78 ..< 200 {
+		for x in 95 ..< 228 {
+			i := (y * 300 + x) * 4 + 2
+			leak := abs(int(s.pixels[i]) - int(black[i]))
+			leaks += 1 if leak > SLACK else 0
+			worst = max(worst, leak)
+		}
+		seam = max(seam, abs(at(&s, 224, y).g - at(&s, 200, y).g))
+	}
+	testing.expect(t, seam > 40, "the checked area includes the edge between the cap and a side face")
+	testing.expectf(t, leaks == 0, "the background shows through %v pixels, by up to %v; one lost sample of four is 64; %s", leaks, worst, adapter_text())
+}
+
+@(test)
 highlight_follows_the_cut :: proc(t: ^testing.T) {
 	s: Scene
 	begin(t, &s, {300, 300})

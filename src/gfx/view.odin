@@ -659,9 +659,13 @@ encode_main :: proc(r: ^Renderer, v: ^View_State, cut, floor: bool) {
 	p := open_pass(r, .Main, v.size, {color_target(v.color_ms.view, {}, v.color.view)}, &depth)
 	bind_scene(p.handle, v)
 	wgpu.RenderPassEncoderSetBindGroup(p.handle, 1, v.surface_group)
-	draw_runs(r, p, v, v.solid[:], .Surface_Front if cut else .Surface, .Surface_Cut if cut else .Surface_Open, true)
 	if cut {
+		draw_runs(r, p, v, v.solid[:], .Surface_Front, .Surface_Cut, true)
+		draw_runs(r, p, v, v.solid[:], .Edge_Front, .Edge, true)
 		draw_runs(r, p, v, v.solid[:], .Surface_Cap, .Surface_Cut, true, true)
+		draw_runs(r, p, v, v.solid[:], .Edge_Cap, .Edge, true, true)
+	} else {
+		draw_runs(r, p, v, v.solid[:], .Surface, .Surface_Open, true)
 	}
 	if floor {
 		wgpu.RenderPassEncoderSetPipeline(p.handle, r.pipes[.Floor])
@@ -670,8 +674,14 @@ encode_main :: proc(r: ^Renderer, v: ^View_State, cut, floor: bool) {
 	}
 	for i in 0 ..< len(v.fade) {
 		one := v.fade[i:i + 1]
-		draw_runs(r, p, v, one, .Fade_Depth_Cut if cut else .Fade_Depth, .Fade_Depth_Cut if cut else .Fade_Depth, true)
-		draw_runs(r, p, v, one, .Fade_Cut if cut else .Fade, .Fade_Cut if cut else .Fade, true)
+		if cut {
+			for pipe in ([4]Pipe{.Fade_Depth_Cut, .Fade_Depth_Edge, .Fade_Cut, .Fade_Edge}) {
+				draw_runs(r, p, v, one, pipe, pipe, true)
+			}
+		} else {
+			draw_runs(r, p, v, one, .Fade_Depth, .Fade_Depth, true)
+			draw_runs(r, p, v, one, .Fade, .Fade, true)
+		}
 	}
 	if len(v.gpu_lines) > 0 {
 		wgpu.RenderPassEncoderSetBindGroup(p.handle, 1, v.lines_group)
@@ -726,8 +736,10 @@ view_encode :: proc(r: ^Renderer, v: ^View_State, vp: ^core.Viewport) {
 		depth := depth_target(v.depth_ms.view, 0, false, true)
 		p := open_pass(r, .Mask, v.size, {color_target(v.mask_ms.view, {}, v.mask.view)}, &depth)
 		bind_scene(p.handle, v)
-		draw_runs(r, p, v, v.marked[:], .Mask_All, .Mask_All, true)
-		draw_runs(r, p, v, v.marked[:], .Mask_Node, .Mask_Node, true)
+		all := Pipe.Mask_All_Cut if cut else Pipe.Mask_All
+		node := Pipe.Mask_Node_Cut if cut else Pipe.Mask_Node
+		draw_runs(r, p, v, v.marked[:], all, all, true)
+		draw_runs(r, p, v, v.marked[:], node, node, true)
 		close_pass(r, p)
 		v.mask_live = true
 	} else if v.mask_live {
