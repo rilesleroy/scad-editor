@@ -1,0 +1,41 @@
+{
+ "id": "resp_1",
+ "object": "response",
+ "status": "completed",
+ "model": "test-model",
+ "error": null,
+ "incomplete_details": null,
+ "output": [
+  {
+   "content": [],
+   "encrypted_content": "gAAAAABrLOjLf1MCm9pljWE5iEu_MJLwBGnl7ApcUUvLxcYCERsG0bxK9NGp1tXhNe56N1cGGZ3lBSrylylG3zMVmZHZoU8LA9F8ixv56S5azyzl5N8zPism",
+   "id": "re_1",
+   "summary": [],
+   "type": "reasoning"
+  },
+  {
+   "arguments": "{\"what\":\"size\",\"a\":\"phone_stand\"}",
+   "call_id": "call_measure",
+   "id": "fu_2",
+   "name": "measure",
+   "status": "completed",
+   "type": "function_call"
+  }
+ ],
+ "usage": {
+  "input_tokens": 11363,
+  "input_tokens_details": {
+   "cache_write_tokens": 130,
+   "cache_write_tokens_details": {
+    "ttl_12h_tokens": 0,
+    "ttl_30m_tokens": 130
+   },
+   "cached_tokens": 11230
+  },
+  "output_tokens": 43,
+  "output_tokens_details": {
+   "reasoning_tokens": 18
+  },
+  "total_tokens": 11406
+ }
+}

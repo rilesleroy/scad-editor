@@ -1,0 +1,272 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 364" font-family="Inter,system-ui,sans-serif" font-size="11"><rect width="1200" height="364" fill="#0b0d0e"/><text x="12" y="19" fill="#fff" font-size="14">Where the processor time goes: opening every example, turning the view and five chat edits</text><text x="12" y="36" fill="#9aa3a8">4033 samples, one per millisecond of processor time. Wider means more time. Drawing is not included.</text>
+<g><title>main thread 69.0%</title><rect x="12.0" y="46" width="810.8" height="17" fill="#59636a"/><text x="16.0" y="58.5" fill="#0b0d0e">main thread</text></g>
+<g><title>app.frame 55.8%</title><rect x="12.0" y="64" width="655.4" height="17" fill="#d8f23d"/><text x="16.0" y="76.5" fill="#0b0d0e">app.frame</text></g>
+<g><title>sdf.mesh_step 25.8%</title><rect x="12.0" y="82" width="302.5" height="17" fill="#f2b84b"/><text x="16.0" y="94.5" fill="#0b0d0e">sdf.mesh_step</text></g>
+<g><title>sdf.run_job 22.2%</title><rect x="12.0" y="100" width="260.0" height="17" fill="#f2b84b"/><text x="16.0" y="112.5" fill="#0b0d0e">sdf.run_job</text></g>
+<g><title>sdf.crew_take 21.5%</title><rect x="12.0" y="118" width="252.1" height="17" fill="#f2b84b"/><text x="16.0" y="130.5" fill="#0b0d0e">sdf.crew_take</text></g>
+<g><title>sdf.build_item 14.4%</title><rect x="12.0" y="136" width="167.8" height="17" fill="#f2b84b"/><text x="16.0" y="148.5" fill="#0b0d0e">sdf.build_item</text></g>
+<g><title>sdf.build_fast 14.3%</title><rect x="12.0" y="154" width="167.5" height="17" fill="#f2b84b"/><text x="16.0" y="166.5" fill="#0b0d0e">sdf.build_fast</text></g>
+<g><title>sdf.build_block 14.3%</title><rect x="12.0" y="172" width="167.5" height="17" fill="#f2b84b"/><text x="16.0" y="184.5" fill="#0b0d0e">sdf.build_block</text></g>
+<g><title>sdf.brick_build 7.3%</title><rect x="12.0" y="190" width="84.4" height="17" fill="#f2b84b"/><text x="16.0" y="202.5" fill="#0b0d0e">sdf.brick_bu…</text></g>
+<g><title>sdf.write_vertices 1.4%</title><rect x="12.0" y="208" width="15.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.fan_part 0.5%</title><rect x="12.0" y="226" width="5.4" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.thin_walls 1.3%</title><rect x="28.6" y="208" width="13.9" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.confirm_walls 0.3%</title><rect x="28.6" y="226" width="2.5" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.probe_points 0.2%</title><rect x="28.6" y="244" width="1.3" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_fast 0.2%</title><rect x="28.6" y="262" width="1.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.lane_bits 0.2%</title><rect x="32.1" y="226" width="1.9" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.find_crossings 0.9%</title><rect x="43.5" y="208" width="9.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.push_crossings 0.2%</title><rect x="43.5" y="226" width="1.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.accumulate 0.8%</title><rect x="53.7" y="208" width="8.9" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.crossing_terms 0.4%</title><rect x="53.7" y="226" width="3.4" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.brick_sample 0.8%</title><rect x="63.6" y="208" width="8.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.distance_run 0.8%</title><rect x="63.6" y="226" width="8.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.distance_loop 0.8%</title><rect x="63.6" y="244" width="8.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.box_field 0.2%</title><rect x="63.6" y="262" width="1.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.measure_crossings 0.6%</title><rect x="73.2" y="208" width="6.3" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_run 0.6%</title><rect x="73.2" y="226" width="6.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.find_cells 0.5%</title><rect x="80.5" y="208" width="5.4" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.solve_cells 0.4%</title><rect x="86.9" y="208" width="3.7" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.settle_cells 0.4%</title><rect x="91.6" y="208" width="3.4" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_run 0.3%</title><rect x="91.6" y="226" width="3.1" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.find_corners 1.3%</title><rect x="97.4" y="190" width="14.7" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_fast 0.4%</title><rect x="97.4" y="208" width="4.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_run 0.4%</title><rect x="97.4" y="226" width="3.7" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.distance_fast 0.2%</title><rect x="102.4" y="208" width="1.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.distance_run 0.2%</title><rect x="102.4" y="226" width="1.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.refine_crossings 1.2%</title><rect x="113.2" y="190" width="13.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_fast 0.3%</title><rect x="113.2" y="208" width="3.1" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_run 0.3%</title><rect x="113.2" y="226" width="3.1" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.unsettled 0.2%</title><rect x="117.3" y="208" width="1.3" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.crossing_slope 0.2%</title><rect x="117.3" y="226" width="1.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.brick_store 0.8%</title><rect x="127.8" y="190" width="8.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.arena_take 0.2%</title><rect x="127.8" y="208" width="1.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.locked_allocator_proc 0.2%</title><rect x="127.8" y="226" width="1.3" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.merge_planes 0.2%</title><rect x="137.4" y="190" width="1.9" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.stitch_item 4.6%</title><rect x="180.8" y="136" width="53.2" height="17" fill="#f2b84b"/><text x="184.8" y="148.5" fill="#0b0d0e">sdf.st…</text></g>
+<g><title>sdf.stitch_fast 4.6%</title><rect x="180.8" y="154" width="53.2" height="17" fill="#f2b84b"/><text x="184.8" y="166.5" fill="#0b0d0e">sdf.st…</text></g>
+<g><title>sdf.stitch_block 4.6%</title><rect x="180.8" y="172" width="53.2" height="17" fill="#f2b84b"/><text x="184.8" y="184.5" fill="#0b0d0e">sdf.st…</text></g>
+<g><title>sdf.brick_stitch 1.6%</title><rect x="180.8" y="190" width="18.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.stitch_edge 1.2%</title><rect x="180.8" y="208" width="13.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.split_other_way 1.2%</title><rect x="180.8" y="226" width="12.7" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.dot3 0.3%</title><rect x="180.8" y="244" width="2.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.position_of 0.3%</title><rect x="184.0" y="244" width="2.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.count_inward 0.3%</title><rect x="195.4" y="208" width="3.1" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.copy_item 2.5%</title><rect x="235.1" y="136" width="28.5" height="17" fill="#f2b84b"/></g>
+<g><title>time.tick_diff 0.7%</title><rect x="265.1" y="118" width="6.9" height="17" fill="#59636a"/></g>
+<g><title>sdf.start_job 1.2%</title><rect x="273.0" y="100" width="13.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.crew_begin 1.0%</title><rect x="273.0" y="118" width="10.4" height="17" fill="#f2b84b"/></g>
+<g><title>sync.futex_broadcast 1.0%</title><rect x="273.0" y="136" width="10.4" height="17" fill="#59636a"/></g>
+<g><title>sync._futex_broadcast 1.0%</title><rect x="273.0" y="154" width="10.4" height="17" fill="#59636a"/></g>
+<g><title>linux.futex_wake 1.0%</title><rect x="273.0" y="172" width="10.4" height="17" fill="#59636a"/></g>
+<g><title>linux.errno_unwrap2 1.0%</title><rect x="273.0" y="190" width="10.4" height="17" fill="#59636a"/></g>
+<g><title>sdf.crew_start 0.2%</title><rect x="284.3" y="118" width="1.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.visit 1.0%</title><rect x="287.0" y="100" width="10.7" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.prune_program 0.3%</title><rect x="287.0" y="118" width="2.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.locked_allocator_proc 0.2%</title><rect x="290.2" y="118" width="1.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.soil 0.5%</title><rect x="298.6" y="100" width="5.1" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.copy_begin 0.2%</title><rect x="304.8" y="100" width="1.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.finish 0.2%</title><rect x="307.4" y="100" width="1.3" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.missing_walls 0.2%</title><rect x="307.4" y="118" width="1.3" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.mass_props 0.2%</title><rect x="307.4" y="136" width="1.3" height="17" fill="#f2b84b"/></g>
+<g><title>app.autosave_write 13.5%</title><rect x="315.5" y="82" width="158.2" height="17" fill="#d8f23d"/><text x="319.5" y="94.5" fill="#0b0d0e">app.autosave_write</text></g>
+<g><title>app.project_bytes 13.5%</title><rect x="315.5" y="100" width="157.9" height="17" fill="#d8f23d"/><text x="319.5" y="112.5" fill="#0b0d0e">app.project_bytes</text></g>
+<g><title>zcad.encode 13.5%</title><rect x="315.5" y="118" width="157.6" height="17" fill="#e58fb1"/><text x="319.5" y="130.5" fill="#0b0d0e">zcad.encode</text></g>
+<g><title>zcad.seal 3.1%</title><rect x="315.5" y="136" width="35.4" height="17" fill="#e58fb1"/></g>
+<g><title>zcad.checksum 3.1%</title><rect x="315.5" y="154" width="35.4" height="17" fill="#e58fb1"/></g>
+<g><title>zcad.rotate 0.3%</title><rect x="315.5" y="172" width="2.5" height="17" fill="#e58fb1"/></g>
+<g><title>zcad.good_mesh 2.8%</title><rect x="352.0" y="136" width="32.2" height="17" fill="#e58fb1"/></g>
+<g><title>tools.call 7.1%</title><rect x="474.8" y="82" width="82.1" height="17" fill="#9db4ff"/><text x="478.8" y="94.5" fill="#0b0d0e">tools.call</text></g>
+<g><title>tools.run_add_shape 7.0%</title><rect x="474.8" y="100" width="80.9" height="17" fill="#9db4ff"/><text x="478.8" y="112.5" fill="#0b0d0e">tools.run_a…</text></g>
+<g><title>tools.place_clear 7.0%</title><rect x="474.8" y="118" width="80.9" height="17" fill="#9db4ff"/><text x="478.8" y="130.5" fill="#0b0d0e">tools.place…</text></g>
+<g><title>tools.part_bounds 6.6%</title><rect x="474.8" y="136" width="76.3" height="17" fill="#9db4ff"/><text x="478.8" y="148.5" fill="#0b0d0e">tools.part…</text></g>
+<g><title>tools.part_measure 6.6%</title><rect x="474.8" y="154" width="76.3" height="17" fill="#9db4ff"/><text x="478.8" y="166.5" fill="#0b0d0e">tools.part…</text></g>
+<g><title>sdf.mesh_step 6.0%</title><rect x="474.8" y="172" width="69.6" height="17" fill="#f2b84b"/><text x="478.8" y="184.5" fill="#0b0d0e">sdf.mesh_…</text></g>
+<g><title>sdf.run_job 5.9%</title><rect x="474.8" y="190" width="68.1" height="17" fill="#f2b84b"/><text x="478.8" y="202.5" fill="#0b0d0e">sdf.run_j…</text></g>
+<g><title>sdf.crew_take 5.9%</title><rect x="474.8" y="208" width="68.1" height="17" fill="#f2b84b"/><text x="478.8" y="220.5" fill="#0b0d0e">sdf.crew_…</text></g>
+<g><title>sdf.build_item 4.1%</title><rect x="474.8" y="226" width="47.7" height="17" fill="#f2b84b"/><text x="478.8" y="238.5" fill="#0b0d0e">sdf.b…</text></g>
+<g><title>sdf.build_fast 4.1%</title><rect x="474.8" y="244" width="47.7" height="17" fill="#f2b84b"/><text x="478.8" y="256.5" fill="#0b0d0e">sdf.b…</text></g>
+<g><title>sdf.build_block 4.1%</title><rect x="474.8" y="262" width="47.7" height="17" fill="#f2b84b"/><text x="478.8" y="274.5" fill="#0b0d0e">sdf.b…</text></g>
+<g><title>sdf.brick_build 2.5%</title><rect x="474.8" y="280" width="28.7" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.accumulate 0.4%</title><rect x="474.8" y="298" width="4.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.crossing_terms 0.2%</title><rect x="474.8" y="316" width="1.3" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.find_crossings 0.4%</title><rect x="480.0" y="298" width="4.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.write_vertices 0.4%</title><rect x="485.3" y="298" width="3.7" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.fan_part 0.2%</title><rect x="485.3" y="316" width="1.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.thin_walls 0.3%</title><rect x="489.9" y="298" width="2.5" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.solve_cells 0.3%</title><rect x="493.4" y="298" width="2.5" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.settle_cells 0.2%</title><rect x="496.9" y="298" width="1.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.measure_crossings 0.2%</title><rect x="499.0" y="298" width="1.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_run 0.2%</title><rect x="499.0" y="316" width="1.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.brick_store 0.2%</title><rect x="504.5" y="280" width="1.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.arena_take 0.2%</title><rect x="504.5" y="298" width="1.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.locked_allocator_proc 0.2%</title><rect x="504.5" y="316" width="1.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.refine_crossings 0.2%</title><rect x="507.1" y="280" width="1.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.find_corners 0.2%</title><rect x="509.8" y="280" width="1.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.stitch_item 1.5%</title><rect x="523.5" y="226" width="16.8" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.stitch_fast 1.5%</title><rect x="523.5" y="244" width="16.8" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.stitch_block 1.5%</title><rect x="523.5" y="262" width="16.8" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.brick_stitch 0.7%</title><rect x="523.5" y="280" width="6.9" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.stitch_edge 0.5%</title><rect x="523.5" y="298" width="4.5" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.split_other_way 0.4%</title><rect x="523.5" y="316" width="4.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.count_inward 0.2%</title><rect x="529.0" y="298" width="1.3" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.copy_item 0.2%</title><rect x="541.2" y="226" width="1.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.mass_props 0.6%</title><rect x="545.3" y="172" width="5.7" height="17" fill="#f2b84b"/></g>
+<g><title>tools.node_bounds 0.4%</title><rect x="552.0" y="136" width="3.7" height="17" fill="#9db4ff"/></g>
+<g><title>tools.tight_bounds 0.4%</title><rect x="552.0" y="154" width="3.7" height="17" fill="#9db4ff"/></g>
+<g><title>sdf.mesh_now 0.4%</title><rect x="552.0" y="172" width="3.7" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.mesh_step 0.4%</title><rect x="552.0" y="190" width="3.7" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.run_job 0.3%</title><rect x="552.0" y="208" width="3.1" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.crew_take 0.3%</title><rect x="552.0" y="226" width="3.1" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.build_item 0.3%</title><rect x="552.0" y="244" width="2.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.build_fast 0.3%</title><rect x="552.0" y="262" width="2.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.build_block 0.3%</title><rect x="552.0" y="280" width="2.2" height="17" fill="#f2b84b"/></g>
+<g><title>app.meshes_store 4.2%</title><rect x="557.9" y="82" width="48.0" height="17" fill="#d8f23d"/><text x="561.9" y="94.5" fill="#0b0d0e">app.me…</text></g>
+<g><title>app.build 2.2%</title><rect x="606.9" y="82" width="24.4" height="17" fill="#d8f23d"/></g>
+<g><title>app.pick_point 0.8%</title><rect x="606.9" y="100" width="8.6" height="17" fill="#d8f23d"/></g>
+<g><title>sdf.raycast 0.6%</title><rect x="606.9" y="118" width="6.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.probe_make 0.4%</title><rect x="606.9" y="136" width="3.4" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.compile_into 0.3%</title><rect x="606.9" y="154" width="2.8" height="17" fill="#f2b84b"/></g>
+<g><title>app.command_bar 0.6%</title><rect x="616.5" y="100" width="6.3" height="17" fill="#d8f23d"/></g>
+<g><title>app.param_unit 0.2%</title><rect x="616.5" y="118" width="1.6" height="17" fill="#d8f23d"/></g>
+<g><title>app.expr_mentions 0.2%</title><rect x="616.5" y="136" width="1.0" height="17" fill="#d8f23d"/></g>
+<g><title>ui.icon_button 0.2%</title><rect x="623.8" y="100" width="1.6" height="17" fill="#8fd17f"/></g>
+<g><title>ui.end 2.0%</title><rect x="632.2" y="82" width="22.0" height="17" fill="#8fd17f"/></g>
+<g><title>ui.emit_range 1.0%</title><rect x="632.2" y="100" width="10.4" height="17" fill="#8fd17f"/></g>
+<g><title>ui.draw_icon 0.2%</title><rect x="632.2" y="118" width="1.3" height="17" fill="#8fd17f"/></g>
+<g><title>ui.paint_line 0.2%</title><rect x="634.6" y="118" width="1.3" height="17" fill="#8fd17f"/></g>
+<g><title>ui.paint_button 0.2%</title><rect x="636.9" y="118" width="1.0" height="17" fill="#8fd17f"/></g>
+<g><title>ui.natural 0.2%</title><rect x="643.6" y="100" width="1.6" height="17" fill="#8fd17f"/></g>
+<g><title>sdf.mesh_begin 0.4%</title><rect x="655.3" y="82" width="4.0" height="17" fill="#f2b84b"/></g>
+<g><title>ecad.board_mesh 0.2%</title><rect x="660.2" y="82" width="1.6" height="17" fill="#59636a"/></g>
+<g><title>ecad.copper_layer 0.2%</title><rect x="660.2" y="100" width="1.0" height="17" fill="#59636a"/></g>
+<g><title>app.open_source 12.9%</title><rect x="668.4" y="64" width="150.3" height="17" fill="#d8f23d"/><text x="672.4" y="76.5" fill="#0b0d0e">app.open_source</text></g>
+<g><title>app.replace_document 12.7%</title><rect x="668.4" y="82" width="148.3" height="17" fill="#d8f23d"/><text x="672.4" y="94.5" fill="#0b0d0e">app.replace_document</text></g>
+<g><title>tools.session_open 12.6%</title><rect x="668.4" y="100" width="147.7" height="17" fill="#9db4ff"/><text x="672.4" y="112.5" fill="#0b0d0e">tools.session_open</text></g>
+<g><title>tools.session_init 12.6%</title><rect x="668.4" y="118" width="147.7" height="17" fill="#9db4ff"/><text x="672.4" y="130.5" fill="#0b0d0e">tools.session_init</text></g>
+<g><title>tools.refresh 12.6%</title><rect x="668.4" y="136" width="147.7" height="17" fill="#9db4ff"/><text x="672.4" y="148.5" fill="#0b0d0e">tools.refresh</text></g>
+<g><title>tools.run_check_queries 12.6%</title><rect x="668.4" y="154" width="146.8" height="17" fill="#9db4ff"/><text x="672.4" y="166.5" fill="#0b0d0e">tools.run_check_queries</text></g>
+<g><title>tools.term_value 12.6%</title><rect x="668.4" y="172" width="146.8" height="17" fill="#9db4ff"/><text x="672.4" y="184.5" fill="#0b0d0e">tools.term_value</text></g>
+<g><title>tools.parts_gap 4.9%</title><rect x="668.4" y="190" width="56.7" height="17" fill="#9db4ff"/><text x="672.4" y="202.5" fill="#0b0d0e">tools.p…</text></g>
+<g><title>sdf.nearest_on 4.9%</title><rect x="668.4" y="208" width="56.7" height="17" fill="#f2b84b"/><text x="672.4" y="220.5" fill="#0b0d0e">sdf.nea…</text></g>
+<g><title>sdf.project_onto 2.8%</title><rect x="668.4" y="226" width="31.7" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_fast 2.7%</title><rect x="668.4" y="244" width="30.5" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_run 2.7%</title><rect x="668.4" y="262" width="30.5" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_loop 1.2%</title><rect x="668.4" y="280" width="12.7" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.box_field 0.6%</title><rect x="668.4" y="298" width="5.7" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.cylinder_field 0.3%</title><rect x="675.1" y="298" width="2.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.corner2 0.2%</title><rect x="675.1" y="316" width="1.3" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.pull_back 0.3%</title><rect x="682.1" y="280" width="2.5" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.interval_of 0.9%</title><rect x="701.0" y="226" width="10.1" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.interval_fast 0.9%</title><rect x="701.0" y="244" width="10.1" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.interval_run 0.9%</title><rect x="701.0" y="262" width="10.1" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.probe_distance 0.9%</title><rect x="712.1" y="226" width="9.8" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.distance_fast 0.9%</title><rect x="712.1" y="244" width="9.8" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.distance_run 0.9%</title><rect x="712.1" y="262" width="9.8" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.distance_loop 0.3%</title><rect x="712.1" y="280" width="2.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.polish_seeds 0.2%</title><rect x="722.9" y="226" width="1.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.project_onto 0.2%</title><rect x="722.9" y="244" width="1.3" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_fast 0.2%</title><rect x="722.9" y="262" width="1.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_run 0.2%</title><rect x="722.9" y="280" width="1.0" height="17" fill="#f2b84b"/></g>
+<g><title>tools.part_measure 3.4%</title><rect x="726.1" y="190" width="39.2" height="17" fill="#9db4ff"/><text x="730.1" y="202.5" fill="#0b0d0e">tool…</text></g>
+<g><title>sdf.mesh_step 3.0%</title><rect x="726.1" y="208" width="34.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.run_job 3.0%</title><rect x="726.1" y="226" width="34.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.crew_take 3.0%</title><rect x="726.1" y="244" width="34.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.build_item 2.5%</title><rect x="726.1" y="262" width="28.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.build_fast 2.5%</title><rect x="726.1" y="280" width="28.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.build_block 2.5%</title><rect x="726.1" y="298" width="28.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.brick_build 1.1%</title><rect x="726.1" y="316" width="12.1" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.find_corners 0.4%</title><rect x="739.2" y="316" width="3.4" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.refine_crossings 0.3%</title><rect x="743.6" y="316" width="2.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.brick_store 0.2%</title><rect x="746.8" y="316" width="1.9" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.stitch_item 0.4%</title><rect x="755.3" y="262" width="4.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.stitch_fast 0.4%</title><rect x="755.3" y="280" width="4.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.stitch_block 0.4%</title><rect x="755.3" y="298" width="4.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.brick_stitch 0.2%</title><rect x="755.3" y="316" width="1.3" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.mass_props 0.4%</title><rect x="761.7" y="208" width="3.4" height="17" fill="#f2b84b"/></g>
+<g><title>tools.parts_overlap 2.1%</title><rect x="766.4" y="190" width="24.1" height="17" fill="#9db4ff"/></g>
+<g><title>sdf.overlap 2.1%</title><rect x="766.4" y="208" width="24.1" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.apart 0.8%</title><rect x="766.4" y="226" width="8.9" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.piece_corners 0.6%</title><rect x="766.4" y="244" width="6.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.side_distance 0.2%</title><rect x="766.4" y="262" width="1.9" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.distance_fast 0.2%</title><rect x="766.4" y="280" width="1.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.distance_run 0.2%</title><rect x="766.4" y="298" width="1.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.bend_of 0.2%</title><rect x="769.3" y="262" width="1.9" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.prune_program 0.3%</title><rect x="776.3" y="226" width="3.1" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.distance_fast 0.3%</title><rect x="780.4" y="226" width="2.8" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.distance_run 0.3%</title><rect x="780.4" y="244" width="2.5" height="17" fill="#f2b84b"/></g>
+<g><title>tools.part_bounds 2.0%</title><rect x="791.4" y="190" width="22.9" height="17" fill="#9db4ff"/></g>
+<g><title>tools.part_measure 2.0%</title><rect x="791.4" y="208" width="22.9" height="17" fill="#9db4ff"/></g>
+<g><title>sdf.mesh_step 1.9%</title><rect x="791.4" y="226" width="21.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.run_job 1.9%</title><rect x="791.4" y="244" width="20.9" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.crew_take 1.9%</title><rect x="791.4" y="262" width="20.9" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.build_item 1.5%</title><rect x="791.4" y="280" width="16.8" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.build_fast 1.5%</title><rect x="791.4" y="298" width="16.5" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.build_block 1.5%</title><rect x="791.4" y="316" width="16.5" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.stitch_item 0.3%</title><rect x="809.2" y="280" width="2.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.stitch_fast 0.3%</title><rect x="809.2" y="298" width="2.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.stitch_block 0.3%</title><rect x="809.2" y="316" width="2.2" height="17" fill="#f2b84b"/></g>
+<g><title>app.shutdown 0.3%</title><rect x="819.7" y="64" width="2.5" height="17" fill="#d8f23d"/></g>
+<g><title>sdf.mesher_free 0.3%</title><rect x="819.7" y="82" width="2.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.crew_stop 0.2%</title><rect x="819.7" y="100" width="1.3" height="17" fill="#f2b84b"/></g>
+<g><title>mesh workers 31.0%</title><rect x="823.8" y="46" width="363.2" height="17" fill="#59636a"/><text x="827.8" y="58.5" fill="#0b0d0e">mesh workers</text></g>
+<g><title>sdf.crew_main 31.0%</title><rect x="823.8" y="64" width="363.2" height="17" fill="#f2b84b"/><text x="827.8" y="76.5" fill="#0b0d0e">sdf.crew_main</text></g>
+<g><title>sdf.build_item 22.5%</title><rect x="823.8" y="82" width="263.2" height="17" fill="#f2b84b"/><text x="827.8" y="94.5" fill="#0b0d0e">sdf.build_item</text></g>
+<g><title>sdf.build_fast 22.4%</title><rect x="823.8" y="100" width="262.3" height="17" fill="#f2b84b"/><text x="827.8" y="112.5" fill="#0b0d0e">sdf.build_fast</text></g>
+<g><title>sdf.build_block 22.4%</title><rect x="823.8" y="118" width="262.3" height="17" fill="#f2b84b"/><text x="827.8" y="130.5" fill="#0b0d0e">sdf.build_block</text></g>
+<g><title>sdf.brick_build 11.8%</title><rect x="823.8" y="136" width="137.8" height="17" fill="#f2b84b"/><text x="827.8" y="148.5" fill="#0b0d0e">sdf.brick_build</text></g>
+<g><title>sdf.accumulate 1.9%</title><rect x="823.8" y="154" width="21.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.crossing_terms 0.9%</title><rect x="823.8" y="172" width="9.5" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.write_vertices 1.8%</title><rect x="846.0" y="154" width="20.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.fan_part 0.9%</title><rect x="846.0" y="172" width="9.5" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.thin_walls 1.7%</title><rect x="867.0" y="154" width="18.8" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.lane_bits 0.4%</title><rect x="867.0" y="172" width="4.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.confirm_walls 0.2%</title><rect x="872.2" y="172" width="1.9" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.probe_points 0.2%</title><rect x="872.2" y="190" width="1.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_fast 0.2%</title><rect x="872.2" y="208" width="1.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_run 0.2%</title><rect x="872.2" y="226" width="1.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.find_crossings 1.5%</title><rect x="886.8" y="154" width="17.1" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.push_crossings 0.4%</title><rect x="886.8" y="172" width="4.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.measure_crossings 1.3%</title><rect x="904.9" y="154" width="13.9" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_run 1.1%</title><rect x="904.9" y="172" width="11.8" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_loop 0.4%</title><rect x="904.9" y="190" width="3.4" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.brick_sample 1.2%</title><rect x="919.7" y="154" width="13.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.distance_run 1.2%</title><rect x="919.7" y="172" width="13.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.distance_loop 1.2%</title><rect x="919.7" y="190" width="13.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.box_field 0.2%</title><rect x="919.7" y="208" width="1.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.cylinder_field 0.2%</title><rect x="922.4" y="208" width="1.6" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.corner2 0.2%</title><rect x="922.4" y="226" width="1.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.wedge_field 0.2%</title><rect x="925.0" y="208" width="1.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.find_cells 1.0%</title><rect x="933.7" y="154" width="10.4" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.solve_cells 0.9%</title><rect x="945.1" y="154" width="9.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.settle_cells 0.5%</title><rect x="955.3" y="154" width="4.8" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_run 0.4%</title><rect x="955.3" y="172" width="3.4" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_loop 0.2%</title><rect x="955.3" y="190" width="1.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.find_corners 1.8%</title><rect x="962.6" y="136" width="20.3" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_fast 0.3%</title><rect x="962.6" y="154" width="3.1" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_run 0.3%</title><rect x="962.6" y="172" width="3.1" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.distance_fast 0.3%</title><rect x="966.7" y="154" width="2.8" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.distance_run 0.3%</title><rect x="966.7" y="172" width="2.8" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.refine_crossings 1.7%</title><rect x="983.9" y="136" width="19.4" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_fast 0.5%</title><rect x="983.9" y="154" width="5.1" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_run 0.5%</title><rect x="983.9" y="172" width="5.1" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.gradient_loop 0.2%</title><rect x="983.9" y="190" width="1.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.unsettled 0.3%</title><rect x="990.0" y="154" width="2.5" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.brick_store 1.3%</title><rect x="1004.3" y="136" width="14.7" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.arena_take 0.6%</title><rect x="1004.3" y="154" width="5.7" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.locked_allocator_proc 0.5%</title><rect x="1004.3" y="172" width="4.5" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.merge_planes 0.6%</title><rect x="1020.0" y="136" width="5.7" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.prune_or_copy 0.4%</title><rect x="1026.7" y="136" width="3.4" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.prune_program 0.4%</title><rect x="1026.7" y="154" width="3.4" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.stitch_item 6.1%</title><rect x="1088.0" y="82" width="71.0" height="17" fill="#f2b84b"/><text x="1092.0" y="94.5" fill="#0b0d0e">sdf.stitc…</text></g>
+<g><title>sdf.stitch_fast 6.1%</title><rect x="1088.0" y="100" width="70.7" height="17" fill="#f2b84b"/><text x="1092.0" y="112.5" fill="#0b0d0e">sdf.stitc…</text></g>
+<g><title>sdf.stitch_block 6.1%</title><rect x="1088.0" y="118" width="70.7" height="17" fill="#f2b84b"/><text x="1092.0" y="130.5" fill="#0b0d0e">sdf.stitc…</text></g>
+<g><title>sdf.brick_stitch 2.3%</title><rect x="1088.0" y="136" width="26.1" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.stitch_edge 1.9%</title><rect x="1088.0" y="154" width="21.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.split_other_way 1.8%</title><rect x="1088.0" y="172" width="19.7" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.position_of 0.3%</title><rect x="1088.0" y="190" width="3.1" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.dot3 0.3%</title><rect x="1092.1" y="190" width="2.2" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.count_inward 0.4%</title><rect x="1110.1" y="154" width="4.0" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.position_of 0.2%</title><rect x="1110.1" y="172" width="1.3" height="17" fill="#f2b84b"/></g>
+<g><title>sdf.copy_item 0.3%</title><rect x="1160.0" y="82" width="2.8" height="17" fill="#f2b84b"/></g>
+</svg>

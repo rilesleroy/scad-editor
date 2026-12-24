@@ -1,0 +1,22 @@
+settle 300
+touch 1 20 700
+wait 2
+lift 1 20 700
+settle 200
+shot start.png
+touch 1 195 400
+wait 2
+lift 1 195 400
+settle 200
+shot selected.png
+touch 1 150 720
+wait 2
+lift 1 150 720
+settle 200
+shot chip.png
+touch 1 32 34
+wait 2
+lift 1 32 34
+settle 100
+shot menu.png
+quit

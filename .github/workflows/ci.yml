@@ -1,0 +1,189 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check the source rules
+        run: scripts/gates.sh
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build mesa-vulkan-drivers libasound2-dev libpulse-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+            libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev libegl-dev libdbus-1-dev libudev-dev
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: build/deps
+          key: deps-linux-${{ hashFiles('scripts/fetch_deps.sh', 'scripts/env.sh') }}
+      - name: Fetch dependencies
+        run: scripts/fetch_deps.sh host
+      - name: Build
+        run: scripts/build.sh
+      - name: Test
+        run: scripts/test.sh
+      - name: Draw without a window
+        run: |
+          build/zcad --script scripts/bench.script --screenshot build/linux.png --size 1440x900
+          python3 scripts/picture.py build/linux.png
+      - name: Benchmark
+        env:
+          RUNS: 1
+        run: scripts/bench.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: linux
+          path: |
+            build/zcad
+            build/linux.png
+            build/bench.json
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: build/deps
+          key: deps-macos-${{ hashFiles('scripts/fetch_deps.sh', 'scripts/env.sh') }}
+      - name: Fetch dependencies
+        run: scripts/fetch_deps.sh host
+      - name: Build
+        run: scripts/build.sh
+      - name: Test
+        run: scripts/test.sh
+      - name: Draw without a window
+        run: |
+          build/zcad --script scripts/bench.script --screenshot build/macos.png --size 1440x900
+          python3 scripts/picture.py build/macos.png
+      - name: Pack the app
+        run: ditto -c -k --keepParent build/ZCAD.app build/ZCAD-macos.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: macos
+          path: |
+            build/ZCAD-macos.zip
+            build/macos.png
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: build/deps
+          key: deps-windows-${{ hashFiles('scripts/fetch_deps.sh', 'scripts/env.sh') }}
+      - name: Fetch dependencies
+        run: scripts/fetch_deps.sh host
+      - name: Build
+        run: scripts/build.sh
+      - name: Test
+        run: scripts/test.sh
+      - name: Draw without a window
+        continue-on-error: true
+        run: |
+          build/zcad.exe --script scripts/bench.script --screenshot build/windows.png --size 1440x900
+          python scripts/picture.py build/windows.png
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: windows
+          path: |
+            build/zcad.exe
+            build/SDL3.dll
+            build/windows.png
+            build/tests/gfx_cap_*.png
+
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: build/deps
+          key: deps-web-${{ hashFiles('scripts/fetch_deps.sh', 'scripts/env.sh') }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22
+      - name: Install the WebAssembly linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes lld
+          wasm-ld --version
+      - name: Fetch the compiler
+        run: scripts/fetch_deps.sh compiler
+      - name: Build
+        run: scripts/build_web.sh
+      - name: Install the browser
+        run: |
+          npm install --global playwright@1.63.0
+          playwright install --with-deps chromium
+      - name: Test in the browser
+        run: scripts/test_web.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: web
+          path: |
+            dist
+            build/web*.png
+
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: build/deps
+          key: deps-ios-${{ hashFiles('scripts/fetch_deps.sh', 'scripts/env.sh') }}
+      - name: Fetch dependencies
+        run: scripts/fetch_deps.sh ios
+      - name: Build for the simulator
+        run: scripts/build_ios.sh simulator
+      - name: Build for a device
+        run: scripts/build_ios.sh device
+      - name: Run in the simulator
+        run: scripts/check_ios.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: ios
+          path: |
+            build/ios-simulator/screenshot.png
+            build/ios-simulator/log.txt
+            build/ios-device/ZCAD.ipa

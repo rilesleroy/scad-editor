@@ -1,0 +1,16 @@
+settle 600
+shot model.png
+key ctrl+3
+settle 600
+shot ast.png
+key ctrl+2
+settle 600
+shot pcb.png
+key ctrl+1
+key ctrl+S
+settle
+click 1342 34
+settle 60
+click 1300 256
+settle 200
+quit

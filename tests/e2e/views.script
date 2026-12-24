@@ -1,0 +1,26 @@
+settle 300
+key ctrl+3
+settle 400
+shot ast.png
+key ctrl+2
+settle 400
+shot pcb.png
+key ctrl+1
+settle 300
+click 720 560
+settle 200
+shot selected.png
+click 34 482
+settle 200
+shot section.png
+key Escape
+key Escape
+key Escape
+key ctrl+K
+settle
+shot palette.png
+key Escape
+click 1406 34
+settle
+shot settings.png
+quit

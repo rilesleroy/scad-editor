@@ -1,8 +1,0 @@
-Inverting amplifier: gain -Rf/Rin = -10 with the single-pole OPAMP (GBW 1 MHz), so -3 dB near 91 kHz
-Vin in 0 AC 1
-Rin in inn 10k
-Rf inn out 100k
-X1 0 inn out OPAMP
-Rload out 0 10k
-.ac dec 20 10 10meg
-.end

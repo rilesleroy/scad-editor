@@ -1,0 +1,21 @@
+param width(46, min=30, max=80, step=1, doc="flange size")
+param bore(12, min=4, max=20, step=0.5, doc="shaft hole")
+param wall(5, min=2, max=10, step=0.5, doc="boss wall")
+let bolt(width/2 - 7)
+
+part hub(mat=alu_6061) {
+  subtract(k=0.4) {
+    union(k=3) {
+      box([width, width, 8], r=2)
+      cylinder(r=bore/2 + wall, h=26, k=1.5, at=[0, 0, 9])
+    }
+    cylinder(r=bore/2, h=70, mat=steel)
+    grid(n=[2, 2], step=[bolt*2, bolt*2]) {
+      cylinder(r=1.7, h=20)
+      cylinder(r=3.2, h=6, at=[0, 0, 5])
+    }
+    cylinder(r=1.6, h=40, rot=[90, 0, 0], at=[0, 0, 15])
+  }
+}
+
+check light_enough(mass(hub) < 80)

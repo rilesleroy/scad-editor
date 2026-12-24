@@ -1,0 +1,1 @@
+{"models":[{"name":"test-latest","description":"The latest iteration of TypeSafe's System One Model: Jev","release_date":"2026-10-22T02:00:00+00:00"},{"name":"test-preview","description":"Preview the next version of Jev before it gets promoted to test-latest. Most of the time this is the same as test-latest","release_date":"2026-10-14T20:14:00+00:00"}]}

@@ -1,0 +1,7 @@
+prompt make a two wheel robot with a front bumper
+settle
+drag 300 300 900 500 120
+move 700 400
+wheel 0 300
+text a longer prompt that is still being typed
+settle
