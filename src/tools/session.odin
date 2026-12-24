@@ -41,7 +41,8 @@ State :: struct {
 	gesture_on: bool,
 	checks_due: bool,
 	masses:     map[u64]Mass_Entry,
-	gaps:       map[[4]u64]f64,
+	gaps:       map[Pair_Key]f64,
+	overlaps:   map[Pair_Key]f64,
 	files:      [dynamic]Export_File,
 	sink:       Export_Sink,
 	sink_user:  rawptr,
@@ -66,7 +67,8 @@ session_init :: proc(s: ^core.Session) {
 		st.undo = make([dynamic]Snapshot)
 		st.redo = make([dynamic]Snapshot)
 		st.masses = make(map[u64]Mass_Entry)
-		st.gaps = make(map[[4]u64]f64)
+		st.gaps = make(map[Pair_Key]f64)
+		st.overlaps = make(map[Pair_Key]f64)
 		st.files = make([dynamic]Export_File)
 		st.cap = UNDO_BYTES_WASM when ODIN_ARCH == .wasm32 else UNDO_BYTES
 		s.history = st
@@ -112,6 +114,7 @@ session_free :: proc(s: ^core.Session) {
 	delete(st.redo)
 	delete(st.masses)
 	delete(st.gaps)
+	delete(st.overlaps)
 	delete(st.files)
 	free(st, st.allocator)
 	s.history = nil

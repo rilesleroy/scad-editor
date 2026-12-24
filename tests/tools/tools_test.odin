@@ -1154,6 +1154,7 @@ step_texts_round_lengths :: proc(t: ^T) {
 @(test)
 the_size_of_a_sheet_does_not_hide_its_mass :: proc(t: ^T) {
 	s := open_session("part ball(mat=steel) { subtract { sphere(200) sphere(199.98) } }\n")
+	defer tools.session_free(s)
 	p := &s.scene.parts[0]
 	size := tools.part_bounds(s, p)
 	rough := tools.part_measure(s, p, false)
@@ -1173,4 +1174,32 @@ thin_parts_weigh_what_they_should :: proc(t: ^T) {
 	got := f64(value.(json.Object)["volume_mm3"].(json.Float))
 	want := 4.0 / 3 * math.PI * (200.0 * 200 * 200 - 199.98 * 199.98 * 199.98)
 	testing.expectf(t, math.abs(got / want - 1) < 0.005, "the shell has a volume of %v, wanted %v", got, want)
+}
+
+@(test)
+kept_overlaps_follow_every_edit :: proc(t: ^T) {
+	s := open_session("part a { box(20) }\npart b(at=[15, 0, 0]) { box([10, 10, 10]) }\npart c(at=[90, 0, 0]) { sphere(4) }\ncheck clash(overlap(a, b) < 1)\n")
+	defer tools.session_free(s)
+	steps := [?]struct {
+		tool, args: string,
+		want:       f64,
+	} {
+		{"", "", 0},
+		{"set_field", `{"target":"c","field":"at","value":"[95, 0, 0]"}`, 0},
+		{"set_field", `{"target":"b","field":"at","value":"[12, 0, 0]"}`, 300},
+		{"undo", "", 0},
+		{"redo", "", 300},
+		{"set_field", `{"target":"b","field":"at","value":"[8, 0, 0]"}`, 700},
+		{"undo", "", 300},
+	}
+	for step in steps {
+		if step.tool != "" {
+			good(t, s, step.tool, step.args)
+		}
+		fresh := open_session(source(s))
+		defer tools.session_free(fresh)
+		a, b := s.scene.checks[0], fresh.scene.checks[0]
+		testing.expectf(t, a.done && a.got == b.got && a.pass == b.pass, "%s: kept %v, fresh %v", step.args, a.got, b.got)
+		testing.expectf(t, abs(a.got - step.want) <= max(step.want * 0.01, 0.5), "%s: %v, wanted %v", step.args, a.got, step.want)
+	}
 }

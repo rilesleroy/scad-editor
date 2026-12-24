@@ -214,6 +214,22 @@ xform_hash :: proc(m: core.Mat4) -> u64 {
 	return h
 }
 
+Pair_Key :: [4]u64
+
+pair_known :: proc(m: ^map[Pair_Key]f64, key: Pair_Key) -> (f64, bool) {
+	if key[0] == 0 || key[1] == 0 {
+		return 0, false
+	}
+	return m[key]
+}
+
+pair_keep :: proc(m: ^map[Pair_Key]f64, key: Pair_Key, v: f64) {
+	if len(m) > 512 {
+		clear(m)
+	}
+	m[key] = v
+}
+
 parts_gap :: proc(s: ^core.Session, a, b: int) -> f64 {
 	st := state_of(s)
 	best := max(f64)
@@ -221,14 +237,11 @@ parts_gap :: proc(s: ^core.Session, a, b: int) -> f64 {
 		for k in members_of(s.scene, b) {
 			p, q := &s.scene.parts[i], &s.scene.parts[k]
 			mp, mq := member_xform(s.scene, a, i), member_xform(s.scene, b, k)
-			key := [4]u64{p.hash, q.hash, xform_hash(mp), xform_hash(mq)}
-			v, known := st.gaps[key]
-			if !known || p.hash == 0 || q.hash == 0 {
+			key := Pair_Key{p.hash, q.hash, xform_hash(mp), xform_hash(mq)}
+			v, known := pair_known(&st.gaps, key)
+			if !known {
 				v = f64(sdf.gap(&p.tape, &q.tape, mp, mq))
-				if len(st.gaps) > 512 {
-					clear(&st.gaps)
-				}
-				st.gaps[key] = v
+				pair_keep(&st.gaps, key, v)
 			}
 			best = min(best, v)
 		}
@@ -237,11 +250,19 @@ parts_gap :: proc(s: ^core.Session, a, b: int) -> f64 {
 }
 
 parts_overlap :: proc(s: ^core.Session, a, b: int) -> f64 {
+	st := state_of(s)
 	total: f64
 	for i in members_of(s.scene, a) {
 		for k in members_of(s.scene, b) {
 			p, q := &s.scene.parts[i], &s.scene.parts[k]
-			total += sdf.overlap(&p.tape, &q.tape, member_xform(s.scene, a, i), member_xform(s.scene, b, k))
+			mp, mq := member_xform(s.scene, a, i), member_xform(s.scene, b, k)
+			key := Pair_Key{p.hash, q.hash, xform_hash(mp), xform_hash(mq)}
+			v, known := pair_known(&st.overlaps, key)
+			if !known {
+				v = sdf.overlap(&p.tape, &q.tape, mp, mq)
+				pair_keep(&st.overlaps, key, v)
+			}
+			total += v
 		}
 	}
 	return total
