@@ -1,0 +1,18 @@
+settle 300
+prompt add a 20x10x5 box
+settle 300
+key ctrl+N
+wait 30
+shot kept.png
+settle 700
+click 1374 34
+settle 60
+shot menu.png
+click 1300 166
+settle 300
+shot back.png
+click 1342 34
+settle 60
+click 1300 256
+settle 200
+quit

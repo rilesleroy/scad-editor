@@ -65,6 +65,12 @@ if wanted views; then
 	check "each view has its own picture" differs "$RESULT/views/ast.png" "$RESULT/views/pcb.png"
 fi
 
+if wanted previous; then
+	play previous previous "$WIDE" "$SCALE"
+	check "a new project replaces the picture" differs "$RESULT/previous/kept.png" "$RESULT/previous/back.png"
+	check "the menu brings the previous project back" grep -q "box(\[20, 10, 5\]" "$RESULT/previous/Flange_hub.z"
+fi
+
 if wanted phone; then
 	play phone phone 780x1688 2
 	check "a tap selects on a phone" differs "$RESULT/phone/start.png" "$RESULT/phone/selected.png"

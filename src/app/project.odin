@@ -3,6 +3,7 @@ package app
 import "core:fmt"
 import "core:strings"
 import "core:unicode/utf8"
+import "z:brain"
 import "z:core"
 import "z:lang"
 import "z:tools"
@@ -87,19 +88,23 @@ set_name :: proc(a: ^App, name: string) {
 	a.dirty_chat = true
 }
 
-open_source :: proc(a: ^App, name, text: string) -> bool {
+open_source :: proc(a: ^App, name, text: string, keep := Keep.If_Touched) -> bool {
 	doc, problem := parse_source(text)
 	if problem != "" {
 		ui.toast(&a.gui, problem, .Error)
 		return false
 	}
-	replace_document(a, doc, name)
+	replace_document(a, doc, name, keep)
+	mark_opened(a)
 	a.cam_reset = true
 	return true
 }
 
-replace_document :: proc(a: ^App, doc: core.Document, name: string) {
+replace_document :: proc(a: ^App, doc: core.Document, name: string, keep: Keep) {
 	gesture_close(a)
+	brain.cancel(&a.mind)
+	previous_keep(a, keep)
+	clear(&a.queue)
 	tools.session_open(&a.session, doc)
 	thread_clear(&a.thread)
 	set_name(a, name)
@@ -116,16 +121,24 @@ replace_document :: proc(a: ^App, doc: core.Document, name: string) {
 	a.autosaved_revision = 0
 }
 
-open_project :: proc(a: ^App, data: []u8) -> bool {
+open_project :: proc(a: ^App, data: []u8, keep := Keep.If_Touched) -> bool {
 	p, err := zcad.decode(data)
 	if err != .None {
 		ui.toast(&a.gui, fmt.tprintf("Could not open the project: %s.", zcad.ERROR_TEXT[err]), .Error)
 		return false
 	}
 	defer zcad.project_free(&p)
+	open_decoded(a, &p, keep)
+	if keep != .Never {
+		mark_opened(a)
+	}
+	return true
+}
+
+open_decoded :: proc(a: ^App, p: ^zcad.Project, keep: Keep) {
 	doc := p.doc
 	p.doc = {}
-	replace_document(a, doc, p.name)
+	replace_document(a, doc, p.name, keep)
 	for &m in p.meshes {
 		meshes_store(&a.meshes, m.hash, &m.mesh, .Fine)
 	}
@@ -138,7 +151,6 @@ open_project :: proc(a: ^App, data: []u8) -> bool {
 	} else {
 		a.cam_reset = true
 	}
-	return true
 }
 
 open_bytes :: proc(a: ^App, name: string, data: []u8) -> bool {
@@ -166,7 +178,8 @@ open_bytes :: proc(a: ^App, name: string, data: []u8) -> bool {
 new_project :: proc(a: ^App) {
 	doc: core.Document
 	core.doc_init(&doc)
-	replace_document(a, doc, "Untitled")
+	replace_document(a, doc, "Untitled", .If_Touched)
+	mark_opened(a)
 	a.cam_reset = true
 	a.focus_prompt = true
 }
@@ -245,6 +258,9 @@ autosave_due :: proc(a: ^App) -> bool {
 }
 
 unsaved :: proc(a: ^App) -> bool {
+	if a.previous.held != nil && a.previous.failed {
+		return true
+	}
 	return a.host != nil && a.host.store_failed != nil && a.host.store_failed(AUTOSAVE_NAME)
 }
 
@@ -258,6 +274,24 @@ autosave_tick :: proc(a: ^App) {
 	if !autosave_due(a) || a.gesture || a.thread.running || a.rig.held {
 		return
 	}
+	if a.previous.held != nil {
+		a.autosave_at = max(a.previous.next, now_of(a)) + AUTOSAVE_SECONDS
+		return
+	}
+	autosave_write(a)
+}
+
+autosave_now :: proc(a: ^App) {
+	a.autosaved_revision = a.session.doc.revision
+	a.dirty_chat = false
+	if a.previous.held != nil {
+		a.autosave_at = max(a.previous.next, now_of(a)) + AUTOSAVE_SECONDS
+		return
+	}
+	autosave_write(a)
+}
+
+autosave_write :: proc(a: ^App) {
 	a.autosave_at = 0
 	if a.host == nil || a.host.store_set == nil {
 		return
@@ -274,12 +308,12 @@ start_project :: proc(a: ^App) {
 	if a.host != nil && a.host.store_get != nil {
 		if data := a.host.store_get(AUTOSAVE_NAME); data != nil {
 			defer delete(data)
-			if len(data) > 0 && open_project(a, data) {
+			if len(data) > 0 && open_project(a, data, .Never) {
 				return
 			}
 		}
 	}
-	open_source(a, EXAMPLES[0].name, EXAMPLES[0].source)
+	open_source(a, EXAMPLES[0].name, EXAMPLES[0].source, .Never)
 }
 
 settings_load :: proc(a: ^App) {
@@ -299,6 +333,8 @@ settings_load :: proc(a: ^App) {
 			a.boxes = true
 		case "ortho":
 			a.ortho_default = true
+		case:
+			previous_read(a, line)
 		}
 	}
 }
@@ -314,6 +350,8 @@ settings_store :: proc(a: ^App) {
 			"reduced_transparency\n" if a.gui.reduced_transparency else "",
 			"boxes\n" if a.boxes else "",
 			"ortho\n" if a.ortho_default else "",
+			fmt.tprintf("opened %x\n", a.opened),
+			fmt.tprintf("previous %x %s\n", a.previous.stored_print, one_line(a.previous.stored_name)) if a.previous.stored_name != "" else "",
 		},
 		context.temp_allocator,
 	)

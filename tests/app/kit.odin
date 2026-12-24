@@ -19,6 +19,7 @@ Bench :: struct {
 	partial:  string,
 	final:    string,
 	broken:   bool,
+	failing:  map[string]bool,
 	opened:   int,
 }
 
@@ -60,12 +61,10 @@ bench_make :: proc(size := core.Vec2{1440, 900}) -> ^Bench {
 			return out
 		},
 		store_set = proc(name: string, data: []u8) -> bool {
-			if bench.broken {
-				return false
-			}
-			return put(&bench.store, name, data)
+			bench.failing[name_kept(name)] = bench.broken
+			return !bench.broken && put(&bench.store, name, data)
 		},
-		store_failed = proc(name: string) -> bool {return bench.broken},
+		store_failed = proc(name: string) -> bool {return bench.failing[name]},
 		speech_start = proc() {bench.speech = .Listening},
 		speech_stop = proc() {bench.speech = .Idle},
 		speech_poll = proc() -> (core.Speech_State, string, string, f32) {
@@ -80,6 +79,15 @@ bench_make :: proc(size := core.Vec2{1440, 900}) -> ^Bench {
 	}
 	start(b)
 	return b
+}
+
+name_kept :: proc(name: string) -> string {
+	for known in ([3]string{app.AUTOSAVE_NAME, app.PREVIOUS_NAME, app.SETTINGS_NAME}) {
+		if known == name {
+			return known
+		}
+	}
+	return "other"
 }
 
 put :: proc(into: ^map[string][]u8, name: string, data: []u8) -> bool {
@@ -115,6 +123,7 @@ bench_free :: proc(b: ^Bench) {
 	delete(b.files)
 	delete(b.store)
 	delete(b.secrets)
+	delete(b.failing)
 	free(b)
 	bench = nil
 	sync.unlock(&lock)
@@ -203,4 +212,17 @@ drag :: proc(b: ^Bench, from, to: core.Vec2, moves := 12) {
 
 source_now :: proc() -> string {
 	return lang.print(&app.the_app.session.doc, context.temp_allocator)
+}
+
+source_of :: proc(doc: ^core.Document) -> string {
+	return lang.print(doc, context.temp_allocator)
+}
+
+toast_button :: proc(b: ^Bench) -> (core.Vec2, bool) {
+	#reverse for h in app.the_app.gui.hits {
+		if h.z == 200 && .Focus in h.flags {
+			return {h.vis.x + h.vis.z * 0.5, h.vis.y + h.vis.w * 0.5}, true
+		}
+	}
+	return {}, false
 }

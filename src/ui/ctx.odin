@@ -255,6 +255,7 @@ Ctx :: struct {
 	toasts:               [MAX_TOASTS]Toast,
 	toast_serial:         u64,
 	toast_top:            f32,
+	toast_act:            u64,
 	pen:                  Pen,
 	ring:                 Spring(Vec4),
 	ring_alpha:           f32,

@@ -265,6 +265,7 @@ export_body :: proc(a: ^App, c: ^ui.Ctx) {
 }
 
 menu_body :: proc(a: ^App, c: ^ui.Ctx) {
+	ui.toast_dismiss(c, a.previous.toast)
 	if ui.menu_item(c, "New project", .Plus, "" if a.compact else "Ctrl N") {
 		new_project(a)
 		a.sheet = .None
@@ -278,6 +279,11 @@ menu_body :: proc(a: ^App, c: ^ui.Ctx) {
 	if ui.menu_item(c, "Save project", .Check, "" if a.compact else "Ctrl S") {
 		save_project(a)
 		a.sheet = .None
+	}
+	if a.previous.name != "" {
+		if ui.menu_item(c, "Previous project", .Undo, short_name(a.previous.name)) {
+			bring_back(a)
+		}
 	}
 	if a.compact {
 		if ui.menu_item(c, "Export\u2026", .Export) {

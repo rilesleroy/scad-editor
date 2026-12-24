@@ -104,7 +104,7 @@ key_hint(c, "Ctrl K")   icon_label(c, icon, col, size)   tooltip(c, text) for th
 menu_item(c, text, icon, hint, selected, disabled) -> bool
 popover(c, key, &open, anchor = last widget, Style) -> bool    scoped; closes on Escape or an outside press
 modal(c, key, &open, title, width, dismiss) -> bool            scoped; traps focus
-toast(c, text, severity)
+toast(c, text, severity, action) -> id                        toast_acted(c, id) once its button is pressed, toast_dismiss(c, id)
 ```
 
 - Slider: drag anywhere, Shift for a tenth of the speed, click the value or double-click to type, arrows step, Shift+arrows step ten,

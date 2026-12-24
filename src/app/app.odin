@@ -105,6 +105,9 @@ App :: struct {
 	keys:            [KEY_COUNT]ui.Text,
 	key_known:       [KEY_COUNT]bool,
 	keys_read:       bool,
+	previous:        Previous,
+	opened:          u64,
+	opened_lines:    int,
 	saved_revision:  u64,
 	autosaved_revision: u64,
 	autosave_at:     f64,
@@ -172,6 +175,7 @@ shutdown :: proc() {
 	delete(a.items)
 	delete(a.queue)
 	delete(a.name)
+	previous_free(&a.previous)
 	delete(a.speech_partial)
 	free(a)
 }
@@ -208,6 +212,7 @@ wants_frame :: proc() -> bool {
 		thread_busy(a) ||
 		a.speech == .Listening ||
 		autosave_due(a) ||
+		previous_due(a) ||
 		now_of(a) >= a.wake_at \
 	)
 }
@@ -245,6 +250,7 @@ frame :: proc(input: ^core.Input) -> ^core.Draw_List {
 	meshes_materials(&a.meshes, a.session.scene)
 	meshes_update(&a.meshes, a.session.scene, a.shown[:], rig_live, budget)
 	fill_view(a, list)
+	previous_tick(a)
 	autosave_tick(a)
 	free_wait := ui.wake_after(c)
 	a.wake_at = now_of(a) + f64(free_wait) if free_wait < math.F32_MAX else math.F64_MAX

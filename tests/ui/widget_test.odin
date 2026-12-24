@@ -551,3 +551,25 @@ right_click_differs_from_pan :: proc(t: ^testing.T) {
 	step(r, build, &out)
 	testing.expect(t, out.context_menu)
 }
+
+@(test)
+toast_action_reports_once :: proc(t: ^testing.T) {
+	r := rig_make()
+	defer rig_free(r)
+	build :: proc(c: ^ui.Ctx, user: rawptr) {
+	}
+	steps(r, 2, build)
+	id := ui.toast(&r.c, "Kept arm", .Info, "Bring back")
+	steps(r, 60, build)
+	testing.expect(t, !ui.toast_acted(&r.c, id))
+	at: core.Vec2
+	for h in r.c.hits {
+		if .Focus in h.flags {
+			at = {h.vis.x + h.vis.z * 0.5, h.vis.y + h.vis.w * 0.5}
+		}
+	}
+	testing.expect(t, at != {})
+	click(r, at, build)
+	testing.expect(t, ui.toast_acted(&r.c, id))
+	testing.expect(t, !ui.toast_acted(&r.c, id))
+}

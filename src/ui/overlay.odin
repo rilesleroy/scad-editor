@@ -6,6 +6,7 @@ import "z:core"
 
 MAX_TOASTS :: 6
 TOAST_SECONDS :: 4.0
+TOAST_ACTION_SECONDS :: 12.0
 TIP_DELAY :: 0.45
 
 Toast :: struct {
@@ -14,6 +15,8 @@ Toast :: struct {
 	until:    f64,
 	len:      int,
 	bytes:    [192]u8,
+	act_len:  int,
+	act:      [32]u8,
 }
 
 GLASS_RADIUS :: f32(14)
@@ -305,7 +308,7 @@ paint_dropdown :: proc(c: ^Ctx, b: ^Box, s: ^State, p: ^Paint) {
 	draw_icon(c, .Chevron_Down, {r.x + r.z - 24, r.y + (r.w - 14) * 0.5, 14, 14}, with_alpha(theme.muted, fade), 1.25, p.v[1] * math.PI)
 }
 
-toast :: proc(c: ^Ctx, text: string, severity := core.Severity.Info) {
+toast :: proc(c: ^Ctx, text: string, severity := core.Severity.Info, action := "") -> u64 {
 	slot := 0
 	for t, i in c.toasts {
 		if t.serial == 0 {
@@ -326,7 +329,29 @@ toast :: proc(c: ^Ctx, text: string, severity := core.Severity.Info) {
 		t.len -= 1
 	}
 	copy(t.bytes[:t.len], text)
+	t.act_len = copy(t.act[:], action)
+	if t.act_len > 0 {
+		t.until = c.time + TOAST_ACTION_SECONDS
+	}
 	c.settle = 2
+	return t.serial
+}
+
+toast_acted :: proc(c: ^Ctx, id: u64) -> bool {
+	if id == 0 || c.toast_act != id {
+		return false
+	}
+	c.toast_act = 0
+	return true
+}
+
+toast_dismiss :: proc(c: ^Ctx, id: u64) {
+	for &t in c.toasts {
+		if id != 0 && t.serial == id {
+			t.serial = 0
+			c.settle = 2
+		}
+	}
 }
 
 @(private)
@@ -371,6 +396,16 @@ toasts_build :: proc(c: ^Ctx) {
 		p.icon = icon
 		p.color = c.theme.alert if t.severity == .Error else c.theme.text
 		styled_label(c, string(t.bytes[:t.len]), text_style(c, .Body), {}, 0, true, make_id(c, "text"), false)
+		if t.act_len > 0 {
+			if g.hovered {
+				t.until = max(t.until, c.time + 2)
+			}
+			if button(c, string(t.act[:t.act_len])) {
+				c.toast_act = t.serial
+				t.serial = 0
+				c.settle = 2
+			}
+		}
 		close(c)
 	}
 	close(c)
