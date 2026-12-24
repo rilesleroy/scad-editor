@@ -266,14 +266,20 @@ Row_Span :: struct {
 }
 
 @(private)
-scan_polygon :: proc(points: []Vec2d, y0, pitch: f32, rows: int, lo, hi: []f32) -> (first, last: int) {
+row_above :: #force_inline proc "contextless" (v: f32) -> int {
+	return 0 if v <= 0 else int(min(v, 1e6)) + 1
+}
+
+@(private)
+scan_polygon :: proc(points: []Vec2d, y0, pitch: f32, rows: int, lo, hi: []f32) -> (first, last: int) #no_bounds_check {
 	top, bottom := min(f64), max(f64)
 	for p in points {
 		top = max(top, p.y)
 		bottom = min(bottom, p.y)
 	}
-	first = max(int(math.ceil((f32(bottom) - y0) / pitch)), 0)
-	last = min(int(math.floor((f32(top) - y0) / pitch)), rows - 1)
+	inv := 1 / pitch
+	first = row_above((f32(bottom) - y0) * inv)
+	last = min(row_above((f32(top) - y0) * inv) - 1, rows - 1)
 	if first > last {
 		return
 	}
@@ -292,8 +298,8 @@ scan_polygon :: proc(points: []Vec2d, y0, pitch: f32, rows: int, lo, hi: []f32) 
 		if cy == ay {
 			continue
 		}
-		r0 := max(int(math.ceil((ay - y0) / pitch)), first)
-		r1 := min(int(math.floor((cy - y0) / pitch)), last)
+		r0 := max(row_above((ay - y0) * inv), first)
+		r1 := min(row_above((cy - y0) * inv) - 1, last)
 		if r0 > r1 {
 			continue
 		}
@@ -310,7 +316,7 @@ scan_polygon :: proc(points: []Vec2d, y0, pitch: f32, rows: int, lo, hi: []f32) 
 }
 
 @(private)
-zone_runs :: proc(b: ^core.Board_Out, c: ^Copper, r: ^Report) -> (out: Zone_Runs) {
+zone_runs :: proc(b: ^core.Board_Out, c: ^Copper, r: ^Report) -> (out: Zone_Runs) #no_bounds_check {
 	context.allocator = context.temp_allocator
 	out.links = make([dynamic][2]i32, 0, 256)
 	if len(b.zones) == 0 {
@@ -339,7 +345,13 @@ zone_runs :: proc(b: ^core.Board_Out, c: ^Copper, r: ^Report) -> (out: Zone_Runs
 		for &h in head {
 			h = -1
 		}
-		for ci in 0 ..< len(zs.cuts.boxes) {
+		sweep := non_zero_make([]u64, len(zs.cuts.boxes))
+		for box, i in zs.cuts.boxes {
+			sweep[i] = u64(max(box.min.x - zs.bounds.min.x + 1000, 0) * 1024) << 32 | u64(i)
+		}
+		slice.sort(sweep)
+		#reverse for key in sweep {
+			ci := int(key & 0xffffffff)
 			first, last := scan_polygon(zs.cuts.points[zs.cuts.start[ci]:zs.cuts.start[ci + 1]], y0, pitch, rows, lo, hi)
 			for row in first ..= last {
 				if lo[row] < hi[row] {
@@ -371,7 +383,14 @@ zone_runs :: proc(b: ^core.Board_Out, c: ^Copper, r: ^Report) -> (out: Zone_Runs
 			for s := head[row]; s >= 0; s = spans[s].next {
 				append(&row_cuts, [2]f32{spans[s].x0, spans[s].x1})
 			}
-			slice.sort_by(row_cuts[:], proc(x, y: [2]f32) -> bool {return x[0] < y[0]})
+			for i in 1 ..< len(row_cuts) {
+				cut := row_cuts[i]
+				k := i
+				for ; k > 0 && row_cuts[k - 1][0] > cut[0]; k -= 1 {
+					row_cuts[k] = row_cuts[k - 1]
+				}
+				row_cuts[k] = cut
+			}
 			clear(&crossings)
 			for e in edges {
 				if (e.a.y > y) != (e.b.y > y) {

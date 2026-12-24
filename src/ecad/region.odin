@@ -24,7 +24,7 @@ Region :: struct {
 }
 
 cuts_make :: proc(shapes: int, allocator := context.temp_allocator) -> (c: Cut_Set) {
-	c.points = make([dynamic]Vec2d, 0, shapes * 14 + 16, allocator)
+	c.points = non_zero_make([dynamic]Vec2d, 0, shapes * 14 + 16, allocator)
 	c.start = make([dynamic]i32, 0, shapes + 1, allocator)
 	c.boxes = make([dynamic]Rect, 0, shapes, allocator)
 	c.tags = make([dynamic]i32, 0, shapes, allocator)
@@ -43,11 +43,11 @@ cuts_jitter :: proc "contextless" (c: ^Cut_Set) -> Vec2d {
 	return {a * 3e-5, b * 3e-5}
 }
 
-cuts_polygon :: proc(c: ^Cut_Set, points: []core.Vec2, tag: int) {
+cuts_polygon :: proc(c: ^Cut_Set, points: []core.Vec2, tag: int) #no_bounds_check {
 	j := cuts_jitter(c)
 	box := Rect{{max(f32), max(f32)}, {min(f32), min(f32)}}
 	base := len(c.points)
-	resize(&c.points, base + len(points))
+	non_zero_resize(&c.points, base + len(points))
 	out := c.points[base:]
 	for p, i in points {
 		out[i] = {f64(p.x) + j.x, f64(p.y) + j.y}
@@ -60,7 +60,7 @@ cuts_polygon :: proc(c: ^Cut_Set, points: []core.Vec2, tag: int) {
 }
 
 cuts_shape :: proc(c: ^Cut_Set, s: Shape, extra: f32, tolerance: f32, tag: int) {
-	buf: [72]core.Vec2
+	buf: [72]core.Vec2 = ---
 	n := shape_outline(s, extra, tolerance, true, buf[:])
 	cuts_polygon(c, buf[:n], tag)
 }
@@ -125,7 +125,7 @@ bands_build :: proc(edges: []Loop_Edge, allocator := context.temp_allocator) -> 
 }
 
 @(private)
-bands_parity :: proc(b: ^Bands, p: Vec2d) -> u32 {
+bands_parity :: proc(b: ^Bands, p: Vec2d) -> u32 #no_bounds_check {
 	r := int((p.y - b.y0) * b.inv)
 	if p.y < b.y0 || r >= b.rows || r < 0 {
 		return 0
@@ -150,8 +150,9 @@ Vertex_Map :: struct {
 @(private)
 Region_Build :: struct {
 	using region: ^Region,
-	table: Vertex_Map,
-	loose: bool,
+	table:   Vertex_Map,
+	corners: []i32,
+	loose:   bool,
 }
 
 @(private)
@@ -174,11 +175,24 @@ region_vertex :: proc(rb: ^Region_Build, key: u64, p: Vec2d) -> i32 #no_bounds_c
 	}
 	rb.table.keys[h] = key
 	rb.table.vals[h] = i
+	return vertex_new(rb, p)
+}
+
+@(private)
+vertex_new :: proc(rb: ^Region_Build, p: Vec2d) -> i32 {
 	append(&rb.points, p)
 	append(&rb.next, -1)
 	append(&rb.prev, -1)
 	append(&rb.tags, -1)
-	return i
+	return i32(len(rb.points) - 1)
+}
+
+@(private)
+region_corner :: #force_inline proc(rb: ^Region_Build, id: i32, p: Vec2d) -> i32 #no_bounds_check {
+	if rb.corners[id] < 0 {
+		rb.corners[id] = vertex_new(rb, p)
+	}
+	return rb.corners[id]
 }
 
 @(private)
@@ -208,13 +222,7 @@ edge_key :: #force_inline proc "contextless" (a, b: i32) -> u64 {
 }
 
 @(private)
-corner_key :: #force_inline proc "contextless" (a: i32) -> u64 {
-	v := u64(a) + 1
-	return v << 32 | v
-}
-
-@(private)
-region_link :: proc(rb: ^Region_Build, a, b: i32, tag: i32) {
+region_link :: proc(rb: ^Region_Build, a, b: i32, tag: i32) #no_bounds_check {
 	if a == b {
 		return
 	}
@@ -270,7 +278,7 @@ Mark :: struct {
 	k: i32,
 }
 
-region_build :: proc(loops: [][]core.Vec2, groups: []int, cuts: ^Cut_Set, triangulate: bool, allocator := context.temp_allocator) -> (region: Region) {
+region_build :: proc(loops: [][]core.Vec2, groups: []int, cuts: ^Cut_Set, triangulate: bool, allocator := context.temp_allocator) -> (region: Region) #no_bounds_check {
 	context.allocator = context.temp_allocator
 	loop_edges := make([dynamic]Loop_Edge, 0, 256)
 	group_mask: u32
@@ -292,10 +300,10 @@ region_build :: proc(loops: [][]core.Vec2, groups: []int, cuts: ^Cut_Set, triang
 	nc := len(cuts.boxes)
 	cut_points := len(cuts.points)
 	estimate := cut_points + ne * 2 + 64
-	region.points = make([dynamic]Vec2d, 0, estimate, allocator)
-	region.next = make([dynamic]i32, 0, estimate, allocator)
-	region.prev = make([dynamic]i32, 0, estimate, allocator)
-	region.tags = make([dynamic]i32, 0, estimate, allocator)
+	region.points = non_zero_make([dynamic]Vec2d, 0, estimate, allocator)
+	region.next = non_zero_make([dynamic]i32, 0, estimate, allocator)
+	region.prev = non_zero_make([dynamic]i32, 0, estimate, allocator)
+	region.tags = non_zero_make([dynamic]i32, 0, estimate, allocator)
 	if ne == 0 {
 		return
 	}
@@ -307,17 +315,19 @@ region_build :: proc(loops: [][]core.Vec2, groups: []int, cuts: ^Cut_Set, triang
 		size *= 2
 	}
 	rb.table.keys = make([]u64, size)
-	rb.table.vals = make([]i32, size)
+	rb.table.vals = non_zero_make([]i32, size)
 	rb.table.mask = size - 1
+	rb.corners = non_zero_make([]i32, cut_points + ne)
+	slice.fill(rb.corners, -1)
 
-	boxes := make([]Rect, nc + ne)
+	boxes := non_zero_make([]Rect, nc + ne)
 	copy(boxes, cuts.boxes[:])
 	for e, i in loop_edges {
 		boxes[nc + i] = rect_grow({{f32(min(e.a.x, e.b.x)), f32(min(e.a.y, e.b.y))}, {f32(max(e.a.x, e.b.x)), f32(max(e.a.y, e.b.y))}}, 1e-3)
 	}
 	grid := grid_build(boxes)
 	bands := bands_build(loop_edges[:])
-	seen := make([]i32, nc + ne)
+	seen := non_zero_make([]i32, nc + ne)
 	for &s in seen {
 		s = -1
 	}
@@ -475,12 +485,26 @@ segment_cross :: proc "contextless" (a, b, c, d: Vec2d) -> (f64, bool) {
 }
 
 @(private)
-emit_fragments :: proc(rb: ^Region_Build, bands: ^Bands, hits: []Span_Hit, marks: []Mark, a, b: Vec2d, id, after: i32, tag: i32, is_cut: bool, group_mask: u32, known_inside: bool, group: u32) {
-	if len(hits) > 1 {
-		slice.sort_by(hits, proc(x, y: Span_Hit) -> bool {return x.t0 < y.t0})
+emit_fragments :: proc(rb: ^Region_Build, bands: ^Bands, hits: []Span_Hit, marks: []Mark, a, b: Vec2d, id, after: i32, tag: i32, is_cut: bool, group_mask: u32, known_inside: bool, group: u32) #no_bounds_check {
+	for i in 1 ..< len(hits) {
+		h := hits[i]
+		k := i
+		for ; k > 0 && hits[k - 1].t0 > h.t0; k -= 1 {
+			hits[k] = hits[k - 1]
+		}
+		hits[k] = h
 	}
 	if len(marks) > 1 {
 		slice.sort_by(marks, proc(x, y: Mark) -> bool {return x.t < y.t})
+	}
+	if known_inside && len(hits) == 0 && len(marks) == 0 {
+		va, vb := region_corner(rb, id, a), region_corner(rb, after, b)
+		if is_cut {
+			region_link(rb, vb, va, tag)
+		} else {
+			region_link(rb, va, vb, tag)
+		}
+		return
 	}
 	d := b - a
 	at := Mark{0, -1}
@@ -521,8 +545,8 @@ emit_fragments :: proc(rb: ^Region_Build, bands: ^Bands, hits: []Span_Hit, marks
 					}
 				}
 				if keep {
-					va := region_vertex(rb, corner_key(id) if from.k == -1 else edge_key(id, from.k), a + d * from.t)
-					vb := region_vertex(rb, corner_key(after) if to.k == -2 else edge_key(id, to.k), a + d * to.t)
+					va := region_corner(rb, id, a) if from.k == -1 else region_vertex(rb, edge_key(id, from.k), a + d * from.t)
+					vb := region_corner(rb, after, b) if to.k == -2 else region_vertex(rb, edge_key(id, to.k), a + d * to.t)
 					if flip {
 						region_link(rb, vb, va, tag)
 					} else {
@@ -675,6 +699,7 @@ Filler :: struct {
 	r:       ^Region,
 	nodes:   [dynamic]Stack_Node,
 	spans:   [dynamic]Span,
+	order:   [dynamic]i32,
 	owner:   []i32,
 	free:    i32,
 }
@@ -763,6 +788,27 @@ span_side :: #force_inline proc(f: ^Filler, s: ^Span, edge: i32, lower, upper: i
 }
 
 @(private)
+span_miss :: #force_inline proc "contextless" (s: ^Span, at: Vec2d) -> (l, h: f64) {
+	l = at.x - (s.lx + (at.y - s.ly) * s.ls)
+	h = (s.rx + (at.y - s.ry) * s.rs) - at.x
+	return
+}
+
+@(private)
+span_find :: proc(f: ^Filler, at: Vec2d) -> int #no_bounds_check {
+	lo, hi := 0, len(f.order)
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if l, _ := span_miss(&f.spans[f.order[mid]], at); l >= 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+@(private)
 sort_points :: proc(points: []Vec2d) -> []i32 {
 	n := len(points)
 	lo, hi := max(f64), min(f64)
@@ -771,8 +817,8 @@ sort_points :: proc(points: []Vec2d) -> []i32 {
 		hi = max(hi, p.y)
 	}
 	scale := 4294967295.0 / max(hi - lo, 1e-12)
-	keys := make([]u64, n, context.temp_allocator)
-	other := make([]u64, n, context.temp_allocator)
+	keys := non_zero_make([]u64, n, context.temp_allocator)
+	other := non_zero_make([]u64, n, context.temp_allocator)
 	counts: [3][2048]u32
 	for p, i in points {
 		k := u32((p.y - lo) * scale)
@@ -796,7 +842,7 @@ sort_points :: proc(points: []Vec2d) -> []i32 {
 		}
 		keys, other = other, keys
 	}
-	order := make([]i32, n, context.temp_allocator)
+	order := non_zero_make([]i32, n, context.temp_allocator)
 	#no_bounds_check for k, i in keys {
 		order[i] = i32(k & 0xffffffff)
 	}
@@ -804,14 +850,21 @@ sort_points :: proc(points: []Vec2d) -> []i32 {
 }
 
 @(private)
-region_fill :: proc(r: ^Region, allocator := context.allocator) {
+region_fill :: proc(r: ^Region, allocator := context.allocator) #no_bounds_check {
 	n := len(r.points)
-	r.tris = make([dynamic][3]i32, 0, n + n / 4 + 16, allocator)
+	r.tris = non_zero_make([dynamic][3]i32, 0, n + n / 4 + 16, allocator)
 	if n < 3 {
 		return
 	}
+	straight := r.points
+	turned := non_zero_make([dynamic]Vec2d, n, context.temp_allocator)
+	#no_bounds_check for p, i in straight {
+		turned[i] = {p.x * TILT.x - p.y * TILT.y, p.x * TILT.y + p.y * TILT.x}
+	}
+	r.points = turned
+	defer r.points = straight
 	order := sort_points(r.points[:])
-	rank := make([]i32, n, context.temp_allocator)
+	rank := non_zero_make([]i32, n, context.temp_allocator)
 	for v, i in order {
 		rank[v] = i32(i)
 	}
@@ -819,15 +872,28 @@ region_fill :: proc(r: ^Region, allocator := context.allocator) {
 		r    = r,
 		free = -1,
 	}
-	f.nodes = make([dynamic]Stack_Node, 0, n * 2 + 16, context.temp_allocator)
+	f.nodes = non_zero_make([dynamic]Stack_Node, 0, n * 2 + 16, context.temp_allocator)
 	f.spans = make([dynamic]Span, 0, 256, context.temp_allocator)
-	f.owner = make([]i32, n, context.temp_allocator)
+	f.order = make([dynamic]i32, 0, 256, context.temp_allocator)
+	f.owner = non_zero_make([]i32, n, context.temp_allocator)
 	for &o in f.owner {
 		o = -1
 	}
 	release :: proc(f: ^Filler, i: i32) {
 		last := i32(len(f.spans) - 1)
+		for o, k in f.order {
+			if o == i {
+				ordered_remove(&f.order, k)
+				break
+			}
+		}
 		if i != last {
+			for &o in f.order {
+				if o == last {
+					o = i
+					break
+				}
+			}
 			f.spans[i] = f.spans[last]
 			f.owner[f.spans[i].left] = i
 			f.owner[f.spans[i].right] = i
@@ -868,23 +934,21 @@ region_fill :: proc(r: ^Region, allocator := context.allocator) {
 				mono_push(&f, &s.a, v, false)
 				i := i32(len(f.spans))
 				append(&f.spans, s)
+				inject_at(&f.order, span_find(&f, at), i)
 				f.owner[p] = i
 				f.owner[v] = i
 				continue
 			}
 			best := i32(-1)
+			place := -1
 			score := max(f64)
-			#no_bounds_check for &s, i in f.spans {
-				l := at.x - (s.lx + (at.y - s.ly) * s.ls)
-				h := (s.rx + (at.y - s.ry) * s.rs) - at.x
-				if l >= 0 && h >= 0 {
-					best = i32(i)
-					break
-				}
-				miss := max(-l, -h)
-				if miss < score {
+			near := span_find(&f, at)
+			for k in max(near - 2, 0) ..< min(near + 2, len(f.order)) {
+				l, h := span_miss(&f.spans[f.order[k]], at)
+				if miss := max(-l, -h, 0); miss < score {
 					score = miss
-					best = i32(i)
+					best = f.order[k]
+					place = k
 				}
 			}
 			if best < 0 {
@@ -921,6 +985,7 @@ region_fill :: proc(r: ^Region, allocator := context.allocator) {
 			f.owner[p] = i
 			f.owner[fresh.right] = i
 			append(&f.spans, fresh)
+			inject_at(&f.order, place + 1, i)
 			continue
 		}
 		if up_next && !up_prev {
@@ -976,7 +1041,10 @@ region_fill :: proc(r: ^Region, allocator := context.allocator) {
 }
 
 @(private)
-THIN :: 4e-3
+TILT :: Vec2d{0.9393727128473789, 0.3428978074554514}
+
+@(private)
+THIN :: 3e-4
 
 @(private)
 tri_shape :: #force_inline proc "contextless" (a, b, c: Vec2d) -> (quality: f64, longest: int) {
@@ -990,64 +1058,98 @@ tri_shape :: #force_inline proc "contextless" (a, b, c: Vec2d) -> (quality: f64,
 @(private)
 region_polish :: proc(r: ^Region) {
 	Thin :: struct {
-		tri:  i32,
-		next: i32,
+		key: u64,
+		tri: i32,
 	}
-	thin := make([dynamic]Thin, 0, 256, context.temp_allocator)
-	first := make([]i32, len(r.points), context.temp_allocator)
-	slot := make([]i32, len(r.tris), context.temp_allocator)
+	edge :: #force_inline proc "contextless" (a, b: i32) -> u64 {
+		return u64(u32(a)) << 32 | u64(u32(b))
+	}
+	home :: #force_inline proc "contextless" (key: u64) -> u64 {
+		return key * 0x9e3779b97f4a7c15 >> 32
+	}
+	thin := make([dynamic]i32, 0, 256, context.temp_allocator)
+	table := make([dynamic]Thin, 0, 1024, context.temp_allocator)
+	flagged := make([]bool, len(r.points), context.temp_allocator)
+	settled := make([]bool, len(r.tris), context.temp_allocator)
 	pts := r.points[:]
-	for _ in 0 ..< 12 {
+	for _ in 0 ..< 4 {
 		clear(&thin)
-		slice.fill(first, -1)
 		#no_bounds_check for &t, i in r.tris {
-			slot[i] = -1
+			if settled[i] {
+				continue
+			}
 			quality, k := tri_shape(pts[t[0]], pts[t[1]], pts[t[2]])
 			if quality >= THIN {
+				settled[i] = true
 				continue
 			}
 			t = {t[k], t[(k + 1) % 3], t[(k + 2) % 3]}
-			append(&thin, Thin{i32(i), first[t[0]]})
-			first[t[0]] = i32(len(thin) - 1)
-			slot[i] = first[t[0]]
+			append(&thin, i32(i))
 		}
 		if len(thin) == 0 {
 			return
 		}
+		size := 16
+		for size < len(thin) * 2 {
+			size *= 2
+		}
+		clear(&table)
+		resize(&table, size)
+		mask := u64(size - 1)
+		slice.fill(flagged, false)
+		#no_bounds_check for i in thin {
+			t := r.tris[i]
+			flagged[t[0]] = true
+			flagged[t[1]] = true
+			key := edge(t[0], t[1])
+			h := home(key) & mask
+			for table[h].key != 0 {
+				h = (h + 1) & mask
+			}
+			table[h] = {key, i}
+		}
 		flips := 0
 		#no_bounds_check for i in 0 ..< len(r.tris) {
 			t := r.tris[i]
+			f0, f1, f2 := flagged[t[0]], flagged[t[1]], flagged[t[2]]
+			if int(f0) + int(f1) + int(f2) < 2 {
+				continue
+			}
 			search: for k in 0 ..< 3 {
 				b, a, d := t[k], t[(k + 1) % 3], t[(k + 2) % 3]
-				for at := first[a]; at >= 0; at = thin[at].next {
-					j := thin[at].tri
-					if j < 0 || int(j) == i {
-						continue
-					}
-					o := r.tris[j]
-					if o[0] != a || o[1] != b {
-						continue
-					}
-					c := o[2]
-					if c == d || turn_of(pts[a], pts[d], pts[c]) <= 0 || turn_of(pts[d], pts[b], pts[c]) <= 0 {
-						continue
-					}
-					ca, cb := pts[a] - pts[c], pts[b] - pts[c]
-					da, db := pts[a] - pts[d], pts[b] - pts[d]
-					cross_c, dot_c := ca.x * cb.y - ca.y * cb.x, ca.x * cb.x + ca.y * cb.y
-					cross_d, dot_d := db.x * da.y - db.y * da.x, da.x * db.x + da.y * db.y
-					if cross_c * dot_d + dot_c * cross_d >= 0 {
-						continue
-					}
-					r.tris[j] = {a, d, c}
-					r.tris[i] = {d, b, c}
-					thin[at].tri = -1
-					if slot[i] >= 0 {
-						thin[slot[i]].tri = -1
-					}
-					flips += 1
-					break search
+				if !flagged[a] || !flagged[b] {
+					continue
 				}
+				key := edge(a, b)
+				h := home(key) & mask
+				for table[h].key != 0 && table[h].key != key {
+					h = (h + 1) & mask
+				}
+				if table[h].key == 0 {
+					continue
+				}
+				j := table[h].tri
+				o := r.tris[j]
+				if int(j) == i || o[0] != a || o[1] != b {
+					continue
+				}
+				c := o[2]
+				if c == d || turn_of(pts[a], pts[d], pts[c]) <= 0 || turn_of(pts[d], pts[b], pts[c]) <= 0 {
+					continue
+				}
+				ca, cb := pts[a] - pts[c], pts[b] - pts[c]
+				da, db := pts[a] - pts[d], pts[b] - pts[d]
+				cross_c, dot_c := ca.x * cb.y - ca.y * cb.x, ca.x * cb.x + ca.y * cb.y
+				cross_d, dot_d := db.x * da.y - db.y * da.x, da.x * db.x + da.y * db.y
+				if cross_c * dot_d + dot_c * cross_d >= 0 {
+					continue
+				}
+				r.tris[j] = {a, d, c}
+				r.tris[i] = {d, b, c}
+				settled[i] = false
+				settled[j] = false
+				flips += 1
+				break search
 			}
 		}
 		if flips == 0 {

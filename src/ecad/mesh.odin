@@ -27,10 +27,10 @@ Skin :: struct {
 block :: proc(m: ^core.Mesh, nv, ni: int) -> (v: []core.Vertex, idx: []u32, base: u32) {
 	v0, i0 := len(m.vertices), len(m.indices)
 	if v0 + nv > cap(m.vertices) {
-		reserve(&m.vertices, max(cap(m.vertices) * 2, v0 + nv))
+		non_zero_reserve(&m.vertices, max(cap(m.vertices) * 2, v0 + nv))
 	}
 	if i0 + ni > cap(m.indices) {
-		reserve(&m.indices, max(cap(m.indices) * 2, i0 + ni))
+		non_zero_reserve(&m.indices, max(cap(m.indices) * 2, i0 + ni))
 	}
 	non_zero_resize(&m.vertices, v0 + nv)
 	non_zero_resize(&m.indices, i0 + ni)
@@ -166,7 +166,7 @@ slab :: proc(w: ^Writer, ring: ^Ring, top, bevel: f32, skin: Skin, walls: bool, 
 
 @(private)
 hole_ring :: proc(ring: ^Ring, at: core.Vec2, d: f32) {
-	buf: [72]core.Vec2
+	buf: [72]core.Vec2 = ---
 	n := shape_outline(shape_disc(at, d / 2), 0, HOLE_TOLERANCE, true, buf[:])
 	ring.count = n
 	for i in 0 ..< n {
@@ -309,8 +309,15 @@ seal_bounds :: proc(m: ^core.Mesh) {
 board_mesh :: proc(b: ^core.Board_Out, highlight_net: int, allocator := context.allocator) -> core.Mesh {
 	context.allocator = context.temp_allocator
 	m: core.Mesh
-	m.vertices = make([dynamic]core.Vertex, 0, 4096 + len(b.traces) * 48 + len(b.pads) * 48 + len(b.vias) * 200, allocator)
-	m.indices = make([dynamic]u32, 0, 8192 + len(b.traces) * 90 + len(b.pads) * 100 + len(b.vias) * 500, allocator)
+	copper := len(b.pads) * 60 + len(b.vias) * 100
+	for t in b.traces {
+		copper += len(t.path) * 30
+	}
+	for z in b.zones {
+		copper += 1024 + (len(b.pads) + len(b.vias)) * 16 if z.layer == 0 || z.layer == board_layers(b) - 1 else 0
+	}
+	m.vertices = non_zero_make([dynamic]core.Vertex, 0, 8192 + copper + len(b.comps) * 200, allocator)
+	m.indices = non_zero_make([dynamic]u32, 0, 16384 + copper * 3 + len(b.comps) * 400, allocator)
 	skins := board_skins(b)
 	outline := outline_loops(b)
 	trig := trig_table()
@@ -374,7 +381,7 @@ copper_layer :: proc(m: ^core.Mesh, b: ^core.Board_Out, layer: int, outline: [][
 	outer := layer == 0 || layer == board_layers(b) - 1
 	covered := skins.raised if outer else skins.copper
 	exposed := skins.gold if outer else skins.copper
-	ring, inner: Ring
+	ring, inner: Ring = ---, ---
 	for &z, zi in b.zones {
 		if z.layer == layer {
 			lit := highlight_net >= 0 && z.net == highlight_net
@@ -455,7 +462,7 @@ copper_layer :: proc(m: ^core.Mesh, b: ^core.Board_Out, layer: int, outline: [][
 @(private)
 silk_layer :: proc(m: ^core.Mesh, b: ^core.Board_Out, side: core.Side, skins: ^Skins, trig: ^Trig_Table) {
 	w := Writer{m, board_thickness(b) / 2, 1 if side == .Top else -1}
-	ring: Ring
+	ring: Ring = ---
 	for s in silk_strokes(b) {
 		if s.side != side {
 			continue
@@ -492,7 +499,7 @@ edge_normals :: proc(r: ^Region, allocator := context.temp_allocator) -> []core.
 
 @(private)
 zone_slab :: proc(w: ^Writer, b: ^core.Board_Out, zi: int, outline: [][]core.Vec2, skin: Skin) {
-	r := zone_region(b, zi, outline, true)
+	r := zone_region(b, zi, outline, true, 0.03)
 	solid := 0
 	for t in r.tris {
 		if quality, _ := tri_shape(r.points[t[0]], r.points[t[1]], r.points[t[2]]); quality > SPECK {
