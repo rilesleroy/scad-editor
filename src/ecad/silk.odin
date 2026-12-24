@@ -68,14 +68,14 @@ silk_strokes :: proc(b: ^core.Board_Out, allocator := context.temp_allocator) ->
 	labels := make([dynamic]Rect, 0, len(b.comps), context.temp_allocator)
 	sides := make([dynamic]core.Side, 0, len(b.comps), context.temp_allocator)
 	for &c, ci in b.comps {
-		if c.pad_count == 0 || c.first_pad + c.pad_count > len(b.pads) {
+		pads := comp_pads(b, &c)
+		if len(pads) == 0 {
 			continue
 		}
 		spec, err := make_spec(c.footprint, c.pins, comp_kind(&c), c.height)
 		if err.code != "" {
 			continue
 		}
-		pads := b.pads[c.first_pad:c.first_pad + c.pad_count]
 		co, si := math.cos(finite(c.rot)), math.sin(finite(c.rot))
 		half := spec.body / 2 + 0.1
 		corner: [4]core.Vec2

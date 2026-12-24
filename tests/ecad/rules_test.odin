@@ -407,3 +407,37 @@ ten_thousand_traces :: proc(t: ^testing.T) {
 		rig_end(&r)
 	}
 }
+
+@(test)
+damaged_pad_ranges_survive :: proc(t: ^testing.T) {
+	b := export_board()
+	defer drop_board(&b)
+	r: Rig
+	out := rig(&r, b)
+	defer rig_end(&r)
+	whole := ecad.piece_mesh(out, .Silk, 0, -1)
+	defer core.mesh_destroy(&whole)
+	victim := &out.comps[0]
+	first, count := victim.first_pad, victim.pad_count
+	total := len(out.pads)
+	for range in ([?][2]int{{total - 1, -1}, {-1, 2}, {total, 1}, {total + 5, 0}, {0, total + 1}, {1, max(int)}, {max(int), max(int)}, {min(int), min(int)}, {min(int), 1}, {max(int), 1}}) {
+		victim.first_pad, victim.pad_count = range[0], range[1]
+		m := ecad.board_mesh(out, 0)
+		testing.expect(t, len(m.indices) > 0)
+		core.mesh_destroy(&m)
+		silk := ecad.piece_mesh(out, .Silk, 0, -1)
+		testing.expectf(t, len(silk.indices) > 0 && len(silk.indices) < len(whole.indices), "%v gives %d of %d", range, len(silk.indices), len(whole.indices))
+		core.mesh_destroy(&silk)
+		drop_list(ecad.drc(out))
+		drop_list(ecad.erc(out))
+		delete(ecad.ratsnest(out))
+		for layer in ([?]string{"F.Cu", "F.Mask", "F.Paste", "F.Silk", "B.Silk"}) {
+			delete(ecad.gerber(out, layer))
+		}
+		delete(ecad.drill(out))
+		delete(ecad.bom_csv(&r.scene))
+		dc := ecad.simulate_dc(out)
+		free_sim(&dc)
+	}
+	victim.first_pad, victim.pad_count = first, count
+}

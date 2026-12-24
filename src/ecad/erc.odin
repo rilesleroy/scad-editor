@@ -31,7 +31,7 @@ find_net :: proc(b: ^core.Board_Out, name: string) -> int {
 
 @(private)
 comp_pads :: proc(b: ^core.Board_Out, c: ^core.Comp_Out) -> []core.Pad {
-	if c.first_pad < 0 || c.pad_count <= 0 || c.first_pad + c.pad_count > len(b.pads) {
+	if c.first_pad < 0 || c.pad_count <= 0 || c.pad_count > len(b.pads) - c.first_pad {
 		return nil
 	}
 	return b.pads[c.first_pad:c.first_pad + c.pad_count]

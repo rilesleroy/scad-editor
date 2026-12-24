@@ -822,7 +822,7 @@ check_courts :: proc(b: ^core.Board_Out, r: ^Report) {
 			for i, at in cell {
 				for j in cell[at + 1:] {
 					a, e := &b.comps[i], &b.comps[j]
-					if a.side != e.side || a.pad_count == 0 || e.pad_count == 0 || !rect_overlap(rect_grow(boxes[i], -0.005), rect_grow(boxes[j], -0.005)) {
+					if a.side != e.side || a.pad_count <= 0 || e.pad_count <= 0 || !rect_overlap(rect_grow(boxes[i], -0.005), rect_grow(boxes[j], -0.005)) {
 						continue
 					}
 					cx, cy := grid_cell(&grid, {max(boxes[i].min.x, boxes[j].min.x), max(boxes[i].min.y, boxes[j].min.y)})
