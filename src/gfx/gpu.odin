@@ -195,7 +195,6 @@ Depth_Mode :: enum u8 {
 	None,
 	Write_Near,
 	Test_Near,
-	Test_Equal,
 	Any,
 	Write_Shadow,
 }
@@ -214,6 +213,7 @@ Pipe_Desc :: struct {
 	strip:     bool,
 	cull:      bool,
 	cap:       bool,
+	lift:      bool,
 }
 
 @(private)
@@ -267,9 +267,6 @@ make_pipeline :: proc(r: ^Renderer, d: Pipe_Desc) -> wgpu.RenderPipeline {
 	case .Test_Near:
 		depth.depthWriteEnabled = .False
 		depth.depthCompare = .GreaterEqual
-	case .Test_Equal:
-		depth.depthWriteEnabled = .False
-		depth.depthCompare = .Equal
 	case .Any:
 		depth.depthWriteEnabled = .False
 		depth.depthCompare = .Always
@@ -279,7 +276,7 @@ make_pipeline :: proc(r: ^Renderer, d: Pipe_Desc) -> wgpu.RenderPipeline {
 		depth.depthBias = 2
 		depth.depthBiasSlopeScale = 2
 	}
-	if d.cap {
+	if d.cap || d.lift {
 		depth.depthBias = 96
 		depth.depthBiasSlopeScale = 1
 	}

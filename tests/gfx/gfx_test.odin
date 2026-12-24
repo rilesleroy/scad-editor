@@ -1,9 +1,15 @@
 package gfx_test
 
 import "base:runtime"
+import "core:fmt"
+import "core:image"
+import "core:image/png"
+import "core:log"
 import "core:math"
 import "core:math/linalg"
 import "core:mem"
+import "core:os"
+import "core:path/filepath"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -54,9 +60,41 @@ renderer :: proc() -> ^gfx.Renderer {
 			gfx.mesh_put(&shared, 3, &shell)
 			core.mesh_destroy(&shell)
 			core.mesh_destroy(&inner)
+			torn := shapes.round_box({10, 10, 10}, 2, material("pla_white"), 7)
+			for i := len(torn.indices) - 3; i >= 0; i -= 3 {
+				if torn.vertices[torn.indices[i]].pos.y < -9.9 {
+					remove_range(&torn.indices, i, i + 3)
+				}
+			}
+			gfx.mesh_put(&shared, 4, &torn)
+			core.mesh_destroy(&torn)
 		}
 	}
 	return &shared
+}
+
+adapter_text :: proc() -> string {
+	if shared.adapter == nil {
+		return "no adapter"
+	}
+	info, _ := wgpu.AdapterGetInfo(shared.adapter)
+	defer wgpu.AdapterInfoFreeMembers(info)
+	return fmt.tprintf("adapter %q driver %q backend %v type %v", info.device, info.description, info.backendType, info.adapterType)
+}
+
+save :: proc(s: ^Scene, name: string) {
+	img := image.Image {
+		width    = s.size.x,
+		height   = s.size.y,
+		channels = 4,
+		depth    = 8,
+	}
+	append(&img.pixels, ..s.pixels)
+	defer delete(img.pixels)
+	path := fmt.tprintf("%s/gfx_%s.png", filepath.dir(os.args[0]), name)
+	if err := png.save_to_file(path, &img); err != nil {
+		log.errorf("cannot save %s: %v", path, err)
+	}
 }
 
 begin :: proc(t: ^testing.T, s: ^Scene, size: [2]int, scale: f32 = 1) {
@@ -417,6 +455,50 @@ solid_is_lit_on_black :: proc(t: ^testing.T) {
 	testing.expect(t, at(&s, 100, 100).g < 12)
 }
 
+Cap_Case :: struct {
+	name:   string,
+	want:   string,
+	change: proc(l: ^core.Draw_List, v: ^core.Viewport, it: ^core.Draw_Item),
+}
+
+CAP_CASES := [?]Cap_Case {
+	{"as_tested", "[[146, 145, 142, 255], [145, 144, 141, 255], [145, 144, 142, 255], [120, 119, 117, 255], [146, 145, 142, 255], [146, 145, 142, 255], [145, 144, 141, 255], [120, 119, 117, 255], [145, 145, 142, 255], [146, 145, 142, 255]]", proc(l: ^core.Draw_List, v: ^core.Viewport, it: ^core.Draw_Item) {}},
+	{"blue_background", "[[146, 145, 142, 255], [145, 144, 141, 255], [145, 144, 142, 255], [120, 119, 117, 255], [146, 145, 142, 255], [146, 145, 142, 255], [145, 144, 141, 255], [120, 119, 117, 255], [145, 145, 142, 255], [146, 145, 142, 255]]", proc(l: ^core.Draw_List, v: ^core.Viewport, it: ^core.Draw_Item) {l.clear = {0, 0, 1, 1}}},
+	{"no_section", "[[155, 154, 151, 255], [154, 153, 150, 255], [155, 154, 151, 255], [155, 154, 151, 255], [155, 154, 151, 255], [155, 154, 151, 255], [155, 154, 151, 255], [155, 154, 151, 255], [155, 154, 151, 255], [155, 154, 151, 255]]", proc(l: ^core.Draw_List, v: ^core.Viewport, it: ^core.Draw_Item) {v.section_on = false}},
+	{"open_mesh", "[[146, 145, 142, 255], [145, 144, 141, 255], [145, 144, 142, 255], [120, 119, 117, 255], [146, 145, 142, 255], [146, 145, 142, 255], [145, 144, 141, 255], [120, 119, 117, 255], [145, 145, 142, 255], [146, 145, 142, 255]]", proc(l: ^core.Draw_List, v: ^core.Viewport, it: ^core.Draw_Item) {it.mesh = 4}},
+	{"half_opacity", "[[92, 91, 89, 255], [91, 90, 88, 255], [91, 91, 89, 255], [73, 72, 71, 255], [92, 91, 89, 255], [92, 91, 89, 255], [91, 91, 89, 255], [73, 72, 71, 255], [92, 91, 89, 255], [92, 91, 89, 255]]", proc(l: ^core.Draw_List, v: ^core.Viewport, it: ^core.Draw_Item) {it.opacity = 0.5}},
+	{"turned_camera", "[[130, 130, 128, 255], [129, 129, 127, 255], [129, 129, 127, 255], [129, 129, 128, 255], [130, 129, 128, 255], [130, 130, 128, 255], [129, 129, 127, 255], [129, 129, 128, 255], [130, 129, 128, 255], [130, 130, 128, 255]]", proc(l: ^core.Draw_List, v: ^core.Viewport, it: ^core.Draw_Item) {
+			v.camera.yaw = -1.2
+			v.camera.pitch = 0.3
+		}},
+	{"tilted_plane", "[[161, 160, 157, 255], [160, 159, 156, 255], [161, 160, 156, 255], [141, 140, 136, 255], [161, 160, 157, 255], [161, 160, 157, 255], [161, 160, 156, 255], [142, 141, 138, 255], [161, 160, 157, 255], [161, 160, 157, 255]]", proc(l: ^core.Draw_List, v: ^core.Viewport, it: ^core.Draw_Item) {v.section = {0.2, -1, 0.1, 0}}},
+	{"ortho", "[[146, 145, 142, 255], [145, 144, 141, 255], [145, 144, 142, 255], [120, 119, 117, 255], [146, 145, 142, 255], [146, 145, 142, 255], [145, 144, 141, 255], [120, 119, 117, 255], [145, 145, 142, 255], [146, 145, 142, 255]]", proc(l: ^core.Draw_List, v: ^core.Viewport, it: ^core.Draw_Item) {v.camera.ortho = true}},
+}
+
+explain_cap :: proc(s: ^Scene) {
+	context.allocator = context.temp_allocator
+	v := &s.list.viewports[0]
+	view_before, clear_before, item_before := v^, s.list.clear, v.items[0]
+	log.errorf("cap: %s, errors %v %q", adapter_text(), shared.stats.errors, shared.error)
+	for c in CAP_CASES {
+		v^ = view_before
+		v.items[0] = item_before
+		v.items[0].mesh = 1
+		s.list.clear = clear_before
+		c.change(&s.list, v, &v.items[0])
+		draw(s)
+		row: [10][4]u8
+		for &p, i in row {
+			copy(p[:], s.pixels[(150 * s.size.x + 130 + i * 4) * 4:][:4])
+		}
+		log.errorf("cap: %s\n\tgot  %v\n\twant %s", c.name, row, c.want)
+		save(s, fmt.tprintf("cap_%s", c.name))
+	}
+	v^ = view_before
+	v.items[0] = item_before
+	s.list.clear = clear_before
+}
+
 @(test)
 section_shows_a_cap :: proc(t: ^testing.T) {
 	s: Scene
@@ -434,7 +516,9 @@ section_shows_a_cap :: proc(t: ^testing.T) {
 		lines += 1 if g < 125 else 0
 		faces += 1 if g > 130 else 0
 	}
-	testing.expectf(t, lines >= 2 && faces > 20, "hatched cap: %v dark %v bright", lines, faces)
+	if !testing.expectf(t, lines >= 2 && faces > 20, "hatched cap: %v dark %v bright", lines, faces) {
+		explain_cap(&s)
+	}
 	items[0].mesh = 3
 	draw(&s)
 	wall := 0
@@ -448,6 +532,30 @@ section_shows_a_cap :: proc(t: ^testing.T) {
 	draw(&s)
 	closed := contrast(&s, 125, 125, 50, 50)
 	testing.expectf(t, closed < 0.05, "no hatch without a section %v", closed)
+}
+
+@(test)
+highlight_follows_the_cut :: proc(t: ^testing.T) {
+	s: Scene
+	begin(t, &s, {300, 300})
+	defer end(&s)
+	items := []core.Draw_Item{{mesh = 1, xform = 1, opacity = 1, highlight = 7}}
+	v := view(&s, items)
+	v.camera = {yaw = -1.2, pitch = 0.3, distance = 80, fov = 0.5}
+	v.section = {0, -1, 0, 0}
+	v.section_on = true
+	draw(&s)
+	rows := 0
+	for y in 100 ..< 180 {
+		for x in 76 ..< 92 {
+			p := at(&s, x, y)
+			if p.g > 90 && p.r > 70 && p.b * 2 < p.g {
+				rows += 1
+				break
+			}
+		}
+	}
+	testing.expectf(t, rows >= 76, "the outline follows the cap along %v of 80 rows", rows)
 }
 
 @(test)

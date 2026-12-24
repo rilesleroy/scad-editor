@@ -165,15 +165,8 @@ struct Cut {
 
 @fragment
 fn fs_surface_cut(f: Frag, @builtin(front_facing) facing: bool) -> Cut {
-  let d = section_distance(f.world);
-  let g = vec2f(dpdx(d), dpdy(d));
   let c = surface(f, facing != (items[f.ids.z].ids.y != 0u), true);
-  var mask = 0u;
-  if (d + dot(g, vec2f(-0.125, -0.375)) <= 0.0) { mask |= 1u; }
-  if (d + dot(g, vec2f(0.375, -0.125)) <= 0.0) { mask |= 2u; }
-  if (d + dot(g, vec2f(-0.375, 0.125)) <= 0.0) { mask |= 4u; }
-  if (d + dot(g, vec2f(0.125, 0.375)) <= 0.0) { mask |= 8u; }
-  return Cut(c, mask);
+  return Cut(c, kept_samples(f.world));
 }
 
 struct Floor {

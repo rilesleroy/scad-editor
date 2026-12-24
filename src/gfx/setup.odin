@@ -208,7 +208,7 @@ build_pipes :: proc(r: ^Renderer) {
 	}
 	p[.Line_Near] = make_pipeline(r, line)
 	p[.Mask_All] = make_pipeline(r, {module = mesh, vertex = "vs_mesh", fragment = "fs_mask_all", groups = scene, targets = mask, blend = .Max, depth = .Any, samples = 4, mesh = true})
-	p[.Mask_Node] = make_pipeline(r, {module = mesh, vertex = "vs_mesh", fragment = "fs_mask_node", groups = scene, targets = mask, blend = .Max, depth = .Test_Near, samples = 4, mesh = true})
+	p[.Mask_Node] = make_pipeline(r, {module = mesh, vertex = "vs_mesh", fragment = "fs_mask_node", groups = scene, targets = mask, blend = .Max, depth = .Test_Near, samples = 4, mesh = true, lift = true})
 	light := Pipe_Desc {
 		module  = bloom,
 		vertex  = "vs_screen",

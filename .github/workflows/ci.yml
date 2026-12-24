@@ -119,6 +119,7 @@ jobs:
             build/zcad.exe
             build/SDL3.dll
             build/windows.png
+            build/tests/gfx_cap_*.png
 
   web:
     runs-on: ubuntu-24.04

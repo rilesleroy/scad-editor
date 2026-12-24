@@ -92,27 +92,37 @@ fn fs_prepass(f: Frag, @builtin(front_facing) facing: bool) -> Thin {
   return Thin(f.depth, oct_encode(n));
 }
 
+fn kept_samples(world: vec3f) -> u32 {
+  let d = section_distance(world);
+  let g = vec2f(dpdx(d), dpdy(d));
+  if (view.shade.y < 0.5) {
+    return 15u;
+  }
+  var mask = 0u;
+  if (d + dot(g, vec2f(-0.125, -0.375)) <= 0.0) { mask |= 1u; }
+  if (d + dot(g, vec2f(0.375, -0.125)) <= 0.0) { mask |= 2u; }
+  if (d + dot(g, vec2f(-0.375, 0.125)) <= 0.0) { mask |= 4u; }
+  if (d + dot(g, vec2f(0.125, 0.375)) <= 0.0) { mask |= 8u; }
+  return mask;
+}
+
 struct Marks {
   @location(0) mask: vec4f,
+  @builtin(sample_mask) kept: u32,
 };
 
 @fragment
 fn fs_mask_all(f: Frag) -> Marks {
   let look = items[f.ids.z].look;
-  if (view.shade.y > 0.5 && section_distance(f.world) > 0.0) {
-    discard;
-  }
-  return Marks(vec4f(saturate(look.x), saturate(look.y), 0.0, 1.0));
+  return Marks(vec4f(saturate(look.x), saturate(look.y), 0.0, 1.0), kept_samples(f.world));
 }
 
 @fragment
 fn fs_mask_node(f: Frag) -> Marks {
   let id = items[f.ids.z].ids.x;
+  let kept = kept_samples(f.world);
   if (id == 0u || id != f.ids.y) {
     discard;
   }
-  if (view.shade.y > 0.5 && section_distance(f.world) > 0.0) {
-    discard;
-  }
-  return Marks(vec4f(0.0, 0.0, 1.0, 1.0));
+  return Marks(vec4f(0.0, 0.0, 1.0, 1.0), kept);
 }
