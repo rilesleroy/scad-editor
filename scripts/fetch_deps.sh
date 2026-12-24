@@ -52,13 +52,21 @@ download() {
 	fi
 }
 
+unzip_into() {
+	if command -v unzip >/dev/null; then
+		unzip -q "$1" -d "$2"
+	else
+		"$SYSTEMROOT/System32/tar.exe" -xf "$1" -C "$2"
+	fi
+}
+
 unpack() {
 	local archive="$1" target="$2" strip="$3" stage
 	stage="$target.stage"
 	rm -rf "$stage" "$target"
 	mkdir -p "$stage"
 	case "$archive" in
-	*.zip) unzip -q "$DEPS/archives/$archive" -d "$stage" ;;
+	*.zip) unzip_into "$DEPS/archives/$archive" "$stage" ;;
 	*) tar -xzf "$DEPS/archives/$archive" -C "$stage" ;;
 	esac
 	if [ "$strip" = yes ]; then
