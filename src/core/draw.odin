@@ -76,6 +76,7 @@ Draw_List :: struct {
 	scale:     f32,
 	clear:     Color,
 	time:      f32,
+	pointer:   Vec2,
 	reduce_transparency: bool,
 }
 

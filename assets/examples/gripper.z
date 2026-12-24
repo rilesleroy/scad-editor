@@ -1,0 +1,68 @@
+param opening(22, min=0, max=40, step=0.5, doc="jaw opening")
+param finger_l(58, min=35, max=90, step=1, doc="finger length")
+param finger_w(18, min=10, max=26, step=1, doc="finger width")
+
+material pad_grip(tpu, color=[0.72, 0.86, 0.04], rough=0.8)
+
+def finger {
+  param side(1)
+  subtract(k=0.6) {
+    union(k=3) {
+      box([20, finger_w, 13], r=2, at=[side*10, 0, 0])
+      extrude(h=finger_w, rot=[90, 0, 0], at=[0, 0, 4]) {
+        polygon([[side*2, 0], [side*18, 0], [side*14, finger_l*0.55], [side*7, finger_l], [side*2, finger_l]], r=1)
+      }
+    }
+    extrude(h=finger_w + 10, rot=[90, 0, 0], at=[side*8.6, 0, finger_l*0.42]) {
+      slot([finger_l*0.42, 6.5], rot=90)
+    }
+    cylinder(r=2.1, h=60, rot=[0, 90, 0])
+  }
+  subtract {
+    box([3, finger_w - 2, finger_l*0.5], r=0.8, at=[side*1.2, 0, finger_l*0.72], mat=pad_grip)
+    for i(0, 5) {
+      cylinder(r=0.7, h=finger_w + 4, rot=[90, 0, 0], at=[-side*0.4, 0, finger_l*(0.52 + 0.08*i)], mat=pad_grip)
+    }
+  }
+}
+
+part palm(mat=alu_black) {
+  subtract(k=0.6) {
+    union(k=4) {
+      box([104, 34, 26], r=5)
+      cylinder(r=20, h=16, k=2, at=[0, 0, -18])
+    }
+    box([92, finger_w + 0.8, 16], r=1, at=[0, 0, 9.5])
+    cylinder(r=11, h=30, at=[0, 0, -24])
+    polar(n=4, r=15.5) {
+      cylinder(r=1.7, h=14, at=[0, 0, -24])
+    }
+    grid(n=[2, 1], step=[80, 0]) {
+      cylinder(r=2.2, h=60, rot=[90, 0, 0])
+    }
+  }
+  mirror([0, 1, 0]) {
+    cylinder(r=2, h=100, rot=[0, 90, 0], at=[0, finger_w/2 - 4, 10], mat=stainless)
+  }
+}
+
+part servo(buy="MG996R servo", mat=pla_black, at=[0, 27.4, -2]) {
+  box([40, 20, 20], r=1.2)
+  box([54, 20, 2.6], r=0.6, at=[0, 0, 6])
+  cylinder(r=5.6, h=3, k=0.6, at=[10, 0, 11], mat=brass)
+}
+
+part finger_left(mat=alu_6061, at=[-0.8, 0, 13]) {
+  use finger(side=-1)
+}
+
+part finger_right(mat=alu_6061, at=[0.8, 0, 13]) {
+  use finger(side=1)
+}
+
+joint servo_mount(fixed, a=palm, b=servo)
+joint slide_left(prismatic, a=palm, b=finger_left, axis=[-1, 0, 0], at=[0, 0, 13], min=0, max=20, value=opening/2)
+joint slide_right(prismatic, a=palm, b=finger_right, axis=[1, 0, 0], at=[0, 0, 13], min=0, max=20, value=opening/2)
+
+check jaws(gap(finger_left, finger_right) > opening - 1)
+check light(mass(palm) < 250)

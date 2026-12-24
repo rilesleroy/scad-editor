@@ -231,6 +231,34 @@ animating    :: proc(c: ^Ctx) -> bool
 fields, `pads` empty and trace/via/zone `net` set by name lookup.
 It also appends each component to `Scene.parts` with `kind = .Component`.
 
+## Draw list
+
+Logical points, origin top left. Rects, clips and `Viewport.rect` are x, y, w, h. `clips[0]` is the whole window.
+`Draw_List.pointer` is the pointer position, off screen when there is none.
+
+| Kind | Fields |
+|---|---|
+| Rect | `color` fill. `border > 0`: `color2` is the border colour, drawn inside the rect. `border == 0` and `color2.a > 0`: vertical gradient from `color` to `color2`. `softness` is edge blur |
+| Ring | `rect` bounds, `border` thickness, `color` stroke, `uv.x` start and `uv.y` sweep in radians, clockwise from +x; sweep 0 is a full ring |
+| Segment | `rect` = ax, ay, bx, by. `border` width, round caps, gradient `color` to `color2`, both always set |
+| Bezier | `rect` = p0, p3. `uv` = p1, p2. Otherwise as Segment |
+| Glyph | `rect` quad, `uv` copied from `Glyph.uv`, `color` text colour |
+| Glass | `rect`, `radius`, `press` 0..1, `color` tint, `uv.x` opacity 0..1 scaling refraction, blur, rim and shadow together; prims sharing a non-zero `merge` fuse |
+
+`glow.a > 0` with `glow_radius > 0` draws an outer glow on any kind.
+Font metrics are in em. `ascent` and `descent` are positive. `Glyph.offset` runs from the pen on the baseline to the quad's
+top left, y down. `glyphs[r - first]` is rune `r`; a zero-advance entry is missing and falls back to `?`.
+
+## Input
+
+- `wheel` is in points; positive y scrolls towards the end of the content, as in browsers. SDL reports the opposite sign.
+- `pinch` is the relative magnification change this frame: 0 is none, 0.1 is ten percent larger.
+- `safe` is left, top, right, bottom insets in points.
+- `keys_pressed` includes operating system key repeats.
+- `touches` lists fingers currently down. The first finger also drives `mouse` and `Left`; when a second finger lands `Left` is
+  released, so a pinch never drags. `is_touch` stays true until a real mouse moves.
+- `mouse` is `{-1e6, -1e6}` when no pointer is present.
+
 ## Look
 
 - Background `#010101`, white text, `#565654` hairlines, `#B0B0A9` secondary text. `#DFF140` marks only the active or

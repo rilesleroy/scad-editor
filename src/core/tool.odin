@@ -36,6 +36,7 @@ Session :: struct {
 	scene:     ^Scene,
 	selection: [dynamic]Node_Id,
 	user:      rawptr,
+	history:   rawptr,
 }
 
 Tool :: struct {

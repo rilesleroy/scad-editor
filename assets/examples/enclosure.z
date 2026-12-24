@@ -1,0 +1,86 @@
+param inner_x(74, min=66, max=120, step=1, doc="inside length")
+param inner_y(48, min=44, max=90, step=1, doc="inside width")
+param depth(20, min=14, max=50, step=1, doc="inside depth")
+param wall(2.4, min=1.2, max=5, step=0.2, doc="wall thickness")
+param lift(34, min=0, max=60, step=1, doc="lid lift")
+
+let outer_x(inner_x + 2*wall)
+let outer_y(inner_y + 2*wall)
+let post_x(56)
+let post_y(32)
+let board_z(wall + 6.8)
+
+material case_dark(pla_black, rough=0.42)
+material lid_smoke(pc, color=[0.05, 0.055, 0.06], clear=0.35)
+
+def standoff {
+  param h(6)
+  subtract {
+    union(k=1.5) {
+      cylinder(r=3.2, h=h, at=[0, 0, h/2])
+      cylinder(r=5, h=1, at=[0, 0, 0.5])
+    }
+    cylinder(r=1.25, h=h, at=[0, 0, h/2 + 1.5])
+  }
+}
+
+part case(mat=case_dark) {
+  subtract(k=0.3) {
+    box([outer_x, outer_y, depth + wall], r=wall + 1, at=[0, 0, (depth + wall)/2])
+    box([inner_x, inner_y, depth*2], r=2, at=[0, 0, depth + wall])
+    box([outer_x + 10, outer_y + 10, 10], at=[0, 0, depth + wall + 4])
+    box([20, 9.6, 4], r=1.6, at=[-outer_x/2, 0, board_z + 2.4])
+    grid(n=[9, 1], step=[5, 0], at=[0, outer_y/2, depth/2 + 5]) {
+      box([2, 20, 10], r=0.9)
+    }
+  }
+  grid(n=[2, 2], step=[post_x, post_y], at=[0, 0, wall - 0.2]) {
+    use standoff(h=6.2)
+  }
+}
+
+part lid(mat=lid_smoke, at=[0, 0, depth + wall - 1 + lift]) {
+  subtract(k=0.3) {
+    union {
+      box([outer_x, outer_y, 3], r=1.2, at=[0, 0, 1.5])
+      subtract {
+        box([inner_x - 0.4, inner_y - 0.4, 4], r=1.5, at=[0, 0, -0.6])
+        box([inner_x - 4, inner_y - 4, 8], r=1, at=[0, 0, -2])
+      }
+    }
+    polar(n=3, r=6, at=[18, 0, 0]) {
+      extrude(h=12) {
+        slot([6, 1.8])
+      }
+    }
+    cylinder(r=1.6, h=12, at=[-24, 14, 0])
+  }
+}
+
+board controller([64, 40], r=3, at=[0, 0, board_z], mask=mask_green) {
+  comp J1(usbc, at=[-28.3, 0], rot=-90, type=conn)
+  comp U1(qfn32, value="RP2040", at=[4, 0], type=ic, power=0.3)
+  comp Y1(crystal_3225, value=12M, at=[4, -8], type=xtal)
+  comp U2(sot23, value="AP2112K", at=[-12, 8], rot=180, type=ic)
+  comp D1(led_0603, value="LIME", at=[-24, 14], type=led)
+  comp R1("0402", value=1k, at=[-20, 14], type=r)
+  comp J2(header_2x5, value="IO", at=[22, 0], rot=90, type=conn)
+  for i(0, 3) {
+    comp C("0402", value=100n, at=[-2 + 4*i, 6.5], rot=90, type=c)
+  }
+  net GND([J1.GND, U2.1, U1.33, C.2, C2.2, C3.2, C4.2, D1.1, J2.1])
+  net V5([J1.VBUS, U2.3], w=0.5)
+  net V33([U2.2, U1.1, C.1, C2.1, C3.1, C4.1, J2.2], w=0.4)
+  net STATUS([U1.5, R1.2])
+  net LED_A([R1.1, D1.2])
+  zone(GND, layer=bottom)
+  grid(n=[2, 2], step=[post_x, post_y]) {
+    hole(2.7)
+  }
+}
+
+joint close(prismatic, a=case, b=lid, axis=[0, 0, 1], at=[0, 0, depth + wall], min=0, max=60)
+joint seat(fixed, a=case, b=controller)
+
+check board_clear(gap(case, controller) > 0)
+check printable(size_x(case) < 200 && mass(case) < 60)

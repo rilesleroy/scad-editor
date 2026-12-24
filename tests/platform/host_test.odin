@@ -1,0 +1,198 @@
+package platform_tests
+
+import "core:bytes"
+import "core:fmt"
+import "core:math"
+import "core:net"
+import "core:os"
+import "core:strings"
+import "core:testing"
+import "core:thread"
+import "core:time"
+import "z:core"
+import "z:platform"
+
+@(test)
+script_plays_prompts_and_events :: proc(t: ^testing.T) {
+	script: platform.Script
+	defer delete(script.steps)
+	line, message := platform.script_parse(&script, "prompt make a box\n\nkey ctrl+shift+z\nclick 10 20\nwait 2\nsettle\n")
+	testing.expectf(t, message == "", "%d %s", line, message)
+	s := fresh()
+	defer platform.input_free(&s)
+	typed, entered, undone, clicked := false, false, false, false
+	frames := 0
+	for {
+		result, _ := platform.script_advance(&script, &s, frames < 14)
+		if result == .Done {
+			break
+		}
+		frames += 1
+		platform.input_begin_frame(&s)
+		typed |= s.input.text == "make a box"
+		entered |= .Enter in s.input.keys_pressed
+		undone |= .Z in s.input.keys_pressed && s.input.mods == {.Ctrl, .Shift}
+		clicked |= .Left in s.input.released && s.input.mouse == {10, 20}
+		platform.input_end_frame(&s)
+		testing.expect(t, frames < 100)
+	}
+	testing.expect(t, typed && entered && undone && clicked)
+	testing.expect_value(t, frames, 14)
+	testing.expect_value(t, s.input.keys_down, bit_set[core.Key_Code]{})
+}
+
+@(test)
+script_reports_the_bad_line :: proc(t: ^testing.T) {
+	for source in ([?]string{"wait 1\nfly 3", "wait 1\nclick 3", "wait 1\nkey hyper", "wait 1\nresize 0 0"}) {
+		script: platform.Script
+		defer delete(script.steps)
+		line, message := platform.script_parse(&script, source)
+		testing.expect_value(t, line, 2)
+		testing.expect(t, message != "")
+	}
+}
+
+@(test)
+wav_header_and_level :: proc(t: ^testing.T) {
+	samples: [1600]i16
+	wav := platform.wav_encode(samples[:], 16000)
+	defer delete(wav)
+	testing.expect_value(t, len(wav), 44 + 3200)
+	testing.expect_value(t, string(wav[:4]), "RIFF")
+	testing.expect_value(t, string(wav[8:16]), "WAVEfmt ")
+	testing.expect_value(t, string(wav[24:28]), "\x80\x3e\x00\x00")
+	testing.expect_value(t, string(wav[40:44]), "\x80\x0c\x00\x00")
+	testing.expect_value(t, platform.level_from_i16(samples[:]), 0)
+	for &s, i in samples {
+		s = i16(math.sin(f32(i) * 0.2) * 20000)
+	}
+	loud := platform.level_from_i16(samples[:])
+	for &s in samples {
+		s /= 100
+	}
+	quiet := platform.level_from_i16(samples[:])
+	testing.expect(t, loud > 0.9 && loud <= 1 && quiet > 0.1 && quiet < 0.5)
+}
+
+@(test)
+transcription_request_and_reply :: proc(t: ^testing.T) {
+	body := platform.transcribe_body(transmute([]u8)string("WAVDATA"))
+	defer delete(body)
+	testing.expect(t, bytes.contains(body, transmute([]u8)string("name=\"model_id\"")))
+	testing.expect(t, bytes.contains(body, transmute([]u8)string("\r\n\r\nWAVDATA\r\n--")))
+	testing.expect(t, bytes.has_suffix(body, transmute([]u8)string("--\r\n")))
+	reply := `{"language_code":"en","text":" make a \"bracket\" ","words":[]}`
+	text, error := platform.transcribe_result({status = 200, body = transmute([]u8)reply, done = true})
+	defer delete(text)
+	testing.expect_value(t, text, `make a "bracket"`)
+	testing.expect_value(t, error, "")
+	_, refused := platform.transcribe_result({status = 401, done = true})
+	defer delete(refused)
+	testing.expect(t, refused != "")
+}
+
+@(test)
+secrets_survive_and_are_private :: proc(t: ^testing.T) {
+	when ODIN_OS == .Linux {
+		folder, _ := os.make_directory_temp("", "zcad-test-*", context.temp_allocator)
+		os.set_env("XDG_CONFIG_HOME", folder)
+		defer os.remove_all(folder)
+	}
+	first := fmt.tprintf("test-one-%d", os.get_pid())
+	second := fmt.tprintf("test-two-%d", os.get_pid())
+	defer platform.secrets_forget()
+	platform.secret_set(first, "key with spaces\nand lines")
+	platform.secret_set(second, "other")
+	platform.secret_set(second, "changed")
+	platform.secrets_forget()
+	testing.expect_value(t, platform.secret_get(first), "key with spaces\nand lines")
+	testing.expect_value(t, platform.secret_get(second), "changed")
+	when ODIN_OS == .Linux {
+		path := strings.concatenate({folder, "/zcad/secrets"}, context.temp_allocator)
+		info, err := os.stat(path, context.temp_allocator)
+		testing.expect(t, err == nil)
+		testing.expect_value(t, info.mode, os.Permissions{.Read_User, .Write_User})
+	}
+	platform.secret_set(first, "")
+	platform.secret_set(second, "")
+	platform.secrets_forget()
+	testing.expect_value(t, platform.secret_get(first), "")
+	testing.expect_value(t, platform.secret_get(second), "")
+}
+
+Server :: struct {
+	socket: net.TCP_Socket,
+	seen:   [4096]u8,
+	length: int,
+}
+
+serve_once :: proc(data: rawptr) {
+	server := (^Server)(data)
+	client, _, err := net.accept_tcp(server.socket)
+	if err != nil {
+		return
+	}
+	defer net.close(client)
+	for !strings.has_suffix(string(server.seen[:server.length]), "ping") {
+		n, receive_err := net.recv_tcp(client, server.seen[server.length:])
+		if receive_err != nil || n == 0 {
+			break
+		}
+		server.length += n
+	}
+	reply := "HTTP/1.1 201 Created\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong"
+	net.send_tcp(client, transmute([]u8)reply)
+}
+
+wait_for :: proc(id: u32) -> core.Http_Response {
+	for _ in 0 ..< 1000 {
+		response, ok := platform.http_poll(id)
+		if !ok || response.done {
+			return response
+		}
+		time.sleep(10 * time.Millisecond)
+	}
+	return {error = "timed out"}
+}
+
+@(test)
+http_round_trip :: proc(t: ^testing.T) {
+	server: Server
+	socket, err := net.listen_tcp({net.IP4_Loopback, 0})
+	testing.expect(t, err == nil)
+	server.socket = socket
+	defer net.close(socket)
+	endpoint, _ := net.bound_endpoint(socket)
+	worker := thread.create_and_start_with_data(&server, serve_once)
+	defer thread.destroy(worker)
+	id := platform.http_start(
+		{
+			method = "POST",
+			url = fmt.tprintf("http://127.0.0.1:%d/v1/echo?q=1", endpoint.port),
+			headers = {{"X-Test", "yes"}, {"Content-Type", "text/plain"}},
+			body = transmute([]u8)string("ping"),
+		},
+	)
+	response := wait_for(id)
+	testing.expect_value(t, response.error, "")
+	testing.expect_value(t, response.status, 201)
+	testing.expect_value(t, string(response.body), "pong")
+	seen := string(server.seen[:server.length])
+	testing.expect(t, strings.has_prefix(seen, "POST /v1/echo?q=1 HTTP/1.1\r\n"), seen)
+	testing.expect(t, strings.contains(seen, "X-Test: yes\r\n"), seen)
+	_, again := platform.http_poll(id)
+	testing.expect(t, !again, "a finished response is delivered once")
+
+	refused := wait_for(platform.http_start({url = "http://example.com/"}))
+	testing.expect(t, refused.error != "", "plain http leaves this machine only as an error")
+	platform.http_release_delivered()
+}
+
+@(test)
+plain_http_is_only_for_this_machine :: proc(t: ^testing.T) {
+	testing.expect(t, platform.http_is_local("http://localhost:8080/x"))
+	testing.expect(t, platform.http_is_local("http://127.0.0.1"))
+	testing.expect(t, !platform.http_is_local("http://localhost.evil.com/"))
+	testing.expect(t, !platform.http_is_local("http://localhost:1@evil.com/"))
+	testing.expect(t, !platform.http_is_local("https://localhost/"))
+}

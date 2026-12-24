@@ -1,0 +1,455 @@
+"use strict";
+
+(() => {
+	const canvas = document.getElementById("canvas");
+	const typing = document.getElementById("typing");
+	const safe = document.getElementById("safe");
+	const memory = new window.odin.WasmMemoryInterface();
+	const encoder = new TextEncoder();
+	let wasm = null;
+	let scheduled = false;
+	let idle = 0;
+	let stopped = false;
+
+	const say = (text) => {
+		const box = document.getElementById("message");
+		box.firstElementChild.textContent = text;
+		box.hidden = false;
+	};
+
+	const stop = (error) => {
+		stopped = true;
+		console.error(error);
+		say("ZCAD stopped because of an error. Reload the page to continue.");
+	};
+
+	const call = (name, ...values) => {
+		if (!wasm || stopped) {
+			return undefined;
+		}
+		try {
+			return wasm[name](...values);
+		} catch (error) {
+			stop(error);
+			return undefined;
+		}
+	};
+
+	const send = (data) => {
+		const bytes = typeof data === "string" ? encoder.encode(data) : data;
+		const pointer = call("zcad_alloc", bytes.length);
+		if (pointer) {
+			new Uint8Array(memory.memory.buffer, pointer, bytes.length).set(bytes);
+		}
+		return [pointer, bytes.length];
+	};
+
+	const copyOut = (pointer, length) => new Uint8Array(memory.memory.buffer, pointer, length).slice();
+
+	const wake = () => {
+		if (!scheduled && wasm && !stopped) {
+			scheduled = true;
+			requestAnimationFrame(frame);
+		}
+	};
+
+	const frame = () => {
+		scheduled = false;
+		clearTimeout(idle);
+		measure();
+		if (call("zcad_frame")) {
+			wake();
+		} else if (!stopped) {
+			idle = setTimeout(check, 250);
+		}
+	};
+
+	const check = () => {
+		if (call("zcad_wants")) {
+			wake();
+		} else if (!stopped) {
+			idle = setTimeout(check, 250);
+		}
+	};
+
+	let measured = "";
+	const measure = () => {
+		const scale = window.devicePixelRatio || 1;
+		const width = Math.max(1, Math.round(canvas.clientWidth * scale));
+		const height = Math.max(1, Math.round(canvas.clientHeight * scale));
+		const style = getComputedStyle(safe);
+		const view = window.visualViewport;
+		const keyboard = view && view.scale === 1 ? Math.max(0, canvas.clientHeight - view.height - view.offsetTop) : 0;
+		const insets = [
+			parseFloat(style.paddingLeft),
+			parseFloat(style.paddingTop),
+			parseFloat(style.paddingRight),
+			Math.max(parseFloat(style.paddingBottom), keyboard),
+		];
+		const next = [width, height, scale, ...insets].join();
+		if (next === measured) {
+			return;
+		}
+		measured = next;
+		canvas.width = width;
+		canvas.height = height;
+		call("zcad_resize", width, height, scale, ...insets);
+	};
+
+	let recognition = null;
+	let meter = null;
+	const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+	const SPEECH_IDLE = 1;
+	const SPEECH_LISTENING = 2;
+	const SPEECH_FAILED = 3;
+
+	const speechReport = (state, text) => {
+		call("zcad_speech", state, ...send(text));
+		wake();
+	};
+
+	const meterStart = async (owner) => {
+		try {
+			const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+			if (recognition !== owner) {
+				stream.getTracks().forEach((track) => track.stop());
+				return;
+			}
+			const audio = new AudioContext();
+			const analyser = audio.createAnalyser();
+			analyser.fftSize = 1024;
+			audio.createMediaStreamSource(stream).connect(analyser);
+			const samples = new Float32Array(analyser.fftSize);
+			const timer = setInterval(() => {
+				analyser.getFloatTimeDomainData(samples);
+				const power = samples.reduce((sum, value) => sum + value * value, 0) / samples.length;
+				const level = power > 0 ? Math.min(1, Math.max(0, (10 * Math.log10(power) + 60) / 50)) : 0;
+				call("zcad_speech_level", level);
+				wake();
+			}, 33);
+			meter = () => {
+				clearInterval(timer);
+				stream.getTracks().forEach((track) => track.stop());
+				audio.close();
+			};
+		} catch {
+			meter = null;
+		}
+	};
+
+	const speechStart = () => {
+		const session = new Recognition();
+		let words = "";
+		let failure = "";
+		session.lang = navigator.language;
+		session.continuous = true;
+		session.interimResults = true;
+		session.onstart = () => meterStart(session);
+		session.onresult = (event) => {
+			words = Array.from(event.results, (result) => result[0].transcript).join("").trim();
+			speechReport(SPEECH_LISTENING, words);
+		};
+		session.onerror = (event) => {
+			if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+				failure = "The microphone is not allowed";
+			} else if (event.error !== "aborted" && event.error !== "no-speech") {
+				failure = "Speech recognition failed: " + event.error;
+			}
+		};
+		session.onend = () => {
+			recognition = null;
+			if (meter) {
+				meter();
+				meter = null;
+			}
+			speechReport(failure ? SPEECH_FAILED : SPEECH_IDLE, failure || words);
+		};
+		recognition = session;
+		try {
+			session.start();
+		} catch (error) {
+			failure = String(error);
+			session.onend();
+		}
+	};
+
+	const request = async (id, method, url, headers, body) => {
+		let status = 0;
+		let bytes = new Uint8Array(0);
+		let failure = "";
+		try {
+			const response = await fetch(url, {
+				method,
+				headers,
+				body: body.length ? body : undefined,
+				credentials: "omit",
+				referrerPolicy: "no-referrer",
+			});
+			status = response.status;
+			bytes = new Uint8Array(await response.arrayBuffer());
+		} catch (error) {
+			failure = String(error.message || error);
+		}
+		call("zcad_http_done", id, status, ...send(bytes), ...send(failure));
+		wake();
+	};
+
+	const drop = async (file) => {
+		if (file) {
+			const bytes = new Uint8Array(await file.arrayBuffer());
+			call("zcad_drop", ...send(file.name), ...send(bytes));
+			wake();
+		}
+	};
+
+	const stored = "zcad.secret.";
+	const page = {
+		page_now: () => performance.now() / 1000,
+		page_wake: wake,
+		page_fail: (pointer, length) => {
+			stopped = true;
+			say("ZCAD could not use the graphics device. " + memory.loadString(pointer, length));
+		},
+		page_http: (id, method, methodLength, url, urlLength, headers, headersLength, body, bodyLength) => {
+			const parts = memory.loadString(headers, headersLength).split("\n");
+			const pairs = [];
+			for (let i = 0; i + 1 < parts.length; i += 2) {
+				pairs.push([parts[i], parts[i + 1]]);
+			}
+			request(id, memory.loadString(method, methodLength), memory.loadString(url, urlLength), pairs, copyOut(body, bodyLength));
+		},
+		page_secret_load: (name, length, out) => {
+			let value = "";
+			try {
+				value = localStorage.getItem(stored + memory.loadString(name, length)) || "";
+			} catch {
+				value = "";
+			}
+			const [pointer, size] = send(value);
+			memory.storeU32(out, pointer);
+			memory.storeU32(out + 4, size);
+		},
+		page_secret_store: (name, nameLength, value, valueLength) => {
+			const key = stored + memory.loadString(name, nameLength);
+			try {
+				if (valueLength) {
+					localStorage.setItem(key, memory.loadString(value, valueLength));
+				} else {
+					localStorage.removeItem(key);
+				}
+			} catch (error) {
+				console.warn("Storage is not available", error);
+			}
+		},
+		page_save: (name, nameLength, data, length) => {
+			const link = document.createElement("a");
+			link.download = memory.loadString(name, nameLength);
+			link.href = URL.createObjectURL(new Blob([copyOut(data, length)]));
+			link.click();
+			setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+		},
+		page_open: () => {
+			const input = document.createElement("input");
+			input.type = "file";
+			input.onchange = () => drop(input.files[0]);
+			input.click();
+		},
+		page_copy: (text, length) => {
+			navigator.clipboard?.writeText(memory.loadString(text, length)).catch((error) => console.warn("Copy failed", error));
+		},
+		page_text_input: (on, x, y, width, height) => {
+			if (on) {
+				typing.style.transform = `translate(${x}px, ${y}px)`;
+				if (document.activeElement !== typing) {
+					typing.focus({ preventScroll: true });
+				}
+			} else if (document.activeElement === typing) {
+				typing.blur();
+			}
+		},
+		page_speech_supported: () => Boolean(Recognition),
+		page_speech_start: speechStart,
+		page_speech_stop: () => recognition?.stop(),
+	};
+
+	const touchDown = 0;
+	const touchMove = 1;
+	const touchUp = 2;
+	const touchCancel = 3;
+
+	const listen = (target, names, handler) => {
+		for (const name of names.split(" ")) {
+			target.addEventListener(name, handler, { passive: false });
+		}
+	};
+
+	const touches = { pointerdown: touchDown, pointermove: touchMove, pointerup: touchUp, pointercancel: touchCancel };
+	const onPointer = (event) => {
+		event.preventDefault();
+		if (event.type === "pointerdown") {
+			canvas.setPointerCapture(event.pointerId);
+		}
+		if (event.pointerType === "touch") {
+			call("zcad_touch", event.pointerId, event.clientX, event.clientY, touches[event.type]);
+		} else {
+			call("zcad_mouse", event.clientX, event.clientY, event.type === "pointercancel" ? 0 : event.buttons);
+		}
+		if (event.type === "pointerup" && event.pointerType === "touch") {
+			measure();
+			call("zcad_frame");
+		}
+		wake();
+	};
+
+	let pasteKey = null;
+	const onKey = (event) => {
+		const composing = event.isComposing || event.keyCode === 229;
+		if (composing) {
+			return;
+		}
+		const command = event.ctrlKey || event.metaKey;
+		const name = event.key === " " ? "Space" : event.key;
+		const deliver = () => {
+			call("zcad_key", ...send(name), event.type === "keydown", event.shiftKey, event.ctrlKey, event.altKey, event.metaKey);
+			wake();
+		};
+		if (event.type === "keydown" && command && name.toLowerCase() === "v") {
+			pasteKey = deliver;
+			return;
+		}
+		deliver();
+		const printable = name.length === 1 || name === "Space";
+		if (event.type === "keydown" && ((command && "sofgkpzy".includes(name.toLowerCase())) || (!printable && !/^F\d+$/.test(name)))) {
+			event.preventDefault();
+		}
+	};
+
+	const type = (text) => {
+		if (text) {
+			call("zcad_text", ...send(text));
+			wake();
+		}
+	};
+
+	const press = (name) => {
+		for (const down of [true, false]) {
+			call("zcad_key", ...send(name), down, false, false, false, false);
+		}
+		wake();
+	};
+
+	const onEdit = (event) => {
+		if (event.isComposing || event.inputType === "insertCompositionText") {
+			return;
+		}
+		event.preventDefault();
+		if (event.inputType === "insertLineBreak" || event.inputType === "insertParagraph") {
+			press("Enter");
+		} else if (event.inputType === "deleteContentBackward") {
+			press("Backspace");
+		} else if (event.inputType.startsWith("insert") && event.inputType !== "insertFromPaste") {
+			type(event.data);
+		}
+	};
+
+	const resetTyping = () => {
+		typing.value = "  ";
+		typing.setSelectionRange(2, 2);
+	};
+
+	const bind = () => {
+		listen(canvas, "pointerdown pointermove pointerup pointercancel", onPointer);
+		listen(canvas, "mousedown contextmenu selectstart", (event) => event.preventDefault());
+		listen(canvas, "pointerleave", (event) => {
+			if (event.pointerType !== "touch") {
+				call("zcad_mouse_leave");
+				wake();
+			}
+		});
+		listen(canvas, "wheel", (event) => {
+			event.preventDefault();
+			call("zcad_wheel", event.deltaX, event.deltaY, event.deltaMode, event.ctrlKey);
+			wake();
+		});
+		let magnified = 1;
+		listen(window, "gesturestart gesturechange", (event) => {
+			event.preventDefault();
+			if (event.type === "gesturechange") {
+				call("zcad_pinch", event.scale / magnified);
+				wake();
+			}
+			magnified = event.scale;
+		});
+		listen(window, "keydown keyup", onKey);
+		listen(window, "paste", (event) => {
+			event.preventDefault();
+			call("zcad_clipboard", ...send(event.clipboardData.getData("text/plain")));
+			if (pasteKey) {
+				pasteKey();
+				pasteKey = null;
+			}
+			wake();
+		});
+		listen(typing, "beforeinput", onEdit);
+		listen(typing, "compositionend", (event) => {
+			type(event.data);
+			resetTyping();
+		});
+		listen(typing, "focus", resetTyping);
+		listen(window, "blur", () => {
+			call("zcad_blur");
+			wake();
+		});
+		listen(window, "dragover", (event) => event.preventDefault());
+		listen(window, "drop", (event) => {
+			event.preventDefault();
+			for (const file of event.dataTransfer.files) {
+				drop(file);
+			}
+		});
+		listen(window, "resize", wake);
+		if (window.visualViewport) {
+			listen(window.visualViewport, "resize scroll", wake);
+		}
+		new ResizeObserver(wake).observe(canvas);
+	};
+
+	const compile = async (imports) => {
+		const response = await fetch("zcad.wasm");
+		if (!response.ok) {
+			throw new Error(`zcad.wasm returned ${response.status}`);
+		}
+		if ((response.headers.get("Content-Type") || "").startsWith("application/wasm")) {
+			return WebAssembly.instantiateStreaming(response, imports);
+		}
+		return WebAssembly.instantiate(await response.arrayBuffer(), imports);
+	};
+
+	const start = async () => {
+		if (!navigator.gpu) {
+			say("ZCAD needs WebGPU. Open this page in a current version of Chrome, Edge, Safari or Firefox.");
+			return;
+		}
+		memory.setIntSize(4);
+		const gpu = new window.odin.WebGPUInterface(memory);
+		const imports = {
+			...window.odin.setupDefaultImports(memory),
+			wgpu: gpu.getInterface(),
+			zcad: page,
+		};
+		const [adapter, module] = await Promise.all([navigator.gpu.requestAdapter(), compile(imports)]);
+		if (!adapter) {
+			say("ZCAD needs WebGPU, and this browser found no graphics device it can use. Turn on hardware acceleration, or try another browser.");
+			return;
+		}
+		wasm = module.instance.exports;
+		memory.setExports(wasm);
+		memory.setMemory(wasm.memory);
+		window.zcad = wasm;
+		measure();
+		call("_start");
+		bind();
+	};
+
+	start().catch(stop);
+})();

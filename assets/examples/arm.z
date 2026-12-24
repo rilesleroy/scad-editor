@@ -1,0 +1,119 @@
+param upper_l(140, min=80, max=220, step=1, doc="upper arm length")
+param fore_l(120, min=60, max=200, step=1, doc="forearm length")
+param base_yaw(25, min=-170, max=170, step=1, doc="base yaw")
+param shoulder_pitch(28, min=-90, max=110, step=1, doc="shoulder pitch")
+param elbow_pitch(72, min=-140, max=140, step=1, doc="elbow pitch")
+param wrist_pitch(48, min=-110, max=110, step=1, doc="wrist pitch")
+param tool_roll(0, min=-180, max=180, step=1, doc="tool roll")
+
+let shoulder_z(92)
+let elbow_z(shoulder_z + upper_l)
+let wrist_z(elbow_z + fore_l)
+
+material shell_white(pla_white, rough=0.32)
+material accent(pla_white, color=[0.72, 0.86, 0.04], rough=0.35)
+
+def servo_drum {
+  param r(24)
+  param w(44)
+  group(rot=[90, 0, 0]) {
+    cylinder(r=r, h=w, k=4)
+    mirror([0, 0, 1]) {
+      subtract {
+        cylinder(r=r - 5, h=4, k=1.2, at=[0, 0, w/2], mat=alu_black)
+        polar(n=6, r=r - 11) {
+          cylinder(r=1.8, h=8, at=[0, 0, w/2 + 2], mat=steel)
+        }
+      }
+    }
+  }
+}
+
+def link {
+  param length(120)
+  param r1(19)
+  param r2(15)
+  subtract(k=1.5) {
+    union(k=9) {
+      cone(r1=r1, r2=r2, h=length - 34, at=[0, 0, length/2])
+      children
+    }
+    mirror([1, 0, 0]) {
+      box([14, 11, length - 76], r=5, at=[r1 + 2, 0, length/2], mat=alu_black)
+    }
+  }
+}
+
+part base(mat=alu_black) {
+  subtract(k=0.6) {
+    union(k=6) {
+      cylinder(r=58, h=12, k=3, at=[0, 0, 6])
+      cylinder(r=42, h=34, k=3, at=[0, 0, 23])
+    }
+    polar(n=6, r=50) {
+      cylinder(r=2.8, h=40)
+      cylinder(r=5, h=10, at=[0, 0, 13])
+    }
+    box([30, 14, 12], r=2, at=[-50, 0, 26])
+  }
+  torus(r1=41.5, r2=1.2, at=[0, 0, 33], mat=accent)
+}
+
+part turret(mat=shell_white) {
+  union(k=8) {
+    cylinder(r=39, h=14, k=4, at=[0, 0, 48.5])
+    mirror([0, 1, 0]) {
+      box([44, 13, 46], r=5, at=[0, 31.5, 74])
+      cylinder(r=23, h=13, k=4, rot=[90, 0, 0], at=[0, 31.5, shoulder_z])
+    }
+  }
+}
+
+part upper_arm(mat=shell_white, at=[0, 0, shoulder_z]) {
+  use link(length=upper_l) {
+    use servo_drum(r=23, w=46)
+    use servo_drum(r=20, w=30, at=[0, 0, upper_l])
+  }
+}
+
+part forearm(mat=shell_white, at=[0, 0, elbow_z]) {
+  union(k=5) {
+    mirror([0, 1, 0]) {
+      box([24, 8, 40], r=3.5, at=[0, 20.5, 12])
+      cylinder(r=17, h=8, k=3, rot=[90, 0, 0], at=[0, 20.5, 0])
+    }
+    box([26, 49, 12], r=5, at=[0, 0, 30])
+    use link(length=fore_l, r1=15, r2=12) {
+      box([20, 20, 20], r=5, at=[0, 0, 30])
+      use servo_drum(r=15, w=26, at=[0, 0, fore_l])
+    }
+  }
+}
+
+part wrist(mat=alu_black, at=[0, 0, wrist_z]) {
+  union(k=3) {
+    mirror([0, 1, 0]) {
+      cylinder(r=12, h=6, k=2, rot=[90, 0, 0], at=[0, 17.5, 0])
+      box([18, 6, 26], r=2.5, at=[0, 17.5, 11])
+    }
+    cylinder(r=20, h=9, k=2.5, at=[0, 0, 25])
+  }
+}
+
+part tool(mat=alu_6061, at=[0, 0, wrist_z + 30]) {
+  cylinder(r=16, h=6, k=1, at=[0, 0, 3.4])
+  subtract(k=0.4) {
+    cone(r1=11, r2=5, h=26, at=[0, 0, 19])
+    cylinder(r=2.4, h=60, at=[0, 0, 20])
+  }
+  torus(r1=16, r2=0.9, at=[0, 0, 3.4], mat=accent)
+}
+
+joint yaw(revolute, a=base, b=turret, axis=[0, 0, 1], at=[0, 0, 40], min=-170, max=170, value=base_yaw)
+joint shoulder(revolute, a=turret, b=upper_arm, axis=[0, 1, 0], at=[0, 0, shoulder_z], min=-90, max=110, value=shoulder_pitch)
+joint elbow(revolute, a=upper_arm, b=forearm, axis=[0, 1, 0], at=[0, 0, elbow_z], min=-140, max=140, value=elbow_pitch)
+joint wrist_bend(revolute, a=forearm, b=wrist, axis=[0, 1, 0], at=[0, 0, wrist_z], min=-110, max=110, value=wrist_pitch)
+joint roll(continuous, a=wrist, b=tool, axis=[0, 0, 1], at=[0, 0, wrist_z + 30], value=tool_roll)
+
+check base_fits(size_x(base) <= 120)
+check payload(mass(tool) < 60)

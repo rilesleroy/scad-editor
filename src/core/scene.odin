@@ -229,6 +229,7 @@ Board_Out :: struct {
 	holes:     [dynamic]Hole_Out,
 	sources:   [dynamic]Source_Out,
 	probes:    [dynamic]Probe_Out,
+	mask_copper: Material_Id,
 }
 
 Scene :: struct {

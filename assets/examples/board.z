@@ -1,0 +1,76 @@
+board blinky([36, 24], r=2.5, thick=1.6, layers=2, clearance=0.15, mask=mask_black) {
+  comp J1(usbc, value="USB-C", at=[-14.3, 0], rot=-90, type=conn)
+  comp U2(sot23, value="MCP1700-3302", at=[-4.5, 6], rot=180, type=ic)
+  comp U1(soic8, value="ATTINY85", at=[3, 0], type=ic, power=0.05)
+  comp J2(header4, value="I2C", at=[15.8, 0], rot=-90, type=conn)
+  comp J3(header2, value="ADC", at=[-2.75, 0], rot=-90, type=conn)
+  comp SW1(tactile, value="RESET", at=[-2, -7.5], type=sw)
+  comp C1("0603", value=10u, at=[-8, 7.6], rot=90, type=c)
+  comp C2("0603", value=1u, at=[-1, 7.6], rot=90, type=c)
+  comp C3("0402", value=100n, at=[8.2, 1.905], type=c)
+  comp R1("0402", value=5.1k, at=[-6, 1.25], type=r)
+  comp R2("0402", value=5.1k, at=[-6, -1.75], type=r)
+  comp R3("0402", value=10k, at=[0.525, 4.6], rot=90, type=r)
+  comp R4("0402", value=330, at=[10, -6.5], type=r)
+  comp D1(led_0603, value="LIME", at=[13, -6.5], rot=180, type=led)
+
+  net GND([J1.GND, J1.SHIELD, U2.1, C1.2, C2.2, C3.2, R1.2, R2.2, U1.4, J2.1, D1.1, SW1.2])
+  net V5([J1.VBUS, C1.1, U2.3], w=0.4)
+  net V33([U2.2, C2.1, C3.1, R3.2, U1.8, J2.2], w=0.4)
+  net CC1([J1.CC1, R1.1])
+  net CC2([J1.CC2, R2.1])
+  net RST([U1.1, R3.1, SW1.1])
+  net SCL([U1.7, J2.3])
+  net SDA([U1.5, J2.4])
+  net LED([U1.6, R4.1])
+  net LED_A([R4.2, D1.2])
+  net A3([U1.2, J3.1])
+  net A2([U1.3, J3.2])
+
+  trace(V5, [[-10.255, 2.45], [-8.4, 2.45], [-8, 2.85], [-8, 6.775]], w=0.4)
+  trace(V5, [[-8, 6], [-5.4375, 6]], w=0.4)
+  trace(V5, [[-10.255, -2.45], [-8.4, -2.45]], w=0.4)
+  via(V5, at=[-8.4, 2.45])
+  via(V5, at=[-8.4, -2.45])
+  trace(V5, [[-8.4, 2.45], [-8.4, -2.45]], w=0.4, layer=bottom)
+  trace(CC1, [[-10.255, 1.25], [-6.51, 1.25]], w=0.2)
+  trace(CC2, [[-10.255, -1.75], [-6.51, -1.75]], w=0.2)
+
+  trace(V33, [[-3.5625, 6.95], [4.4, 6.95], [5.475, 5.875], [5.475, 1.905], [7.69, 1.905]], w=0.4)
+  trace(V33, [[0.525, 5.11], [0.525, 6.95]], w=0.3)
+  trace(V33, [[5.475, 3.6], [12.6, 3.6], [14.93, 1.27], [15.8, 1.27]], w=0.4)
+
+  trace(RST, [[0.525, 1.905], [0.525, 4.09]], w=0.2)
+  via(RST, at=[0.525, 3.05])
+  trace(RST, [[0.525, 3.05], [0.525, -4.4], [-0.325, -5.25]], w=0.2, layer=bottom)
+  via(RST, at=[-0.325, -5.25])
+  trace(RST, [[-5.975, -5.25], [1.975, -5.25]], w=0.2)
+
+  trace(SCL, [[5.475, 0.635], [10, 0.635], [11.905, -1.27], [15.8, -1.27]], w=0.2)
+  trace(SDA, [[5.475, -1.905], [9, -1.905], [10.905, -3.81], [15.8, -3.81]], w=0.2)
+  trace(LED, [[5.475, -0.635], [8, -0.635]], w=0.2)
+  via(LED, at=[8, -0.635])
+  trace(LED, [[8, -0.635], [8, -6.5]], w=0.2, layer=bottom)
+  via(LED, at=[8, -6.5])
+  trace(LED, [[8, -6.5], [9.49, -6.5]], w=0.2)
+  trace(LED_A, [[10.51, -6.5], [12.2125, -6.5]], w=0.2)
+  trace(A3, [[-2.75, 1.27], [-1, 1.27], [-0.365, 0.635], [0.525, 0.635]], w=0.2)
+  trace(A2, [[-2.75, -1.27], [-1, -1.27], [-0.365, -0.635], [0.525, -0.635]], w=0.2)
+
+  grid(n=[2, 2], step=[24, 17]) {
+    via(GND)
+  }
+  via(GND, at=[3, 0])
+  via(GND, at=[-5, -4])
+  zone(GND, layer=top)
+  zone(GND, layer=bottom)
+  grid(n=[2, 2], step=[31.4, 19.4]) {
+    hole(2.2)
+  }
+
+  source supply(V5, GND, volts=5)
+  probe led_node(LED_A)
+}
+
+check routed(drc_errors(blinky) == 0)
+check compact(size_x(blinky) <= 40)
