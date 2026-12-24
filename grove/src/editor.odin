@@ -513,7 +513,7 @@ side_panel :: proc(r: Rect) {
 		x := rr.x + 6
 		if len(n.kids) + len(n.notes) > 0 { draw_text("▾" if row.open else "▸", {x, y + 4}, FAINT, SMALL) }
 		x += 13
-		x += draw_text(fmt.tprintf("%v", n.kind), {x, y + 5}, YELLOW if n.kind == .Hole else DIM, SMALL) + 7
+		x += draw_text(fmt.tprintf("%v", n.kind), {x, y + 5}, YELLOW if n.kind == .Hole else TEXT if row.id == ed.sel else DIM, SMALL) + 7
 		if l := label_of(db, row.id); l != "" { draw_text(fit(l, rr.x + rr.width - x - 4, SMALL), {x, y + 5}, TEXT, SMALL) }
 		if clicked { select(row.id) }
 	}
@@ -974,11 +974,11 @@ bottom_panel :: proc(r: Rect) {
 			if at == db.cursor - 1 { box(row, BLUE) }
 			cell(row)
 			a := f32(1) if at < db.cursor else 0.4
-			draw_text(fmt.tprintf("r%d", h.seq), {row.x + 10, y + 5}, fade(FAINT, a), SMALL)
-			ax := draw_text(fit(h.author, 140, SMALL), {row.x + 58, y + 5}, fade(YELLOW if h.author == ME else AGENT, a), SMALL)
+			draw_text(fmt.tprintf("r%d", h.seq), {row.x + 10, y + 5}, TEXT if at == db.cursor - 1 else fade(DIM, a), SMALL)
+			ax := draw_text(fit(h.author, 140, SMALL), {row.x + 58, y + 5}, TEXT if at == db.cursor - 1 else fade(YELLOW if h.author == ME else AGENT, a), SMALL)
 			draw_text(fit(h.label, row.width - 270 - ax, SMALL), {row.x + 72 + ax, y + 5}, fade(TEXT, a), SMALL)
 			s := fmt.tprintf("%d node%s  %s", len(h.changes), "" if len(h.changes) == 1 else "s", ago(h.time)) if at < db.cursor else "undone"
-			draw_text(s, {row.x + row.width - 10 - text_width(s, SMALL), y + 5}, fade(FAINT, a), SMALL)
+			draw_text(s, {row.x + row.width - 10 - text_width(s, SMALL), y + 5}, TEXT if at == db.cursor - 1 else fade(DIM, a), SMALL)
 			if clicked { for c in h.changes { if alive(db, c.id) && get(db, c.id).kind != .Module { select(c.id); break } } }
 		}
 	case .Console:

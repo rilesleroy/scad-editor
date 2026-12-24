@@ -50,7 +50,9 @@ run_cli :: proc(args: []string) -> int {
 		data, e := os.read_entire_file(os.stdin, context.allocator)
 		if e != nil { fmt.eprintln("cannot read stdin:", e); return 1 }
 		src := string(data)
-		db, _, err := transact(path, os.get_env("USER", context.temp_allocator), "define", 0, &src, proc(db: ^DB, data: rawptr) -> string { _, e := define(db, (cast(^string)data)^); return e })
+		author := os.get_env("USER", context.temp_allocator)
+		if author == "" { author = "cli" }
+		db, _, err := transact(path, author, "define", 0, &src, proc(db: ^DB, data: rawptr) -> string { _, e := define(db, (cast(^string)data)^); return e })
 		defer db_destroy(db)
 		if err != "" { fmt.eprintln(err); return 1 }
 		return 0
