@@ -205,6 +205,9 @@ resolve_joints :: proc(e: ^Eval) {
 		}
 		move := xform_mat4({poses[i].rot, poses[i].pos, 1, true})
 		p.xform = move * p.xform
+		if p.board >= 0 {
+			s.boards[p.board].xform = p.xform
+		}
 	}
 }
 

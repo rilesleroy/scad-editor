@@ -134,11 +134,6 @@ rebuild :: proc(s: ^core.Session) {
 	st := state_of(s)
 	next := lang.evaluate(&s.doc, st.allocator)
 	if next != nil {
-		for p in next.parts {
-			if p.board >= 0 && p.board < len(next.boards) {
-				next.boards[p.board].xform = p.xform
-			}
-		}
 		ecad.resolve(next)
 	}
 	if s.scene != nil && s.scene != st.held {

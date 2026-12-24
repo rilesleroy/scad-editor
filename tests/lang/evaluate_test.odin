@@ -393,6 +393,31 @@ joint stay(fixed, a=lid, b=b)
 }
 
 @(test)
+joints_carry_boards :: proc(t: ^testing.T) {
+	s := clean(t, `
+part base { box(10) }
+part arm(at=[0, 0, 20]) { box([40, 10, 4]) }
+board fixed_one([10, 10], at=[-50, 0, 0]) { comp R1("0402", at=[1, 0]) }
+board moving([20, 10], at=[30, 0, 25]) { comp R2("0402", at=[5, 0]) }
+joint turn(revolute, a=base, b=arm, at=[0, 0, 20], axis=[0, 0, 1], value=90)
+joint lift(prismatic, a=arm, b=moving, axis=[0, 0, 1], value=7)
+`)
+	defer lang.scene_free(s)
+	testing.expect_value(t, len(s.boards), 2)
+	for p in s.parts {
+		if p.board >= 0 {
+			testing.expect_value(t, s.boards[p.board].xform, p.xform)
+		}
+	}
+	still := s.boards[0].xform * core.Vec4{1, 0, 0, 1}
+	near(t, still.x, -49)
+	at := s.boards[1].xform * core.Vec4{5, 0, 0, 1}
+	near(t, at.x, 0)
+	near(t, at.y, 35)
+	near(t, at.z, 32)
+}
+
+@(test)
 board_with_custom_outline :: proc(t: ^testing.T) {
 	s := clean(t, "board ring(60) { subtract { circle(20) circle(8) } comp R1(\"0402\", at=[14, 0]) }")
 	defer lang.scene_free(s)

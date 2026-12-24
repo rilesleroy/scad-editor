@@ -817,6 +817,36 @@ exports_produce_files :: proc(t: ^T) {
 	testing.expect(t, total > 0 && strings.contains(r.message, "/out/model.z"))
 }
 
+EXAMPLES := #load_directory("../../assets/examples")
+
+@(test)
+examples_pass_their_checks :: proc(t: ^T) {
+	testing.expect(t, len(EXAMPLES) >= 7)
+	for f in EXAMPLES {
+		s := open_session()
+		defer tools.session_free(s)
+		loaded := run(s, "replace_source", fmt.tprintf(`{{"source":%s}}`, quoted(string(f.data))))
+		testing.expectf(t, loaded.ok, "%s does not load: %s", f.name, loaded.message)
+		if !loaded.ok {
+			continue
+		}
+		for x in s.scene.diags {
+			testing.expectf(t, x.severity == .Info, "%s: %s", f.name, x.message)
+		}
+		r := run(s, "run_checks", `{}`)
+		testing.expectf(t, r.ok, "%s: %s", f.name, r.message)
+		testing.expectf(t, len(s.scene.checks) > 0, "%s has no checks", f.name)
+		for c in s.scene.checks {
+			testing.expectf(t, c.done && c.pass, "%s: check %s got %v, wants %v %v", f.name, c.name, c.got, c.op, c.want)
+		}
+	}
+}
+
+quoted :: proc(s: string) -> string {
+	data, _ := json.marshal(s, {}, context.temp_allocator)
+	return string(data)
+}
+
 @(test)
 checks_follow_the_model :: proc(t: ^T) {
 	s := open_session(ARM + "check clear(gap(base, arm) > 1)\ncheck light(mass(arm) < 100)\ncheck long(size_x(arm) >= 60)\n")

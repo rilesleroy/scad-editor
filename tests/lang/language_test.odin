@@ -376,10 +376,27 @@ parse_errors :: proc(t: ^testing.T) {
 			continue
 		}
 		x := diags[0]
+		for y in diags {
+			testing.expectf(t, !strings.contains(y.message, "%!"), "%s: bad format: %s", c.src, y.message)
+		}
 		testing.expectf(t, x.code == c.code, "%s: code %s, want %s", c.src, x.code, c.code)
 		testing.expectf(t, c.src[x.begin:x.end] == c.at, "%s: span '%s', want '%s'", c.src, c.src[x.begin:x.end], c.at)
 		testing.expectf(t, len(d.nodes) - 2 == c.kept, "%s: kept %d nodes, want %d", c.src, len(d.nodes) - 2, c.kept)
 		testing.expect(t, sound(&d))
+	}
+}
+
+@(test)
+brace_messages :: proc(t: ^testing.T) {
+	for c in ([2][2]string{{"part a { box(1)", "this { is never closed"}, {"box(1) }", "there is no open { for this }"}}) {
+		d: core.Document
+		defer core.doc_destroy(&d)
+		diags: [dynamic]core.Diag
+		defer delete(diags)
+		defer lang.diags_clear(&diags)
+		testing.expect(t, !lang.parse(&d, c[0], &diags))
+		testing.expect_value(t, len(diags), 1)
+		testing.expect_value(t, diags[0].message, c[1])
 	}
 }
 

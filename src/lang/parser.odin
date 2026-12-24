@@ -273,7 +273,7 @@ statements :: proc(p: ^Parser, parent: core.Node_Id, nested: bool) {
 			if nested {
 				return
 			}
-			report(p, "brace", p.tok.begin, p.tok.end, "there is no open { for this }")
+			report(p, "brace", p.tok.begin, p.tok.end, "there is no open {{ for this }}")
 			advance(p)
 		case:
 			report(p, "statement", p.tok.begin, p.tok.end, "expected a kind such as box or part, found %s", describe(p))
@@ -415,7 +415,7 @@ statement :: proc(p: ^Parser, parent: core.Node_Id) {
 			if p.tok.kind == .R_Brace {
 				advance(p)
 			} else {
-				report(p, "brace", open.begin, open.end, "this { is never closed")
+				report(p, "brace", open.begin, open.end, "this {{ is never closed")
 			}
 		}
 	}
