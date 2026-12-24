@@ -119,4 +119,6 @@ Host :: struct {
 	file_open:    proc(),
 	text_input:   proc(on: bool, rect: Vec4),
 	now:          proc() -> f64,
+	store_get:    proc(name: string) -> []u8,
+	store_set:    proc(name: string, data: []u8) -> bool,
 }

@@ -17,6 +17,11 @@ callbacks :: proc() -> platform.App_Callbacks {
 
 init :: proc(h: ^core.Host, renderer: ^gfx.Renderer) {
 	host = h
+	if h.store_get != nil {
+		saved := h.store_get("current.zcad")
+		defer delete(saved)
+		sent = len(saved)
+	}
 }
 
 frame :: proc(input: ^core.Input) -> ^core.Draw_List {
@@ -28,6 +33,9 @@ frame :: proc(input: ^core.Input) -> ^core.Draw_List {
 	if .Enter in input.keys_pressed {
 		sent += 1
 		typed = 0
+		if host.store_set != nil {
+			host.store_set("current.zcad", make([]u8, sent, context.temp_allocator))
+		}
 	}
 	list.size = input.size
 	list.scale = input.scale

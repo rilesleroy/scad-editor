@@ -329,7 +329,7 @@ build_model :: proc(b: ^Builder, s: ^Spec) {
 		case .Dpak:
 			left := turn(b, 0, matrix[3, 3]f32{-1, 0, 0, 0, -1, 0, 0, 0, 1}, {})
 			gull(b, fold(b, left, 2, s.pitch, AXIS_Y), hx - cx, tip, seat * 0.7, s.lead_w)
-			add(b, box_at(b, 0, {1.95, 0, 0.26}, {3.1, 2.7, 0.25}, 0.03, .Tin))
+			add(b, box_at(b, 0, {1.95, 0, 0.26}, {3.05, 2.7, 0.25}, 0.03, .Tin))
 		}
 		grow(b, {cx, cy, h / 2 + 0.006}, {hx, hy, h / 2 + 0.006})
 		grow(b, {0, 0, h / 4}, {tip, min(hy, 2.7) if s.family == .Dpak else hy, h / 4})
@@ -520,10 +520,10 @@ module_model :: proc(b: ^Builder, s: ^Spec) {
 	can_y := f32(-0.75)
 	add(b, box_at(b, 0, {0, can_y, (board + h) / 2}, {7.9, 8.8, (h - board) / 2 + 0.05}, 0.25, .Steel))
 	side := fold(b, mirror(b, 0, AXIS_X), 14, 1.27, AXIS_Y)
-	add(b, box_at(b, side, {hx - 0.42, 0, board / 2 + 0.01}, {0.44, 0.45, board / 2 + 0.02}, 0.02, .Gold))
+	add(b, box_at(b, side, {hx - 0.42, 0, board / 2 + 0.02}, {0.44, 0.45, board / 2 + 0.02}, 0.02, .Gold))
 	bottom := fold(b, 0, 10, 1.27, AXIS_X)
-	add(b, box_at(b, bottom, {0, cy - hy + 0.42, board / 2 + 0.01}, {0.45, 0.44, board / 2 + 0.02}, 0.02, .Gold))
-	z := board + 0.02
+	add(b, box_at(b, bottom, {0, cy - hy + 0.42, board / 2 + 0.02}, {0.45, 0.44, board / 2 + 0.02}, 0.02, .Gold))
+	z := board + 0.025
 	legs := fold(b, shift(b, 0, 1, 12, 0), 6, 2.1, AXIS_X)
 	add(b, box_at(b, legs, {0, 0, z}, {0.25, 2.2, 0.02}, 0, .Gold))
 	add(b, box_at(b, 0, {1, 14.2, z}, {5.5, 0.25, 0.02}, 0, .Gold))

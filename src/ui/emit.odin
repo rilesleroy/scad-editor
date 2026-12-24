@@ -643,7 +643,7 @@ ghost_count :: proc(c: ^Ctx) -> (n: int) {
 @(private)
 paint_focus_ring :: proc(c: ^Ctx) {
 	s := state_find(c, c.focus) if c.focus != NO_ID else nil
-	on := c.focus_visible && s != nil && s.frame == c.frame && s.seen
+	on := c.focus_visible && c.text_focus != c.focus && s != nil && s.frame == c.frame && s.seen
 	if on {
 		c.ring.to = {s.vis.x - 3, s.vis.y - 3, s.vis.z + 6, s.vis.w + 6}
 		if c.ring_alpha <= 0.02 || c.reduced_motion {

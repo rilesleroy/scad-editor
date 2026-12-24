@@ -16,6 +16,8 @@ foreign page {
 	page_http :: proc(id: u32, method, url, headers: string, body: []u8) ---
 	page_secret_load :: proc(name: string, out: ^[]u8) ---
 	page_secret_store :: proc(name, value: string) ---
+	page_store_get :: proc(name: string, out: ^[]u8) ---
+	page_store_set :: proc(name: string, data: []u8) -> bool ---
 	page_save :: proc(name: string, data: []u8) ---
 	page_open :: proc() ---
 	page_copy :: proc(text: string) ---
@@ -56,6 +58,8 @@ run :: proc(app: App_Callbacks, options := Options{}) {
 		file_open     = file_open,
 		text_input    = text_input,
 		now           = now,
+		store_get     = store_get,
+		store_set     = store_set,
 	}
 	win.ctx = context
 	win.instance = wgpu.CreateInstance(nil)
@@ -122,6 +126,16 @@ secret_load :: proc(name: string) -> string {
 secret_store :: proc(name, value: string) -> bool {
 	page_secret_store(name, value)
 	return true
+}
+
+store_get :: proc(name: string) -> []u8 {
+	out: []u8
+	page_store_get(name, &out)
+	return out
+}
+
+store_set :: proc(name: string, data: []u8) -> bool {
+	return page_store_set(name, data)
 }
 
 http_send :: proc(job: ^Http_Job, req: core.Http_Request) {

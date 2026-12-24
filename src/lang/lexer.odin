@@ -55,15 +55,7 @@ POW10 := [?]f64 {
 }
 
 @(private)
-SPACE_MASK :: u64(1) << ' ' | u64(1) << '\t' | u64(1) << '\n' | u64(1) << '\r' | u64(1) << ';'
-
-@(private)
-is_space :: #force_inline proc "contextless" (c: u8) -> bool {
-	return c < 64 && SPACE_MASK >> c & 1 != 0
-}
-
-@(private)
-skip_space :: #force_inline proc "contextless" (src: string, at: int) -> int {
+skip_space :: #force_inline proc "contextless" (src: string, at: int) -> int #no_bounds_check {
 	i := at
 	for i < len(src) && is_space(src[i]) {
 		i += 1
@@ -93,7 +85,7 @@ suffix_power :: proc "contextless" (c: u8) -> int {
 }
 
 @(private)
-scan_number :: proc "contextless" (src: string, at: int) -> (value: f64, hash: u64, end: int, kind: Token_Kind) {
+scan_number :: proc "contextless" (src: string, at: int) -> (value: f64, hash: u64, end: int, kind: Token_Kind) #no_bounds_check {
 	i := at
 	mantissa: u64
 	digits, exponent: int
@@ -198,7 +190,7 @@ slow_number :: proc(src: string, begin, end, exponent: int) -> (f64, bool) {
 }
 
 @(private)
-scan :: proc(src: string, at: int) -> (t: Token, next: int) {
+scan :: proc(src: string, at: int) -> (t: Token, next: int) #no_bounds_check {
 	i := skip_space(src, at)
 	t.begin = u32(i)
 	if i >= len(src) {

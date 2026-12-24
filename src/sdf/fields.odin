@@ -76,15 +76,17 @@ ellipsoid_field :: #force_inline proc "contextless" (k: ^Constants, x, y, z: V) 
 	k1 := length3(bx, by, bz)
 	i1 := safe_inverse(k1)
 	i0 := safe_inverse(k0)
-	ratio := k0 * i1
-	centre := simd.lanes_eq(i1, V(0))
-	raw := (k0 - V(1)) * ratio
-	f.d = simd.select(centre, -k[3], raw)
+	level := k0 - V(1)
+	outside := simd.lanes_gt(level, V(0))
+	raw := level * k0 * i1
+	f.d = simd.select(outside, raw, level * k[3])
 	u := (V(2) * k0 - V(1)) * i1 * i0
 	w := raw * i1 * i1
-	f.x = u * bx - w * bx * k[0] * k[0]
-	f.y = u * by - w * by * k[1] * k[1]
-	f.z = simd.select(centre, V(1), u * bz - w * bz * k[2] * k[2])
+	v := k[3] * i0
+	centre := simd.lanes_eq(i0, V(0))
+	f.x = simd.select(outside, u * bx - w * bx * k[0] * k[0], v * bx)
+	f.y = simd.select(outside, u * by - w * by * k[1] * k[1], v * by)
+	f.z = simd.select(outside, u * bz - w * bz * k[2] * k[2], simd.select(centre, V(1), v * bz))
 	return
 }
 

@@ -159,18 +159,48 @@ field_ptr :: proc "contextless" (kind: core.Kind, key: core.Key) -> ^core.Field 
 }
 
 @(private)
+CLASS_SPACE :: u8(1)
+@(private)
+CLASS_LETTER :: u8(2)
+@(private)
+CLASS_DIGIT :: u8(4)
+
+@(private)
+classes: [256]u8
+
+@(init, private)
+build_classes :: proc "contextless" () {
+	for c in ([5]u8{' ', '\t', '\n', '\r', ';'}) {
+		classes[c] = CLASS_SPACE
+	}
+	for c in 'a' ..= 'z' {
+		classes[c] = CLASS_LETTER
+		classes[c - 'a' + 'A'] = CLASS_LETTER
+	}
+	classes['_'] = CLASS_LETTER
+	for c in '0' ..= '9' {
+		classes[c] = CLASS_DIGIT
+	}
+}
+
+@(private)
+is_space :: #force_inline proc "contextless" (c: u8) -> bool {
+	return classes[c] & CLASS_SPACE != 0
+}
+
+@(private)
 is_word_start :: #force_inline proc "contextless" (c: u8) -> bool {
-	return (c | 0x20) >= 'a' && (c | 0x20) <= 'z' || c == '_'
+	return classes[c] & CLASS_LETTER != 0
 }
 
 @(private)
 is_digit :: #force_inline proc "contextless" (c: u8) -> bool {
-	return c >= '0' && c <= '9'
+	return classes[c] & CLASS_DIGIT != 0
 }
 
 @(private)
 is_word_char :: #force_inline proc "contextless" (c: u8) -> bool {
-	return is_word_start(c) || is_digit(c)
+	return classes[c] & (CLASS_LETTER | CLASS_DIGIT) != 0
 }
 
 @(private)

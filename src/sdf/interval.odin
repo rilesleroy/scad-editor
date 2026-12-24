@@ -162,7 +162,7 @@ interval_run :: #force_inline proc "contextless" (code: []Instruction, constants
 			a0, a1 := length3(xn * ix, yn * iy, zn * iz), length3(xf * ix, yf * iy, zf * iz)
 			b0 := length3(xn * ix * ix, yn * iy * iy, zn * iz * iz)
 			b1 := length3(xf * ix * ix, yf * iy * iy, zf * iz * iz)
-			r0 := simd.max(V(c[3]), a0 * safe_inverse(b1))
+			r0 := simd.select(simd.lanes_lt(a0, V(1)), V(c[3]), simd.max(V(c[3]), a0 * safe_inverse(b1)))
 			r1 := simd.min(V(c[4]), a1 / simd.max(b0, V(1e-20)))
 			lo, hi = interval_mul(a0 - V(1), a1 - V(1), r0, r1)
 		case .Cylinder:

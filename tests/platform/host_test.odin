@@ -120,6 +120,52 @@ secrets_survive_and_are_private :: proc(t: ^testing.T) {
 	testing.expect_value(t, platform.secret_get(second), "")
 }
 
+@(test)
+store_keeps_files_and_headless_does_not :: proc(t: ^testing.T) {
+	folder, _ := os.make_directory_temp("", "zcad-store-*", context.temp_allocator)
+	defer os.remove_all(folder)
+	platform.store_forget()
+	defer platform.store_forget()
+	platform.store.folder = strings.clone(folder, platform.shared_allocator())
+
+	big := make([]u8, 30_000_000)
+	defer delete(big)
+	for &b, i in big {
+		b = u8(i * 7)
+	}
+	testing.expect(t, platform.store_get("current.zcad") == nil)
+	testing.expect(t, platform.store_set("current.zcad", transmute([]u8)string("first")))
+	started := time.tick_now()
+	testing.expect(t, platform.store_set("current.zcad", big))
+	fmt.eprintfln("saving 30 MB took %.1f ms", time.duration_milliseconds(time.tick_since(started)))
+	back := platform.store_get("current.zcad")
+	testing.expect(t, bytes.equal(back, big))
+	delete(back)
+	left, _ := os.read_all_directory_by_path(folder, context.temp_allocator)
+	testing.expect_value(t, len(left), 1)
+	for name in ([?]string{"", "../x", "a/b", "a\\b", ".hidden", "c:x"}) {
+		testing.expect(t, !platform.store_set(name, big[:1]), name)
+	}
+
+	platform.store.memory_only = true
+	testing.expect(t, platform.store_get("current.zcad") == nil, "a headless run starts empty")
+	testing.expect(t, platform.store_set("current.zcad", big[:3]))
+	testing.expect(t, platform.store_set("current.zcad", big[:4]))
+	kept := platform.store_get("current.zcad")
+	testing.expect_value(t, len(kept), 4)
+	delete(kept)
+	testing.expect(t, platform.store_set("current.zcad", nil))
+	testing.expect(t, platform.store_get("current.zcad") == nil)
+
+	platform.store.memory_only = false
+	untouched := platform.store_get("current.zcad")
+	testing.expect_value(t, len(untouched), len(big))
+	delete(untouched)
+	testing.expect(t, platform.store_set("current.zcad", nil))
+	testing.expect(t, platform.store_set("current.zcad", nil), "removing twice is fine")
+	testing.expect(t, platform.store_get("current.zcad") == nil)
+}
+
 Server :: struct {
 	socket: net.TCP_Socket,
 	seen:   [4096]u8,

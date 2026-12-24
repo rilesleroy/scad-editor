@@ -46,6 +46,7 @@ run :: proc(app: App_Callbacks, options := Options{}) {
 	state.host = native_host()
 	win.ctx = context
 	if options.screenshot != "" || options.script != "" || options.frames > 0 {
+		store.memory_only = true
 		if !run_headless() {
 			os.exit(1)
 		}
@@ -82,6 +83,8 @@ native_host :: proc() -> core.Host {
 		file_open = file_open,
 		text_input = text_input,
 		now = now,
+		store_get = store_get,
+		store_set = store_set,
 	}
 }
 

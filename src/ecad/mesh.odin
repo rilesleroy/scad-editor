@@ -403,6 +403,19 @@ board_mesh :: proc(b: ^core.Board_Out, highlight_net: int, allocator := context.
 	return m
 }
 
+substrate_mesh :: proc(b: ^core.Board_Out, allocator := context.allocator) -> core.Mesh {
+	m: core.Mesh
+	m.vertices = make([dynamic]core.Vertex, 0, 1024, allocator)
+	m.indices = make([dynamic]u32, 0, 4096, allocator)
+	context.allocator = context.temp_allocator
+	substrate(&m, b, outline_loops(b), board_drills(b), board_thickness(b) / 2, board_skins(b), -1)
+	m.bounds = core.EMPTY_AABB
+	for &v in m.vertices {
+		core.aabb_add(&m.bounds, v.pos)
+	}
+	return m
+}
+
 @(private)
 edge_normals :: proc(r: ^Region, allocator := context.temp_allocator) -> []core.Vec2 {
 	out := make([]core.Vec2, len(r.points), allocator)

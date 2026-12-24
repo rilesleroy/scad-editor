@@ -202,6 +202,58 @@
 		}
 	};
 
+	const files = new Map();
+	let database = null;
+
+	const finished = (task) => new Promise((resolve, reject) => {
+		task.onsuccess = () => resolve(task.result);
+		task.onerror = () => reject(task.error);
+	});
+
+	const storeOpen = async () => {
+		try {
+			const opening = indexedDB.open("zcad", 1);
+			opening.onupgradeneeded = () => opening.result.createObjectStore("files");
+			const opened = await finished(opening);
+			const entries = opened.transaction("files").objectStore("files");
+			const [names, values] = await Promise.all([finished(entries.getAllKeys()), finished(entries.getAll())]);
+			names.forEach((name, i) => files.set(name, values[i]));
+			opened.onclose = () => {
+				database = null;
+			};
+			opened.onversionchange = () => {
+				database = null;
+				opened.close();
+			};
+			database = opened;
+		} catch (error) {
+			console.warn("Saved work is not available", error);
+		}
+	};
+
+	const storeSet = (name, bytes) => {
+		if (!database) {
+			return false;
+		}
+		try {
+			const change = database.transaction("files", "readwrite");
+			change.onabort = () => console.warn("Work could not be saved", change.error);
+			const entries = change.objectStore("files");
+			if (bytes.length) {
+				entries.put(bytes, name);
+				files.set(name, bytes);
+			} else {
+				entries.delete(name);
+				files.delete(name);
+			}
+			change.commit?.();
+			return true;
+		} catch (error) {
+			console.warn("Work could not be saved", error);
+			return false;
+		}
+	};
+
 	const stored = "zcad.secret.";
 	const page = {
 		page_now: () => performance.now() / 1000,
@@ -241,6 +293,13 @@
 				console.warn("Storage is not available", error);
 			}
 		},
+		page_store_get: (name, length, out) => {
+			const bytes = files.get(memory.loadString(name, length));
+			const [pointer, size] = bytes ? send(bytes) : [0, 0];
+			memory.storeU32(out, pointer);
+			memory.storeU32(out + 4, size);
+		},
+		page_store_set: (name, nameLength, data, length) => storeSet(memory.loadString(name, nameLength), copyOut(data, length)),
 		page_save: (name, nameLength, data, length) => {
 			const link = document.createElement("a");
 			link.download = memory.loadString(name, nameLength);
@@ -437,7 +496,7 @@
 			wgpu: gpu.getInterface(),
 			zcad: page,
 		};
-		const [adapter, module] = await Promise.all([navigator.gpu.requestAdapter(), compile(imports)]);
+		const [adapter, module] = await Promise.all([navigator.gpu.requestAdapter(), compile(imports), storeOpen()]);
 		if (!adapter) {
 			say("ZCAD needs WebGPU, and this browser found no graphics device it can use. Turn on hardware acceleration, or try another browser.");
 			return;

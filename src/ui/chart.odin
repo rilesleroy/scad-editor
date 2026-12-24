@@ -139,8 +139,8 @@ paint_trace :: proc(c: ^Ctx, r: Vec4, values: []f32, lo, hi: f32, col: Color, wi
 	y_of :: #force_inline proc(r: Vec4, v, lo, span: f32) -> f32 {
 		return r.y + r.w * (1 - clamp((v - lo) / span, 0, 1))
 	}
-	columns := int(r.z / 3)
-	if n > columns * 2 && columns > 1 {
+	columns := max(int(r.z / 4), 2)
+	if n > columns * 6 {
 		previous: Vec2
 		started := false
 		for k in 0 ..< columns {
@@ -184,7 +184,10 @@ paint_trace :: proc(c: ^Ctx, r: Vec4, values: []f32, lo, hi: f32, col: Color, wi
 	}
 	previous: Vec2
 	started := false
-	for v, k in values {
+	stride := max(1, (n + columns - 1) / columns)
+	for q := 0; q < n - 1 + stride; q += stride {
+		k := min(q, n - 1)
+		v := values[k]
 		if math.is_nan(v) || math.is_inf(v) {
 			started = false
 			continue

@@ -71,6 +71,19 @@ const expectPicture = async (browser, png, name) => {
 	expect(colors >= 3 && lit > 0.002 && lit < 0.98, `${name} shows the program (${detail})`);
 };
 
+const saved = (page) => page.evaluate(() => new Promise((resolve, reject) => {
+	const opening = indexedDB.open("zcad", 1);
+	opening.onerror = () => reject(opening.error);
+	opening.onsuccess = () => {
+		const reading = opening.result.transaction("files").objectStore("files").get("current.zcad");
+		reading.onerror = () => reject(reading.error);
+		reading.onsuccess = () => {
+			opening.result.close();
+			resolve(reading.result ? reading.result.length : 0);
+		};
+	};
+}));
+
 const drawn = (page) => page.evaluate(() => window.zcad ? window.zcad.zcad_frames_drawn() : 0);
 
 const withoutWebGpu = async (origin) => {
@@ -126,6 +139,15 @@ const withWebGpu = async (origin) => {
 	await page.waitForFunction((n) => window.zcad.zcad_frames_drawn() > n, count);
 	await page.waitForTimeout(500);
 	await expectPicture(browser, await page.screenshot({ path: path.join(out, "web-phone.png") }), "a phone sized window");
+	const size = await saved(page);
+	expect(size > 0, `the work is saved in the browser (${size} bytes)`);
+	await page.setViewportSize({ width: 1280, height: 800 });
+	await page.reload();
+	await page.waitForFunction(() => window.zcad && window.zcad.zcad_frames_drawn() > 0, undefined, { timeout: 60000 });
+	await page.waitForTimeout(500);
+	const restored = await page.screenshot({ path: path.join(out, "web-restored.png") });
+	await expectPicture(browser, restored, "the page after a reload");
+	expect(!before.equals(restored), "a reload brings the work back");
 	expect(await page.isHidden("#message"), "no error message is shown");
 	expect(outside.length === 0, "no request leaves the page " + outside.join(" "));
 	expect(problems.length === 0, "the console has no errors " + problems.join("\n"));
