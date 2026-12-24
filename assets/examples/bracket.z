@@ -5,17 +5,18 @@ param slot_l(12, min=5, max=20, step=1, doc="belt adjustment")
 let face(42.3)
 let bolt(31)
 let width(face + 2*thick + 6)
+let axis_z(face/2 + thick/2 + 2.5)
 
 part bracket(mat=alu_6061) {
   subtract(k=0.5) {
-    union(k=1.5) {
+    union(k=0.5) {
       box([thick, width, face + thick + 4], r=1.6, at=[0, 0, (face + 4)/2])
       box([58, width, thick], r=1.6, at=[29 - thick/2, 0, 0])
       mirror([0, 1, 0]) {
         wedge([44, thick, 40], at=[22 + thick/2, width/2 - thick/2, 20])
       }
     }
-    group(rot=[0, 90, 0], at=[0, 0, face/2 + 5]) {
+    group(rot=[0, 90, 0], at=[0, 0, axis_z]) {
       cylinder(r=bore/2, h=40)
       cylinder(r=bore/2 + 1.5, h=3, at=[0, 0, -thick/2])
       grid(n=[2, 2], step=[bolt, bolt]) {
@@ -31,7 +32,7 @@ part bracket(mat=alu_6061) {
   }
 }
 
-part motor(buy="NEMA 17 stepper, 40 mm", at=[thick/2 + 20.2, 0, face/2 + 5]) {
+part motor(buy="NEMA 17 stepper, 40 mm", at=[thick/2 + 20.2, 0, axis_z]) {
   group(rot=[0, 90, 0]) {
     intersect {
       box([face, face, 40], r=0.6, mat=alu_black)
@@ -49,7 +50,7 @@ part motor(buy="NEMA 17 stepper, 40 mm", at=[thick/2 + 20.2, 0, face/2 + 5]) {
   }
 }
 
-part pulley(mat=alu_6061, buy="GT2 pulley, 20 teeth", at=[-13, 0, face/2 + 5]) {
+part pulley(mat=alu_6061, buy="GT2 pulley, 20 teeth", at=[-13, 0, axis_z]) {
   group(rot=[0, 90, 0]) {
     subtract {
       union {
@@ -66,6 +67,6 @@ part pulley(mat=alu_6061, buy="GT2 pulley, 20 teeth", at=[-13, 0, face/2 + 5]) {
 }
 
 joint bolts(fixed, a=bracket, b=motor)
-joint shaft(continuous, a=motor, b=pulley, axis=[1, 0, 0], at=[-13, 0, face/2 + 5])
+joint shaft(continuous, a=motor, b=pulley, axis=[1, 0, 0], at=[-13, 0, axis_z])
 
 check stiff(mass(bracket) < 160 && overlap(bracket, motor) < 1)

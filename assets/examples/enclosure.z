@@ -35,7 +35,7 @@ part case(mat=case_dark) {
     }
   }
   grid(n=[2, 2], step=[post_x, post_y], at=[0, 0, wall - 0.2]) {
-    use standoff(h=6.2)
+    use standoff(h=6.1)
   }
 }
 
