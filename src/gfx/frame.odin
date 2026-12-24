@@ -43,7 +43,7 @@ govern :: proc(r: ^Renderer) {
 }
 
 needs_frame :: proc(r: ^Renderer) -> bool {
-	return r.state == .Ready && (r.force || r.missed || (r.governor && r.governor_state.scale < 0.99))
+	return r.state == .Ready && (r.force || r.missed || r.lagging || r.lods.waiting || (r.governor && r.governor_state.scale < 0.99))
 }
 
 frame :: proc(r: ^Renderer, list: ^core.Draw_List) {
@@ -62,6 +62,7 @@ frame :: proc(r: ^Renderer, list: ^core.Draw_List) {
 	scale := list.scale if list.scale > 0 else 1
 	f := &r.flat
 	flat_targets(r, f, size)
+	lod_tick(r, list)
 	r.encoder = wgpu.DeviceCreateCommandEncoder(r.device)
 	defer {
 		wgpu.CommandEncoderRelease(r.encoder)
@@ -71,6 +72,7 @@ frame :: proc(r: ^Renderer, list: ^core.Draw_List) {
 	shown: [MAX_VIEWS]^View_State
 	count := min(len(list.viewports), MAX_VIEWS)
 	views_dirty := false
+	r.lagging = false
 	h := hash_value(4, count)
 	h = hash_value(h, list.clear)
 	h = hash_value(h, scale)
@@ -126,7 +128,7 @@ frame :: proc(r: ^Renderer, list: ^core.Draw_List) {
 		close_pass(r, p)
 		f.blur_live = false
 	}
-	if len(f.groups) > 0 && !f.blur_live {
+	if len(f.groups) > 0 && (!f.blur_live || !blur_covers(f)) {
 		flat_blur(r, f)
 	}
 	target, texture, ok := final_target(r, f)
@@ -152,6 +154,22 @@ frame :: proc(r: ^Renderer, list: ^core.Draw_List) {
 	r.force = false
 	r.missed = !ok
 	stats_end(r, start)
+}
+
+finish :: proc(r: ^Renderer) {
+	if r.state != .Ready {
+		return
+	}
+	when ODIN_OS != .JS {
+		wgpu.DevicePoll(r.device, true)
+	}
+	if r.stats.skipped {
+		return
+	}
+	r.stats.gpu_ms = r.probe.total
+	for kind in Pass {
+		r.stats.pass[kind].gpu_ms = r.probe.gpu[kind] if r.stats.pass[kind].passes > 0 else 0
+	}
 }
 
 @(private)

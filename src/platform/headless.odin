@@ -16,6 +16,37 @@ headless_output :: proc(name: string) -> string {
 	return strings.concatenate({folder, "/", base_name(name)}, context.temp_allocator)
 }
 
+Frame_Times :: struct {
+	drawn:            int,
+	submit:           time.Duration,
+	slowest_submit:   time.Duration,
+	finished:         time.Duration,
+	slowest_finished: time.Duration,
+	pass_ms:          [gfx.Pass]f64,
+	pass_frames:      [gfx.Pass]int,
+	pixels:           int,
+	triangles:        int,
+}
+
+print_times :: proc(t: ^Frame_Times) {
+	drawn := f64(max(t.drawn, 1))
+	fmt.printfln(
+		"drawn %d finished_average_ms %.3f finished_slowest_ms %.3f submit_average_ms %.3f submit_slowest_ms %.3f pixels %d triangles %d",
+		t.drawn,
+		time.duration_milliseconds(t.finished) / drawn,
+		time.duration_milliseconds(t.slowest_finished),
+		time.duration_milliseconds(t.submit) / drawn,
+		time.duration_milliseconds(t.slowest_submit),
+		t.pixels / max(t.drawn, 1),
+		t.triangles / max(t.drawn, 1),
+	)
+	for kind in gfx.Pass {
+		if t.pass_frames[kind] > 0 && t.pass_ms[kind] > 0 {
+			fmt.printfln("pass %v frames %d average_ms %.3f", kind, t.pass_frames[kind], t.pass_ms[kind] / f64(t.pass_frames[kind]))
+		}
+	}
+}
+
 run_headless :: proc() -> bool {
 	options := &state.options
 	size := options.size if options.size.x > 0 else DEFAULT_SIZE
@@ -45,20 +76,39 @@ run_headless :: proc() -> bool {
 
 	frames := options.frames if options.frames > 0 else (1 if options.script != "" else 60)
 	clock := 0.0
-	slowest: time.Duration
+	times: Frame_Times
 	started := time.tick_now()
-	step_frame :: proc(size: [2]int, scale: f32, clock: ^f64, slowest: ^time.Duration) {
+	step_frame :: proc(size: [2]int, scale: f32, clock: ^f64, t: ^Frame_Times) {
 		begin := time.tick_now()
 		draw_frame(size, scale, {}, clock^)
-		slowest^ = max(slowest^, time.tick_since(begin))
+		submit := time.tick_since(begin)
+		gfx.finish(&state.renderer)
+		finished := time.tick_since(begin)
 		clock^ += HEADLESS_STEP
+		t.slowest_finished = max(t.slowest_finished, finished)
+		t.slowest_submit = max(t.slowest_submit, submit)
+		stats := &state.renderer.stats
+		if stats.skipped {
+			return
+		}
+		t.drawn += 1
+		t.submit += submit
+		t.finished += finished
+		t.pixels += stats.pixels
+		t.triangles += stats.triangles
+		for pass, kind in stats.pass {
+			if pass.passes > 0 {
+				t.pass_frames[kind] += 1
+				t.pass_ms[kind] += f64(pass.gpu_ms)
+			}
+		}
 	}
 	running := len(script.steps) > 0
 	for running && !state.input.input.quit {
 		result, step := script_advance(&script, &state.input, state.app.wants_frame())
 		switch result {
 		case .Frame:
-			step_frame(size, scale, &clock, &slowest)
+			step_frame(size, scale, &clock, &times)
 		case .Drop:
 			if !open_path_into_input(step.text) {
 				return false
@@ -79,7 +129,7 @@ run_headless :: proc() -> bool {
 		if state.input.input.quit {
 			break
 		}
-		step_frame(size, scale, &clock, &slowest)
+		step_frame(size, scale, &clock, &times)
 	}
 	total := time.duration_milliseconds(time.tick_since(started))
 	count := max(state.frames_drawn, 1)
@@ -88,8 +138,9 @@ run_headless :: proc() -> bool {
 		state.frames_drawn,
 		total,
 		total / f64(count),
-		time.duration_milliseconds(slowest),
+		time.duration_milliseconds(times.slowest_finished),
 	)
+	print_times(&times)
 	return options.screenshot == "" || save_screenshot(options.screenshot)
 }
 

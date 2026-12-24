@@ -3,6 +3,7 @@ struct Show {
   clear: vec4f,
   accent: vec4f,
   look: vec4f,
+  marked: vec4f,
 };
 
 @group(0) @binding(0) var<uniform> show: Show;
@@ -32,6 +33,13 @@ fn noise(p: vec2f) -> f32 {
   return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715))));
 }
 
+const RING = array<vec2f, 16>(
+  vec2f(1.00000000, 0.00000000), vec2f(0.92387953, 0.38268343), vec2f(0.70710678, 0.70710678), vec2f(0.38268344, 0.92387953),
+  vec2f(0.00000001, 1.00000000), vec2f(-0.38268342, 0.92387954), vec2f(-0.70710677, 0.70710679), vec2f(-0.92387953, 0.38268344),
+  vec2f(-1.00000000, 0.00000001), vec2f(-0.92387954, -0.38268342), vec2f(-0.70710679, -0.70710677), vec2f(-0.38268345, -0.92387953),
+  vec2f(-0.00000002, -1.00000000), vec2f(0.38268341, -0.92387954), vec2f(0.70710676, -0.70710680), vec2f(0.92387952, -0.38268346),
+);
+
 fn mask_at(uv: vec2f) -> vec4f {
   return textureSampleLevel(mask_tex, samp, uv, 0.0);
 }
@@ -51,14 +59,17 @@ fn fs_composite(s: Screen) -> @location(0) vec4f {
   c += (show.clear.rgb + lift) * (1.0 - raw.a);
   if (show.look.y > 0.5) {
     let texel = 1.0 / show.rect.zw;
-    let here = mask_at(uv);
+    var here = vec4f(0.0);
     var most = vec4f(0.0);
-    var least = vec4f(1.0);
-    for (var i = 0; i < 16; i++) {
-      let a = f32(i) * 0.39269908;
-      let t = mask_at(uv + vec2f(cos(a), sin(a)) * texel * 1.6 * show.look.z);
-      most = max(most, t);
-      least = min(least, t);
+    var least = vec4f(0.0);
+    if (all(uv >= show.marked.xy) && all(uv <= show.marked.zw)) {
+      here = mask_at(uv);
+      least = vec4f(1.0);
+      for (var i = 0; i < 16; i++) {
+        let t = mask_at(uv + RING[i] * texel * 1.6 * show.look.z);
+        most = max(most, t);
+        least = min(least, t);
+      }
     }
     let line = max(most.r - here.r, 0.0);
     let edge = saturate((most.b - least.b) * 0.9);

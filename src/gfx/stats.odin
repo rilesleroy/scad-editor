@@ -46,6 +46,10 @@ Stats :: struct {
 	frames:          int,
 	errors:          int,
 	rejected_meshes: int,
+	lods_ready:      int,
+	lods_building:   int,
+	lod_ms:          f32,
+	lod_held_bytes:  int,
 }
 
 @(private)
@@ -218,12 +222,12 @@ open_pass :: proc(r: ^Renderer, kind: Pass, size: [2]u32, colors: []wgpu.RenderP
 }
 
 @(private)
-close_pass :: proc(r: ^Renderer, p: Open_Pass) {
+close_pass :: proc(r: ^Renderer, p: Open_Pass, pixels := -1) {
 	wgpu.RenderPassEncoderEnd(p.handle)
 	wgpu.RenderPassEncoderRelease(p.handle)
 	s := &r.stats.pass[p.kind]
 	s.passes += 1
-	s.pixels += int(p.size.x) * int(p.size.y)
+	s.pixels += pixels if pixels >= 0 else int(p.size.x) * int(p.size.y)
 	s.cpu_ms += f32(time.duration_milliseconds(time.tick_since(p.start)))
 }
 
@@ -273,6 +277,10 @@ stats_end :: proc(r: ^Renderer, start: time.Tick) {
 	r.uploaded = 0
 	s.cpu_ms = f32(time.duration_milliseconds(time.tick_since(start)))
 	s.frames += 1
+	s.lods_ready = r.lod_ready
+	s.lods_building = len(r.lods.jobs)
+	s.lod_ms = r.lod_ms
+	s.lod_held_bytes = r.lods.held
 }
 
 Governor :: struct {

@@ -1,6 +1,8 @@
 package gfx
 
 import "base:builtin"
+import "core:math"
+import "core:math/linalg"
 import "core:mem"
 import "vendor:wgpu"
 import "z:core"
@@ -69,6 +71,7 @@ Flat_State :: struct {
 	top_hash:      u64,
 	canvas_hash:   u64,
 	blur_live:     bool,
+	blur_boxes:    [dynamic]core.Vec4,
 	prim_buffer:   Gpu_Buffer,
 	clip_buffer:   Gpu_Buffer,
 	group_buffer:  Gpu_Buffer,
@@ -135,6 +138,7 @@ flat_drop :: proc(f: ^Flat_State) {
 	delete(f.panes)
 	delete(f.batches)
 	delete(f.taken)
+	delete(f.blur_boxes)
 	f^ = {}
 }
 
@@ -318,11 +322,95 @@ flat_upload :: proc(r: ^Renderer, f: ^Flat_State) {
 }
 
 @(private)
+BLUR_SNAP :: f32(64)
+@(private)
+GLASS_BEND :: f32(61)
+
+@(private)
+glass_box :: proc(f: ^Flat_State, g: ^Glass_Group) -> core.Vec4 {
+	s := f.top_values.scale
+	limit := core.Vec2{f32(f.size.x), f32(f.size.y)}
+	lo := linalg.max(linalg.floor(g.box.xy * s / BLUR_SNAP) * BLUR_SNAP, core.Vec2(0))
+	hi := linalg.min(linalg.ceil((g.box.xy + g.box.zw) * s / BLUR_SNAP) * BLUR_SNAP, limit)
+	return {lo.x, lo.y, hi.x, hi.y}
+}
+
+@(private)
+blur_covers :: proc(f: ^Flat_State) -> bool {
+	for &g in f.groups {
+		b := glass_box(f, &g)
+		if b.z <= b.x || b.w <= b.y {
+			continue
+		}
+		held := false
+		for c in f.blur_boxes {
+			held |= b.x >= c.x && b.y >= c.y && b.z <= c.z && b.w <= c.w
+		}
+		if !held {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+blur_rooms :: proc(scale: f32) -> (room: [BLUR_LEVELS]f32) {
+	need: f32
+	for i := BLUR_LEVELS - 1; i >= 0; i -= 1 {
+		texel := f32(uint(2) << uint(i))
+		seen := 24 + texel if i == BLUR_LEVELS - 1 else GLASS_BEND * scale + 8 + texel
+		need = max(seen, need + texel * 4)
+		room[i] = need
+	}
+	return
+}
+
+@(private)
+box_area :: proc(b: core.Vec4) -> f32 {
+	return max(b.z - b.x, 0) * max(b.w - b.y, 0)
+}
+
+@(private)
 flat_blur :: proc(r: ^Renderer, f: ^Flat_State) {
+	clear(&f.blur_boxes)
+	for &g in f.groups {
+		if b := glass_box(f, &g); box_area(b) > 0 {
+			append(&f.blur_boxes, b)
+		}
+	}
+	rooms := blur_rooms(f.top_values.scale)
+	reach := make([dynamic]core.Vec4, 0, len(f.blur_boxes), context.temp_allocator)
 	for i in 0 ..< BLUR_LEVELS {
-		p := open_pass(r, .Blur, blur_size(f, i), {color_target(f.blur_mips[i])})
-		draw_screen(r, p, .Halve, f.halve_group[i])
-		close_pass(r, p)
+		size := blur_size(f, i)
+		clear(&reach)
+		to := core.Vec2{f32(size.x) / f32(f.size.x), f32(size.y) / f32(f.size.y)}
+		for b in f.blur_boxes {
+			box := core.Vec4 {
+				max(math.floor((b.x - rooms[i]) * to.x), 0),
+				max(math.floor((b.y - rooms[i]) * to.y), 0),
+				min(math.ceil((b.z + rooms[i]) * to.x), f32(size.x)),
+				min(math.ceil((b.w + rooms[i]) * to.y), f32(size.y)),
+			}
+			for k := 0; k < len(reach); {
+				both := join_box(reach[k], box)
+				if box_area(both) <= box_area(reach[k]) + box_area(box) {
+					box = both
+					builtin.unordered_remove(&reach, k)
+					k = 0
+					continue
+				}
+				k += 1
+			}
+			append(&reach, box)
+		}
+		p := open_pass(r, .Blur, size, {color_target(f.blur_mips[i])})
+		pixels: f32
+		for b in reach {
+			wgpu.RenderPassEncoderSetScissorRect(p.handle, u32(b.x), u32(b.y), u32(b.z - b.x), u32(b.w - b.y))
+			draw_screen(r, p, .Halve, f.halve_group[i])
+			pixels += box_area(b)
+		}
+		close_pass(r, p, int(pixels))
 	}
 	f.blur_live = true
 }

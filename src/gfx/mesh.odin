@@ -14,6 +14,10 @@ Mesh_Slot :: struct {
 	bounds:   core.Aabb,
 	closed:   bool,
 	version:  u64,
+	source:   Lod_Source,
+	lods:     [LOD_LEVELS]Lod,
+	pick:     i8,
+	stamp:    u64,
 }
 
 @(private)
@@ -68,6 +72,7 @@ mesh_put :: proc(r: ^Renderer, id: u64, m: ^core.Mesh) {
 		}
 	}
 	slot := r.meshes[id]
+	lod_forget(r, id, &slot)
 	r.mesh_version += 1
 	slot.version = r.mesh_version
 	slot.count = u32(index_count)
@@ -92,8 +97,10 @@ mesh_put :: proc(r: ^Renderer, id: u64, m: ^core.Mesh) {
 			turned[i], turned[i + 1] = turned[i + 1], turned[i]
 		}
 		write_buffer(r, &slot.indices, turned)
+		lod_offer(r, &slot, m.vertices[:], turned)
 	} else {
 		write_buffer(r, &slot.indices, m.indices[:index_count])
+		lod_offer(r, &slot, m.vertices[:], m.indices[:index_count])
 	}
 	r.meshes[id] = slot
 }
@@ -103,6 +110,7 @@ mesh_drop :: proc(r: ^Renderer, id: u64) {
 	if !found {
 		return
 	}
+	lod_forget(r, id, &slot)
 	drop_buffer(&slot.vertices)
 	drop_buffer(&slot.indices)
 	delete_key(&r.meshes, id)
@@ -135,7 +143,14 @@ materials_put :: proc(r: ^Renderer, m: []core.Material) {
 }
 
 @(private)
-bind_mesh :: proc(pass: wgpu.RenderPassEncoder, m: ^Mesh_Slot) {
+bind_mesh :: proc(pass: wgpu.RenderPassEncoder, m: ^Mesh_Slot, level: i8) -> (count: u32) {
+	indices := &m.indices
+	count = m.count
+	if level >= 0 {
+		indices = &m.lods[level].indices
+		count = m.lods[level].count
+	}
 	wgpu.RenderPassEncoderSetVertexBuffer(pass, 0, m.vertices.handle, 0, u64(m.vertices.size))
-	wgpu.RenderPassEncoderSetIndexBuffer(pass, m.indices.handle, .Uint32, 0, u64(m.indices.size))
+	wgpu.RenderPassEncoderSetIndexBuffer(pass, indices.handle, .Uint32, 0, u64(indices.size))
+	return
 }

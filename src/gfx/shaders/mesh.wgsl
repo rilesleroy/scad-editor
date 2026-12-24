@@ -117,9 +117,19 @@ fn node_marked(ids: vec3u) -> bool {
   return id != 0u && id == ids.y;
 }
 
+struct Mark {
+  @builtin(position) clip: vec4f,
+  @location(0) @interpolate(flat) item: u32,
+};
+
+@vertex
+fn vs_mark(v: Vert) -> Mark {
+  return Mark(view.view_proj * (items[v.item].xform * vec4f(v.pos, 1.0)), v.item);
+}
+
 @fragment
-fn fs_mask_all(f: Frag) -> @location(0) vec4f {
-  return mask_all(f.ids.z);
+fn fs_mask_all(m: Mark) -> @location(0) vec4f {
+  return mask_all(m.item);
 }
 
 @fragment

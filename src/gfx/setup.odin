@@ -209,7 +209,20 @@ build_pipes :: proc(r: ^Renderer) {
 		samples  = 4,
 	}
 	p[.Line_Near] = make_pipeline(r, line)
-	p[.Mask_All] = make_pipeline(r, {module = mesh, vertex = "vs_mesh", fragment = "fs_mask_all", groups = scene, targets = mask, blend = .Max, depth = .Any, samples = 4, mesh = true})
+	mark := Pipe_Desc {
+		module   = mesh,
+		vertex   = "vs_mark",
+		fragment = "fs_mask_all",
+		groups   = scene,
+		targets  = mask,
+		blend    = .Max,
+		depth    = .Any,
+		samples  = 4,
+		mesh     = true,
+	}
+	p[.Mask_All_Open] = make_pipeline(r, mark)
+	mark.cull = true
+	p[.Mask_All] = make_pipeline(r, mark)
 	p[.Mask_All_Cut] = make_pipeline(r, {module = mesh, vertex = "vs_mesh", fragment = "fs_mask_all_cut", groups = scene, targets = mask, blend = .Max, depth = .Any, samples = 4, mesh = true})
 	p[.Mask_Node] = make_pipeline(r, {module = mesh, vertex = "vs_mesh", fragment = "fs_mask_node", groups = scene, targets = mask, blend = .Max, depth = .Test_Near, samples = 4, mesh = true, lift = true})
 	p[.Mask_Node_Cut] = make_pipeline(r, {module = mesh, vertex = "vs_mesh", fragment = "fs_mask_node_cut", groups = scene, targets = mask, blend = .Max, depth = .Test_Near, samples = 4, mesh = true, lift = true})

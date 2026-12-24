@@ -46,6 +46,7 @@ Show_Uniform :: struct {
 	clear:  core.Vec4,
 	accent: core.Vec4,
 	look:   core.Vec4,
+	marked: core.Vec4,
 }
 
 @(private)
@@ -110,9 +111,16 @@ View_State :: struct {
 	solid:         [dynamic]Run,
 	fade:          [dynamic]Run,
 	marked:        [dynamic]Run,
+	noded:         [dynamic]Run,
+	marked_box:    core.Vec4,
+	solid_box:     core.Vec4,
 	values:        View_Uniform,
 	shadow_hash:   u64,
 	view_hash:     u64,
+	seen_hash:     u64,
+	scene_hash:    u64,
+	drawn_proj:    core.Mat4,
+	reach:         f32,
 	bounds:        core.Aabb,
 	masked:        bool,
 	mask_live:     bool,
@@ -183,6 +191,7 @@ view_drop :: proc(v: ^View_State) {
 	delete(v.solid)
 	delete(v.fade)
 	delete(v.marked)
+	delete(v.noded)
 	v^ = {}
 }
 
@@ -358,6 +367,72 @@ outside_view :: proc(m: core.Mat4, b: core.Aabb) -> bool {
 }
 
 @(private)
+NO_BOX :: core.Vec4{1, 1, 0, 0}
+
+@(private)
+join_box :: proc(a, b: core.Vec4) -> core.Vec4 {
+	return {min(a.x, b.x), min(a.y, b.y), max(a.z, b.z), max(a.w, b.w)}
+}
+
+@(private)
+box_corner :: proc(b: core.Aabb, i: int) -> core.Vec4 {
+	return {b.min.x if i & 1 == 0 else b.max.x, b.min.y if i & 2 == 0 else b.max.y, b.min.z if i & 4 == 0 else b.max.z, 1}
+}
+
+@(private)
+screen_box :: proc(m: core.Mat4, b: core.Aabb) -> (box: core.Vec4) {
+	box = NO_BOX
+	for i in 0 ..< 8 {
+		p := m * box_corner(b, i)
+		if p.w <= 0 || p.z > p.w {
+			return {0, 0, 1, 1}
+		}
+		x, y := clamp(p.x / p.w * 0.5 + 0.5, 0, 1), clamp(0.5 - p.y / p.w * 0.5, 0, 1)
+		box = join_box(box, {x, y, x, y})
+	}
+	return
+}
+
+@(private)
+scissor_box :: proc(p: Open_Pass, box: core.Vec4, room: f32) -> (pixels: int) {
+	size := core.Vec2{f32(p.size.x), f32(p.size.y)}
+	lo := linalg.max(linalg.floor(box.xy * size - room), core.Vec2(0))
+	hi := linalg.min(linalg.ceil(box.zw * size + room), size)
+	if hi.x <= lo.x || hi.y <= lo.y {
+		return 0
+	}
+	wgpu.RenderPassEncoderSetScissorRect(p.handle, u32(lo.x), u32(lo.y), u32(hi.x - lo.x), u32(hi.y - lo.y))
+	return int(hi.x - lo.x) * int(hi.y - lo.y)
+}
+
+@(private)
+STILL_PIXELS :: f32(1.0 / 16)
+
+@(private)
+barely_moved :: proc(was, now: core.Mat4, b: core.Aabb, size: [2]u32) -> bool {
+	if core.aabb_empty(b) {
+		return false
+	}
+	mid, half := (b.min + b.max) * 0.5, (b.max - b.min) * 0.5
+	reach := linalg.length(half)
+	wide := core.Aabb{{mid.x - reach * 1.6, mid.y - reach * 1.6, b.min.z}, {mid.x + reach * 1.6, mid.y + reach * 1.6, b.max.z}}
+	screen := core.Vec2{f32(size.x), f32(size.y)} * 0.5
+	for box in ([2]core.Aabb{b, wide}) {
+		for i in 0 ..< 8 {
+			p, q := was * box_corner(box, i), now * box_corner(box, i)
+			if p.w <= 0 || q.w <= 0 {
+				return false
+			}
+			d := (p.xy / p.w - q.xy / q.w) * screen
+			if !(linalg.dot(d, d) < STILL_PIXELS * STILL_PIXELS) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+@(private)
 srgb_color :: proc(c: core.Color) -> core.Vec4 {
 	return {to_linear(clamp(c.r, 0, 1)), to_linear(clamp(c.g, 0, 1)), to_linear(clamp(c.b, 0, 1)), clamp(c.a, 0, 1)}
 }
@@ -398,9 +473,14 @@ view_collect :: proc(r: ^Renderer, v: ^View_State, vp: ^core.Viewport, view_proj
 	clear(&v.solid)
 	clear(&v.fade)
 	clear(&v.marked)
+	clear(&v.noded)
 	clear(&r.scratch_items)
 	v.bounds = core.EMPTY_AABB
 	v.masked = false
+	v.marked_box = NO_BOX
+	v.solid_box = NO_BOX
+	r.collect_index += 1
+	unit_px := f32(v.size.y) / max(2 * camera_extent(vp.camera, 1).y, 1e-12)
 	for &it, i in vp.items {
 		m, found := &r.meshes[it.mesh]
 		if !found || it.opacity <= 0.004 {
@@ -412,6 +492,12 @@ view_collect :: proc(r: ^Renderer, v: ^View_State, vp: ^core.Viewport, view_proj
 			push_box(&v.gpu_lines, item_bounds(&it, m), it.xform, scale)
 		}
 		r.stats.items += 1
+		pick := lod_level(m, lod_pick(&it.xform, world, back, eye, vp.camera.ortho, unit_px))
+		if m.stamp != r.collect_index {
+			m.stamp = r.collect_index
+			m.pick = pick
+		}
+		m.pick = min(m.pick, pick)
 		center := (world.min + world.max) * 0.5
 		det := linalg.determinant(core.Mat3(it.xform))
 		append(
@@ -450,23 +536,30 @@ view_collect :: proc(r: ^Renderer, v: ^View_State, vp: ^core.Viewport, view_proj
 				ids = {it.highlight, 1 if det < 0 else 0, 0, 0},
 			},
 		)
-		list := &v.fade if o.fade else &v.solid
-		if !o.fade && len(list) > 0 {
-			last := &list[len(list) - 1]
-			if last.mesh == o.mesh && last.open == o.open {
-				last.count += 1
-				if it.outline > 0 || it.glow > 0 || it.highlight != 0 {
-					v.masked = true
-					append(&v.marked, Run{o.mesh, at, 1, o.open})
-				}
-				continue
-			}
+		one := Run{o.mesh, at, 1, o.open}
+		box := screen_box(view_proj * it.xform, r.meshes[o.mesh].bounds)
+		if it.outline > 0 || it.glow > 0 {
+			append(&v.marked, one)
 		}
-		append(list, Run{o.mesh, at, 1, o.open})
+		if it.highlight != 0 {
+			append(&v.noded, one)
+		}
 		if it.outline > 0 || it.glow > 0 || it.highlight != 0 {
 			v.masked = true
-			append(&v.marked, Run{o.mesh, at, 1, o.open})
+			v.marked_box = join_box(v.marked_box, box)
 		}
+		list := &v.fade if o.fade else &v.solid
+		if !o.fade {
+			v.solid_box = join_box(v.solid_box, box)
+			if len(list) > 0 {
+				last := &list[len(list) - 1]
+				if last.mesh == o.mesh && last.open == o.open {
+					last.count += 1
+					continue
+				}
+			}
+		}
+		append(list, one)
 	}
 	for run in v.solid {
 		if run.count == 1 && outside_view(view_proj * v.gpu_items[run.first].xform, r.meshes[run.mesh].bounds) {
@@ -531,6 +624,7 @@ view_uniform :: proc(r: ^Renderer, v: ^View_State, vp: ^core.Viewport, scale: f3
 		0, 0, 0, 1,
 	}
 	texel := span * 2 / f32(v.shadow_size)
+	v.reach = span * 2
 	u.eye = {eye.x, eye.y, eye.z, 1 if cam.ortho else 0}
 	u.light = {light.x, light.y, light.z, math.sin(cam.yaw)}
 	n := linalg.length(vp.section.xyz)
@@ -550,6 +644,7 @@ bind_scene :: proc(pass: wgpu.RenderPassEncoder, v: ^View_State) {
 
 @(private)
 draw_runs :: proc(r: ^Renderer, p: Open_Pass, v: ^View_State, runs: []Run, pipe, open_pipe: Pipe, cull: bool, skip_open := false) {
+	cast_px := f32(v.shadow_size) / max(v.reach, 1e-12)
 	current := Pipe.Prefilter
 	for &run in runs {
 		m, found := &r.meshes[run.mesh]
@@ -564,9 +659,17 @@ draw_runs :: proc(r: ^Renderer, p: Open_Pass, v: ^View_State, runs: []Run, pipe,
 			wgpu.RenderPassEncoderSetPipeline(p.handle, r.pipes[want])
 			current = want
 		}
-		bind_mesh(p.handle, m)
-		wgpu.RenderPassEncoderDrawIndexed(p.handle, m.count, run.count, 0, 0, run.first)
-		count_draw(r, p.kind, int(m.count / 3) * int(run.count))
+		level := m.pick
+		if !cull {
+			grow: f32
+			for &it in v.gpu_items[run.first:][:run.count] {
+				grow = max(grow, linalg.length(it.xform[0].xyz), linalg.length(it.xform[1].xyz), linalg.length(it.xform[2].xyz))
+			}
+			level = lod_level(m, cast_px * grow)
+		}
+		indices := bind_mesh(p.handle, m, level)
+		wgpu.RenderPassEncoderDrawIndexed(p.handle, indices, run.count, 0, 0, run.first)
+		count_draw(r, p.kind, int(indices / 3) * int(run.count))
 	}
 }
 
@@ -599,7 +702,6 @@ view_prepare :: proc(r: ^Renderer, v: ^View_State, vp: ^core.Viewport, size: [2]
 	h = hash_value(h, vp.section_on)
 	h = hash_value(h, vp.shadows)
 	h = hash_value(h, vp.grid)
-	h = hash_value(h, vp.camera)
 	h = hash_value(h, scale)
 	for &it in vp.items {
 		h = hash_bytes(h, &it.xform, size_of(it.xform))
@@ -609,11 +711,26 @@ view_prepare :: proc(r: ^Renderer, v: ^View_State, vp: ^core.Viewport, size: [2]
 		h = hash_value(h, it.highlight)
 		h = hash_value(h, it.bounds)
 	}
-	if v.drawn && h == v.view_hash && !r.force {
-		return false
+	scene := h
+	h = hash_value(h, vp.camera)
+	seen := v.seen_hash
+	v.seen_hash = h
+	if v.drawn && !r.force {
+		if h == v.view_hash {
+			return false
+		}
+		if scene == v.scene_hash && h != seen {
+			next := proj_matrix(vp.camera, f32(v.size.x) / f32(v.size.y)) * view_matrix(vp.camera)
+			if barely_moved(v.drawn_proj, next, v.bounds, v.size) {
+				r.lagging = true
+				return false
+			}
+		}
 	}
 	v.view_hash = h
+	v.scene_hash = scene
 	view_uniform(r, v, vp, scale)
+	v.drawn_proj = v.values.view_proj
 	write_uniform(r, &v.uniform, &v.values)
 	if len(v.gpu_items) == 0 {
 		append(&v.gpu_items, Gpu_Item{})
@@ -645,17 +762,23 @@ encode_thin :: proc(r: ^Renderer, v: ^View_State, cut: bool) {
 		draw_runs(r, thin, v, v.solid[:], .Prepass_Cap, .Prepass_Cut, true, true)
 	}
 	close_pass(r, thin)
-	raw := open_pass(r, .Occlusion, v.occlusion.size, {color_target(v.occlusion_raw.view)})
-	draw_screen(r, raw, .Occlusion, v.scene_group, v.occ_group)
-	close_pass(r, raw)
-	blur := open_pass(r, .Occlusion, v.occlusion.size, {color_target(v.occlusion.view)})
-	draw_screen(r, blur, .Occlusion_Blur, v.scene_group, v.blur_group)
-	close_pass(r, blur)
+	raw := open_pass(r, .Occlusion, v.occlusion.size, {color_target(v.occlusion_raw.view, {1, 1, 1, 1})})
+	raw_pixels := scissor_box(raw, v.solid_box, 4)
+	if raw_pixels > 0 {
+		draw_screen(r, raw, .Occlusion, v.scene_group, v.occ_group)
+	}
+	close_pass(r, raw, raw_pixels)
+	blur := open_pass(r, .Occlusion, v.occlusion.size, {color_target(v.occlusion.view, {1, 1, 1, 1})})
+	blur_pixels := scissor_box(blur, v.solid_box, 4)
+	if blur_pixels > 0 {
+		draw_screen(r, blur, .Occlusion_Blur, v.scene_group, v.blur_group)
+	}
+	close_pass(r, blur, blur_pixels)
 }
 
 @(private)
 encode_main :: proc(r: ^Renderer, v: ^View_State, cut, floor: bool) {
-	depth := depth_target(v.depth_ms.view, 0, v.masked)
+	depth := depth_target(v.depth_ms.view, 0, len(v.noded) > 0)
 	p := open_pass(r, .Main, v.size, {color_target(v.color_ms.view, {}, v.color.view)}, &depth)
 	bind_scene(p.handle, v)
 	wgpu.RenderPassEncoderSetBindGroup(p.handle, 1, v.surface_group)
@@ -733,13 +856,12 @@ view_encode :: proc(r: ^Renderer, v: ^View_State, vp: ^core.Viewport) {
 	encode_thin(r, v, cut)
 	encode_main(r, v, cut, floor)
 	if v.masked {
-		depth := depth_target(v.depth_ms.view, 0, false, true)
+		depth := depth_target(v.depth_ms.view, 0, false, len(v.noded) > 0)
 		p := open_pass(r, .Mask, v.size, {color_target(v.mask_ms.view, {}, v.mask.view)}, &depth)
 		bind_scene(p.handle, v)
-		all := Pipe.Mask_All_Cut if cut else Pipe.Mask_All
 		node := Pipe.Mask_Node_Cut if cut else Pipe.Mask_Node
-		draw_runs(r, p, v, v.marked[:], all, all, true)
-		draw_runs(r, p, v, v.marked[:], node, node, true)
+		draw_runs(r, p, v, v.marked[:], .Mask_All_Cut if cut else .Mask_All, .Mask_All_Cut if cut else .Mask_All_Open, true)
+		draw_runs(r, p, v, v.noded[:], node, node, true)
 		close_pass(r, p)
 		v.mask_live = true
 	} else if v.mask_live {
@@ -777,11 +899,13 @@ view_show :: proc(r: ^Renderer, p: Open_Pass, v: ^View_State, vp: ^core.Viewport
 view_show_values :: proc(r: ^Renderer, v: ^View_State, vp: ^core.Viewport, clear_color: core.Color, scale: f32) {
 	corner := linalg.round(vp.rect.xy * scale)
 	size := linalg.max(linalg.round(vp.rect.zw * scale), core.Vec2(1))
+	near := core.Vec2(2 * scale + 2 / r.governor_state.scale) / size
 	value := Show_Uniform {
 		rect   = {corner.x, corner.y, size.x, size.y},
 		clear  = clear_color,
 		accent = ACCENT,
 		look   = {vp.exposure if vp.exposure > 0 else 1, 1 if v.masked else 0, scale, 0},
+		marked = {v.marked_box.x - near.x, v.marked_box.y - near.y, v.marked_box.z + near.x, v.marked_box.w + near.y},
 	}
 	write_uniform(r, &v.show, &value)
 }

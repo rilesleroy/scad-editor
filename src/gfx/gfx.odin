@@ -53,6 +53,7 @@ Pipe :: enum u8 {
 	Floor,
 	Line_Near,
 	Mask_All,
+	Mask_All_Open,
 	Mask_All_Cut,
 	Mask_Node,
 	Mask_Node_Cut,
@@ -91,6 +92,7 @@ Renderer :: struct {
 	governor:    bool,
 	budget_ms:   f32,
 	force:       bool,
+	lod_off:     bool,
 	stats:       Stats,
 	device:      wgpu.Device,
 	queue:       wgpu.Queue,
@@ -109,6 +111,7 @@ Inner :: struct {
 	linear_out:       bool,
 	surface_stale:    bool,
 	missed:           bool,
+	lagging:          bool,
 	layouts:          [Layout]wgpu.BindGroupLayout,
 	pipes:            [Pipe]wgpu.RenderPipeline,
 	linear:           wgpu.Sampler,
@@ -122,11 +125,15 @@ Inner :: struct {
 	blank:            Target,
 	meshes:           map[u64]Mesh_Slot,
 	mesh_version:     u64,
+	lods:             Lod_Crew,
+	lod_ms:           f32,
+	lod_ready:        int,
 	materials:        Gpu_Buffer,
 	material_count:   int,
 	material_version: u64,
 	views:            [MAX_VIEWS]View_State,
 	frame_index:      u64,
+	collect_index:    u64,
 	flat:             Flat_State,
 	probe:            Probe,
 	encoder:          wgpu.CommandEncoder,
@@ -295,7 +302,9 @@ resize :: proc(r: ^Renderer, size: [2]int) {
 
 destroy :: proc(r: ^Renderer) {
 	if r.device != nil {
-		for _, &m in r.meshes {
+		lod_stop(r)
+		for id, &m in r.meshes {
+			lod_forget(r, id, &m)
 			drop_buffer(&m.vertices)
 			drop_buffer(&m.indices)
 		}

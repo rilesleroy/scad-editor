@@ -208,20 +208,27 @@ fn grid_lines(p: vec2f, step: f32, px: vec2f) -> f32 {
   return max(c.x, c.y);
 }
 
+const DISC = array<vec2f, 16>(
+  vec2f(0.17677670, 0.00000000), vec2f(-0.22577219, 0.20682582), vec2f(0.03455805, -0.39377118), vec2f(0.28457122, 0.37117276),
+  vec2f(-0.52222319, -0.09237393), vec2f(0.49469539, -0.31468471), vec2f(-0.16546593, 0.61552500), vec2f(-0.31556147, -0.60759440),
+  vec2f(0.68464216, 0.25003022), vec2f(-0.71225609, 0.29400896), vec2f(0.34335450, -0.73372862), vec2f(0.25373024, 0.80893199),
+  vec2f(-0.76474589, -0.44318588), vec2f(0.89713398, -0.19723239), vec2f(-0.54750691, 0.77877223), vec2f(-0.12648677, -0.97608970),
+);
+
 fn floor_shadow(world: vec3f) -> f32 {
   if (view.shade.z < 0.5) {
     return 1.0;
   }
   let c = view.light_proj * vec4f(world, 1.0);
   let uv = vec2f(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
+  if (any(uv <= vec2f(0.0)) || any(uv >= vec2f(1.0))) {
+    return 1.0;
+  }
   var lit = 0.0;
   for (var i = 0; i < 16; i++) {
-    let r = sqrt((f32(i) + 0.5) / 16.0);
-    let a = f32(i) * 2.39996323;
-    lit += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + r * vec2f(cos(a), sin(a)) * view.reach.z * 0.8, c.z);
+    lit += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + DISC[i] * view.reach.z * 0.8, c.z);
   }
-  let inside = all(uv > vec2f(0.0)) && all(uv < vec2f(1.0));
-  return select(1.0, lit / 16.0, inside);
+  return lit / 16.0;
 }
 
 @fragment
@@ -229,6 +236,9 @@ fn fs_floor(f: Floor) -> @location(0) vec4f {
   let p = f.world.xy;
   let px = max(fwidth(p), vec2f(1e-6));
   let away = length(p - view.ground.xy) / view.proj.w;
+  if (away >= 1.0) {
+    return vec4f(0.0);
+  }
   let fade = pow(saturate(1.0 - away), 2.0);
   let v = view_dir(f.world);
   let facing = smoothstep(0.0, 0.12, v.z);
