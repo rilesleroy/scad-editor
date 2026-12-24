@@ -105,7 +105,7 @@ run_headless :: proc() -> bool {
 	}
 	running := len(script.steps) > 0
 	for running && !state.input.input.quit {
-		result, step := script_advance(&script, &state.input, state.app.wants_frame())
+		result, step := script_advance(&script, &state.input, state.app.wants_frame() || input_pending(&state.input))
 		switch result {
 		case .Frame:
 			step_frame(size, scale, &clock, &times)

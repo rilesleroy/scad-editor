@@ -15,6 +15,13 @@ Store :: struct {
 	failed:      [dynamic]string,
 	clashed:     [dynamic]string,
 	seen:        map[string]Store_Stamp,
+	take:        proc(file: ^os.File) -> Store_Lock,
+}
+
+Store_Lock :: enum {
+	Held,
+	Busy,
+	Unsupported,
 }
 
 Store_Stamp :: struct {
@@ -71,10 +78,8 @@ store_get :: proc(name: string) -> []u8 {
 	if path == "" {
 		return nil
 	}
-	locked, held := store_lock()
-	defer if held {
-		store_unlock(locked)
-	}
+	locked, _ := store_lock()
+	defer store_unlock(locked)
 	store_see(name, store_stamp(path))
 	store_mark(&store.clashed, name, false)
 	data, err := os.read_entire_file(path, context.allocator)
@@ -136,11 +141,11 @@ store_write :: proc(name: string, data: []u8) -> bool {
 	if path == "" {
 		return false
 	}
-	locked, held := store_lock()
-	if !held {
+	locked, lock := store_lock()
+	defer store_unlock(locked)
+	if lock == .Busy {
 		return false
 	}
-	defer store_unlock(locked)
 	if store_stamp(path) != store.seen[name] {
 		store_mark(&store.clashed, name, true)
 		return false
@@ -171,25 +176,30 @@ store_write :: proc(name: string, data: []u8) -> bool {
 }
 
 STORE_LOCK :: ".lock"
-STORE_LOCK_TRIES :: 100
+STORE_LOCK_TRIES :: 10
 
-store_lock :: proc() -> (file: ^os.File, ok: bool) {
+store_lock :: proc() -> (file: ^os.File, lock: Store_Lock) {
 	opened, err := os.open(store_path(STORE_LOCK), {.Read, .Write, .Create}, {.Read_User, .Write_User})
 	if err != nil {
-		return nil, false
+		return nil, .Unsupported
 	}
-	for _ in 0 ..< STORE_LOCK_TRIES {
-		if store_lock_take(opened) {
-			return opened, true
+	take := store.take if store.take != nil else store_lock_take
+	for i in 0 ..< STORE_LOCK_TRIES {
+		if i > 0 {
+			time.sleep(5 * time.Millisecond)
 		}
-		time.sleep(5 * time.Millisecond)
+		lock = take(opened)
+		if lock != .Busy {
+			break
+		}
 	}
-	os.close(opened)
-	return nil, false
+	return opened, lock
 }
 
 store_unlock :: proc(file: ^os.File) {
-	os.close(file)
+	if file != nil {
+		os.close(file)
+	}
 }
 
 store_keep :: proc(name: string, data: []u8) {

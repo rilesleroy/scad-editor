@@ -184,10 +184,7 @@ script_advance :: proc(s: ^Script, input: ^Input_State, busy: bool) -> (result: 
 	for key in s.keys {
 		input_key(input, key, false)
 	}
-	if s.keys != {} {
-		s.keys = {}
-		input.input.mods = {}
-	}
+	s.keys = {}
 	for s.index < len(s.steps) {
 		step = s.steps[s.index]
 		if step.op == .Frames || step.op == .Settle {
@@ -208,8 +205,7 @@ script_advance :: proc(s: ^Script, input: ^Input_State, busy: bool) -> (result: 
 		case .Release:
 			input_button(input, step.button, false)
 		case .Key:
-			input.input.mods = step.mods
-			input_key(input, step.key, true)
+			input_key(input, step.key, true, step.mods)
 			s.keys += {step.key}
 		case .Text:
 			input_text(input, step.text)

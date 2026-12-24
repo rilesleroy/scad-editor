@@ -212,7 +212,7 @@ zcad_mouse :: proc "c" (x, y: f32, buttons: int) {
 	}
 	for mask, button in masks {
 		down := buttons & mask != 0
-		if down != (button in state.input.input.down) {
+		if down != input_button_held(&state.input, button) {
 			input_button(&state.input, button, down)
 		}
 	}
@@ -262,8 +262,7 @@ zcad_key :: proc "c" (name: [^]u8, length: int, down, shift, ctrl, alt, super: b
 	if super {
 		mods += {.Super}
 	}
-	state.input.input.mods = mods
-	input_key(&state.input, key_from_name(text), down)
+	input_key(&state.input, key_from_name(text), down, mods)
 }
 
 @(export)

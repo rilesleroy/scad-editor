@@ -312,8 +312,7 @@ window_event :: proc(event: ^sdl.Event) {
 			input_pinch(s, event.pinch.scale)
 		}
 	case .KEY_DOWN, .KEY_UP:
-		s.input.mods = mods_from_sdl(event.key.mod)
-		input_key(s, key_from_sdl(event.key.key), event.key.down)
+		input_key(s, key_from_sdl(event.key.key), event.key.down, mods_from_sdl(event.key.mod))
 	case .TEXT_INPUT:
 		input_text(s, string(event.text.text))
 	case .DROP_FILE:

@@ -183,3 +183,65 @@ dropped_files_arrive_one_per_frame :: proc(t: ^testing.T) {
 		platform.input_end_frame(&s)
 	}
 }
+
+@(test)
+a_slow_frame_keeps_the_order_of_events :: proc(t: ^testing.T) {
+	s := fresh()
+	defer platform.input_free(&s)
+	platform.input_mouse_move(&s, {10, 10})
+	platform.input_button(&s, .Left, true)
+	platform.input_button(&s, .Left, false)
+	platform.input_key(&s, .A, true)
+	platform.input_text(&s, "a")
+	platform.input_key(&s, .A, false)
+	platform.input_text(&s, "b")
+	platform.input_key(&s, .Enter, true)
+	platform.input_key(&s, .Enter, false)
+	platform.input_text(&s, "c")
+	platform.input_key(&s, .A, true, {.Ctrl})
+	platform.input_key(&s, .A, false, {.Ctrl})
+	platform.input_key(&s, .None, false)
+	platform.input_key(&s, .Backspace, true)
+	platform.input_key(&s, .Backspace, true)
+	platform.input_mouse_move(&s, {50, 50})
+	platform.input_button(&s, .Left, true)
+	platform.input_mouse_move(&s, {70, 50})
+	platform.input_button(&s, .Left, false)
+	Seen :: struct {
+		mouse:    core.Vec2,
+		pressed:  bool,
+		released: bool,
+		text:     string,
+		keys:     bit_set[core.Key_Code],
+		mods:     bit_set[core.Mod],
+	}
+	want := [?]Seen {
+		{mouse = {10, 10}, pressed = true, released = true},
+		{mouse = {10, 10}, text = "ab", keys = {.A}},
+		{mouse = {10, 10}, keys = {.Enter}},
+		{mouse = {10, 10}, text = "c"},
+		{mouse = {10, 10}, keys = {.A}, mods = {.Ctrl}},
+		{mouse = {50, 50}, keys = {.Backspace}},
+		{mouse = {50, 50}, pressed = true},
+		{mouse = {70, 50}, released = true},
+	}
+	for w, n in want {
+		testing.expect(t, platform.input_pending(&s))
+		platform.input_begin_frame(&s)
+		i := s.input
+		got := Seen{i.mouse, .Left in i.pressed, .Left in i.released, i.text, i.keys_pressed, i.mods}
+		testing.expectf(t, got == w, "frame %v: got %v, want %v", n, got, w)
+		platform.input_end_frame(&s)
+	}
+	testing.expect(t, !platform.input_pending(&s))
+}
+
+@(test)
+command_release_frees_every_key :: proc(t: ^testing.T) {
+	s := fresh()
+	defer platform.input_free(&s)
+	platform.input_key(&s, .Backspace, true, {.Super})
+	platform.input_end_frame(&s)
+	platform.input_key(&s, .None, false)
+	testing.expect(t, s.input.keys_down == {}, "macOS browsers send no key up while Command is held")
+}

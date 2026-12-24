@@ -213,6 +213,22 @@ store_keeps_files_and_headless_does_not :: proc(t: ^testing.T) {
 	delete(theirs)
 	testing.expect(t, !platform.store_clash("current.zcad"))
 	testing.expect(t, platform.store_set("current.zcad", big), "once read it can be replaced")
+
+	platform.store.take = proc(file: ^os.File) -> platform.Store_Lock {return .Busy}
+	began := time.tick_now()
+	testing.expect(t, !platform.store_set("current.zcad", big[:9]), "a busy lock refuses the save")
+	waited := time.duration_milliseconds(time.tick_since(began))
+	testing.expectf(t, waited < 150, "waited %v ms", waited)
+	testing.expect(t, platform.store_failed("current.zcad") && !platform.store_clash("current.zcad"), "a busy lock is not a clash")
+	platform.store.take = proc(file: ^os.File) -> platform.Store_Lock {return .Unsupported}
+	testing.expect(t, platform.store_set("current.zcad", big[:9]), "a drive without locks still saves")
+	testing.expect(t, !platform.store_failed("current.zcad"))
+	again := os.write_entire_file(platform.store_path("current.zcad"), "from another window")
+	testing.expect(t, again == nil)
+	testing.expect(t, !platform.store_set("current.zcad", big) && platform.store_clash("current.zcad"), "and still notices another window")
+	delete(platform.store_get("current.zcad"))
+	platform.store.take = nil
+	testing.expect(t, platform.store_set("current.zcad", big), "a free lock saves again")
 	platform.store.memory_only = true
 	testing.expect(t, platform.store_get("current.zcad") == nil, "a headless run starts empty")
 	testing.expect(t, platform.store_set("current.zcad", big[:3]))

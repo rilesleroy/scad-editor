@@ -29,7 +29,35 @@ Input_State :: struct {
 	leading:       u64,
 	has_leading:   bool,
 	pointer_gone:  bool,
+	acted:         bool,
+	carried:       bool,
+	waiting:       [dynamic]Input_Event,
 }
+
+Input_Kind :: enum u8 {
+	Move,
+	Leave,
+	Button,
+	Key,
+	Text,
+	Touch,
+	Release_All,
+}
+
+Input_Event :: struct {
+	kind:   Input_Kind,
+	button: core.Button,
+	key:    core.Key_Code,
+	phase:  Touch_Phase,
+	down:   bool,
+	mods:   bit_set[core.Mod],
+	id:     u64,
+	pos:    core.Vec2,
+	text:   string,
+}
+
+TYPED_KEYS :: bit_set[core.Key_Code]{.Space, .A, .C, .F, .G, .K, .N, .O, .P, .S, .V, .X, .Y, .Z, .Num1, .Num2, .Num3, .Num4, .Num5}
+COMMAND_MODS :: bit_set[core.Mod]{.Ctrl, .Alt, .Super}
 
 input_init :: proc(s: ^Input_State) {
 	s.input.mouse = NO_POINTER
@@ -46,19 +74,118 @@ input_pending :: proc(s: ^Input_State) -> bool {
 		i.wheel != {} ||
 		i.pinch != 0 ||
 		s.pointer_gone ||
+		s.carried ||
+		len(s.waiting) > 0 ||
 		i.quit \
 	)
 }
 
+input_acts :: proc(key: core.Key_Code, mods: bit_set[core.Mod]) -> bool {
+	return key != .None && (key not_in TYPED_KEYS || mods & COMMAND_MODS != {})
+}
+
+input_waits :: proc(s: ^Input_State, e: Input_Event) -> bool {
+	i := &s.input
+	clicked := i.pressed != {} || i.released != {}
+	written := len(s.text) > 0 || i.keys_pressed != {}
+	leading := s.has_leading && s.leading == e.id
+	switch e.kind {
+	case .Move:
+		return clicked && e.pos != i.mouse
+	case .Leave:
+		return false
+	case .Button:
+		return written || (clicked if e.down else e.button in i.released)
+	case .Text:
+		return clicked || s.acted
+	case .Release_All:
+		return i.keys_pressed != {}
+	case .Touch:
+		switch e.phase {
+		case .Down:
+			return clicked || written
+		case .Move:
+			return leading && clicked && e.pos != i.mouse
+		case .Up, .Cancel:
+			return leading && (written || .Left in i.released)
+		}
+	case .Key:
+		changed := e.mods ~ i.mods
+		if changed != {} && (clicked || s.acted || (written && changed & COMMAND_MODS != {})) {
+			return true
+		}
+		if e.down && e.key != .None {
+			return clicked || s.acted || (written && input_acts(e.key, e.mods))
+		}
+	}
+	return false
+}
+
+input_send :: proc(s: ^Input_State, e: Input_Event) {
+	if len(s.waiting) == 0 && !input_waits(s, e) {
+		input_apply(s, e)
+		return
+	}
+	if e.kind == .Key && e.down && input_key_held(s, e.key) {
+		return
+	}
+	kept := e
+	kept.text = strings.clone(e.text)
+	append(&s.waiting, kept)
+}
+
+input_apply :: proc(s: ^Input_State, e: Input_Event) {
+	switch e.kind {
+	case .Move:
+		s.input.is_touch = false
+		pointer_to(s, e.pos)
+	case .Leave:
+		if s.input.down == {} && !s.input.is_touch {
+			s.pointer_gone = true
+		}
+	case .Button:
+		button_to(s, e.button, e.down)
+	case .Key:
+		key_to(s, e.key, e.down, e.mods)
+	case .Text:
+		append(&s.text, e.text)
+	case .Touch:
+		touch_to(s, e.id, e.pos, e.phase)
+	case .Release_All:
+		release_all(s)
+	}
+}
+
+input_key_held :: proc(s: ^Input_State, key: core.Key_Code) -> bool {
+	#reverse for e in s.waiting {
+		if e.kind == .Key && e.key == key {
+			return e.down
+		}
+		if e.kind == .Release_All {
+			return false
+		}
+	}
+	return key in s.input.keys_down
+}
+
+input_button_held :: proc(s: ^Input_State, button: core.Button) -> bool {
+	#reverse for e in s.waiting {
+		if e.kind == .Button && e.button == button {
+			return e.down
+		}
+		if e.kind == .Release_All {
+			return false
+		}
+	}
+	return button in s.input.down
+}
+
 input_mouse_move :: proc(s: ^Input_State, pos: core.Vec2) {
-	s.input.is_touch = false
-	pointer_to(s, pos)
+	input_send(s, {kind = .Move, pos = pos})
 }
 
 input_mouse_leave :: proc(s: ^Input_State) {
-	if s.input.down == {} && !s.input.is_touch {
-		s.pointer_gone = true
-	}
+	input_send(s, {kind = .Leave})
 }
 
 pointer_to :: proc(s: ^Input_State, pos: core.Vec2) {
@@ -115,6 +242,10 @@ input_pinch :: proc(s: ^Input_State, factor: f32) {
 }
 
 input_button :: proc(s: ^Input_State, button: core.Button, down: bool) {
+	input_send(s, {kind = .Button, button = button, down = down})
+}
+
+button_to :: proc(s: ^Input_State, button: core.Button, down: bool) {
 	if down {
 		s.input.down += {button}
 		s.input.pressed += {button}
@@ -124,11 +255,20 @@ input_button :: proc(s: ^Input_State, button: core.Button, down: bool) {
 	}
 }
 
-input_key :: proc(s: ^Input_State, key: core.Key_Code, down: bool) {
+input_key :: proc(s: ^Input_State, key: core.Key_Code, down: bool, mods: bit_set[core.Mod] = {}) {
+	input_send(s, {kind = .Key, key = key, down = down, mods = mods})
+}
+
+key_to :: proc(s: ^Input_State, key: core.Key_Code, down: bool, mods: bit_set[core.Mod]) {
+	if .Super in s.input.mods && .Super not_in mods {
+		s.input.keys_down = {}
+	}
+	s.input.mods = mods
 	if key == .None {
 		return
 	}
 	if down {
+		s.acted = s.acted || input_acts(key, mods)
 		s.input.keys_down += {key}
 		s.input.keys_pressed += {key}
 	} else {
@@ -137,10 +277,14 @@ input_key :: proc(s: ^Input_State, key: core.Key_Code, down: bool) {
 }
 
 input_text :: proc(s: ^Input_State, text: string) {
-	append(&s.text, text)
+	input_send(s, {kind = .Text, text = text})
 }
 
 input_release_all :: proc(s: ^Input_State) {
+	input_send(s, {kind = .Release_All})
+}
+
+release_all :: proc(s: ^Input_State) {
 	s.input.released += s.input.down
 	s.input.down = {}
 	s.input.keys_down = {}
@@ -159,6 +303,10 @@ Touch_Phase :: enum u8 {
 }
 
 input_touch :: proc(s: ^Input_State, id: u64, pos: core.Vec2, phase: Touch_Phase) {
+	input_send(s, {kind = .Touch, id = id, pos = pos, phase = phase})
+}
+
+touch_to :: proc(s: ^Input_State, id: u64, pos: core.Vec2, phase: Touch_Phase) {
 	index := -1
 	for t, i in s.touches {
 		if t.id == id {
@@ -178,9 +326,9 @@ input_touch :: proc(s: ^Input_State, id: u64, pos: core.Vec2, phase: Touch_Phase
 			s.has_leading = true
 			s.pointer_gone = true
 			pointer_to(s, pos)
-			input_button(s, .Left, true)
+			button_to(s, .Left, true)
 		} else {
-			input_button(s, .Left, false)
+			button_to(s, .Left, false)
 		}
 	case .Move:
 		if index < 0 {
@@ -205,7 +353,7 @@ input_touch :: proc(s: ^Input_State, id: u64, pos: core.Vec2, phase: Touch_Phase
 			} else {
 				s.input.mouse = NO_POINTER
 			}
-			input_button(s, .Left, false)
+			button_to(s, .Left, false)
 			s.has_leading = false
 			s.pointer_gone = true
 		}
@@ -254,10 +402,27 @@ input_end_frame :: proc(s: ^Input_State) {
 		i.mouse = NO_POINTER
 		s.pointer_gone = false
 	}
+	s.acted = false
+	s.carried = false
+	taken := 0
+	for e in s.waiting {
+		if input_waits(s, e) {
+			break
+		}
+		input_apply(s, e)
+		delete(e.text)
+		taken += 1
+	}
+	s.carried = taken > 0
+	remove_range(&s.waiting, 0, taken)
 }
 
 input_free :: proc(s: ^Input_State) {
 	input_end_frame(s)
+	for e in s.waiting {
+		delete(e.text)
+	}
+	delete(s.waiting)
 	for d in s.drops {
 		delete(d.name)
 		delete(d.data)

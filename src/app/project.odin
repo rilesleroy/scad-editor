@@ -319,13 +319,14 @@ autosave_write :: proc(a: ^App) {
 	a.stored_meshes = meshes_print(project_meshes(a, AUTOSAVE_MESHES)[:])
 	data := project_bytes(a, AUTOSAVE_MESHES)
 	defer delete(data)
+	again := unsaved(a)
 	a.host.store_set(AUTOSAVE_NAME, data)
 	if store_clashed(a, AUTOSAVE_NAME) {
 		guest_begin(a)
 		return
 	}
 	if unsaved(a) {
-		a.autosave_at = now_of(a) + AUTOSAVE_RETRY
+		a.autosave_at = now_of(a) + (AUTOSAVE_RETRY if again else AUTOSAVE_SECONDS)
 	}
 }
 
