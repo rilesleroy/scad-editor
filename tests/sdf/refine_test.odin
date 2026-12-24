@@ -1,6 +1,7 @@
 package test_sdf
 
 import "core:testing"
+import "core:time"
 import "z:core"
 import "z:sdf"
 
@@ -12,8 +13,16 @@ run_mesher :: proc(m: ^sdf.Mesher, k: ^Kit, s: sdf.Settings) -> core.Tape {
 }
 
 furthest :: proc(tape: ^core.Tape, m: ^core.Mesh) -> (worst: f32) {
-	for v in m.vertices {
-		worst = max(worst, abs(sdf.eval(tape, v.pos)))
+	points := make([]core.Vec3, len(m.vertices))
+	defer delete(points)
+	for v, i in m.vertices {
+		points[i] = v.pos
+	}
+	out := make([]f32, len(points))
+	defer delete(out)
+	sdf.eval_points(tape, points, out)
+	for d in out {
+		worst = max(worst, abs(d))
 	}
 	return
 }
@@ -40,7 +49,8 @@ thin_walls_are_refined :: proc(t: ^testing.T) {
 		report := manifold(&m.result)
 		testing.expectf(t, report.open == 0 && report.repeated == 0, "round %d: %v", round, report)
 		testing.expectf(t, abs(got - want) < want * 0.01, "round %d: volume %v want %v", round, got, want)
-		testing.expectf(t, furthest(&tape, &m.result) < 0.02, "round %d: a vertex is %v off the surface", round, furthest(&tape, &m.result))
+		far := furthest(&tape, &m.result)
+		testing.expectf(t, far < 0.02, "round %d: a vertex is %v off the surface", round, far)
 		testing.expectf(t, m.stats.refined > 0 && !m.stats.capped, "round %d: refined %d capped %v", round, m.stats.refined, m.stats.capped)
 	}
 }
@@ -60,7 +70,8 @@ thin_voids_keep_vertices_on_the_walls :: proc(t: ^testing.T) {
 		want := f64(20 * 16 * 12 - 16 * 12 * 0.3)
 		got := sdf.mass_props(&m.result, 1).volume
 		testing.expectf(t, abs(got - want) < 57.6 * 0.03, "round %d: volume %v want %v", round, got, want)
-		testing.expectf(t, furthest(&tape, &m.result) < 0.02, "round %d: a vertex is %v off the surface", round, furthest(&tape, &m.result))
+		far := furthest(&tape, &m.result)
+		testing.expectf(t, far < 0.02, "round %d: a vertex is %v off the surface", round, far)
 	}
 }
 
@@ -116,4 +127,86 @@ refined_edits_equal_full_remesh :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, refined == 8 && reused >= 6, "round %d: %d refined, %d reused", round, refined, reused)
 	}
+}
+
+@(test)
+hopeless_walls_are_not_refined :: proc(t: ^testing.T) {
+	seed(t, 94)
+	for round in 0 ..< 6 {
+		k := kit_make({30, 30, 30})
+		defer kit_free(&k)
+		q := placed(&k, random_rigid(3) if round > 0 else UNIT)
+		if round % 2 == 0 {
+			shape(&k, .Wedge, q, 1, 20, 18, 1)
+		} else {
+			shape(&k, .Box, q, 1, 20, 18, 0.02, 0)
+		}
+		m: sdf.Mesher
+		sdf.mesher_init(&m)
+		defer sdf.mesher_free(&m)
+		run_mesher(&m, &k, {cell = 0.8, threads = 1, no_refine = true})
+		plain := m.stats
+		fresh: sdf.Mesher
+		sdf.mesher_init(&fresh)
+		defer sdf.mesher_free(&fresh)
+		run_mesher(&fresh, &k, {cell = 0.8, threads = 1})
+		testing.expectf(t, fresh.stats.capped && fresh.stats.refined == 0, "round %d: refined %d capped %v", round, fresh.stats.refined, fresh.stats.capped)
+		testing.expectf(t, fresh.stats.bricks_built == plain.bricks_built, "round %d: built %d bricks, %d without refining", round, fresh.stats.bricks_built, plain.bricks_built)
+		testing.expectf(t, same_mesh(&m.result, &fresh.result), "round %d: the meshes differ", round)
+	}
+}
+
+@(test)
+walls_jump_to_the_cell_they_need :: proc(t: ^testing.T) {
+	Case :: struct {
+		thick: f32,
+		cell:  f32,
+	}
+	for c in ([3]Case{{0.7, 0.5}, {0.3, 0.25}, {0.15, 0.125}}) {
+		k := kit_make({30, 30, 30})
+		defer kit_free(&k)
+		shape(&k, .Box, moved(&k, 0, 0, 0.7913), 1, 10, 8, c.thick * 0.5, 0)
+		m: sdf.Mesher
+		sdf.mesher_init(&m)
+		defer sdf.mesher_free(&m)
+		run_mesher(&m, &k, {cell = 1, threads = 1})
+		testing.expectf(t, m.stats.cell == c.cell && m.stats.refined == 1 && !m.stats.capped, "%v thick: cell %v after %d refinements, capped %v", c.thick, m.stats.cell, m.stats.refined, m.stats.capped)
+	}
+}
+
+@(test)
+steps_keep_to_their_budget_while_refining :: proc(t: ^testing.T) {
+	BUDGET :: 2.0
+	k := kit_make({30, 30, 30})
+	defer kit_free(&k)
+	q := placed(&k, random_rigid(3))
+	join(&k, .Subtract, shape(&k, .Box, q, 1, 14, 12, 10, 0), shape(&k, .Box, q, 1, 13.85, 11.85, 9.85, 0))
+	tape := kit_tape(&k)
+	whole := sdf.mesh_now(&tape, {cell = 1, threads = 1})
+	defer core.mesh_destroy(&whole)
+	best := max(f64)
+	for _ in 0 ..< 4 {
+		m: sdf.Mesher
+		sdf.mesher_init(&m)
+		defer sdf.mesher_free(&m)
+		sdf.mesh_begin(&m, &tape, {cell = 1, threads = 1})
+		steps, inside := 0, 0
+		worst, total := 0.0, 0.0
+		for done := false; !done; {
+			inside += 1 if m.phase == .Refine else 0
+			from := time.tick_now()
+			done = sdf.mesh_step(&m, BUDGET)
+			took := time.duration_milliseconds(time.tick_since(from))
+			worst = max(worst, took)
+			total += took
+			steps += 1
+		}
+		best = min(best, (worst - BUDGET) / total)
+		testing.expect(t, same_mesh(&m.result, &whole))
+		testing.expectf(t, m.stats.refined > 0 && inside > 3, "refined %d, %d of %d steps inside a finer level", m.stats.refined, inside, steps)
+		if best < 0.1 {
+			break
+		}
+	}
+	testing.expectf(t, best < 0.1, "the longest step runs over its budget by %.2f of the whole mesh", best)
 }

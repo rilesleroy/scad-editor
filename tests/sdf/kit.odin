@@ -136,13 +136,24 @@ Manifold_Report :: struct {
 	fans:       int,
 }
 
-Edge_Use :: struct {
-	forward:  int,
-	backward: int,
+Half_Edge :: struct {
+	to:   int,
+	next: int,
+}
+
+count_to :: proc(edges: []Half_Edge, to: int) -> (count, first: int) {
+	first = -1
+	for e, i in edges {
+		if e.to == to {
+			first = i if first < 0 else first
+			count += 1
+		}
+	}
+	return
 }
 
 manifold :: proc(m: ^core.Mesh) -> (r: Manifold_Report) {
-	ids := make(map[core.Vec3]int)
+	ids := make(map[core.Vec3]int, len(m.vertices))
 	defer delete(ids)
 	corner := make([]int, len(m.indices))
 	defer delete(corner)
@@ -155,14 +166,8 @@ manifold :: proc(m: ^core.Mesh) -> (r: Manifold_Report) {
 		}
 		corner[k] = at
 	}
-	uses := make(map[[2]int]Edge_Use)
-	defer delete(uses)
-	incident := make([]int, len(ids))
-	defer delete(incident)
-	next := make(map[[2]int]int)
-	defer delete(next)
-	start := make([]int, len(ids))
-	defer delete(start)
+	from := make([]int, len(ids) + 1)
+	defer delete(from)
 	for t := 0; t < len(corner); t += 3 {
 		c := [3]int{corner[t], corner[t + 1], corner[t + 2]}
 		r.triangles += 1
@@ -170,41 +175,56 @@ manifold :: proc(m: ^core.Mesh) -> (r: Manifold_Report) {
 			r.degenerate += 1
 			continue
 		}
-		for k in 0 ..< 3 {
-			a, b := c[k], c[(k + 1) % 3]
-			u := uses[{min(a, b), max(a, b)}]
-			if a < b {
-				u.forward += 1
-			} else {
-				u.backward += 1
-			}
-			uses[{min(a, b), max(a, b)}] = u
-			incident[a] += 1
-			next[{a, b}] = c[(k + 2) % 3]
-			start[a] = b
-		}
-	}
-	for _, u in uses {
-		if u.forward != u.backward {
-			r.open += 1
-		} else if u.forward != 1 {
-			r.repeated += 1
+		for v in c {
+			from[v + 1] += 1
 		}
 	}
 	for v in 0 ..< len(ids) {
-		if incident[v] == 0 {
+		from[v + 1] += from[v]
+	}
+	edges := make([]Half_Edge, from[len(ids)])
+	defer delete(edges)
+	filled := make([]int, len(ids))
+	defer delete(filled)
+	for t := 0; t < len(corner); t += 3 {
+		c := [3]int{corner[t], corner[t + 1], corner[t + 2]}
+		if c[0] == c[1] || c[1] == c[2] || c[0] == c[2] {
 			continue
 		}
-		at, count := start[v], 0
+		for k in 0 ..< 3 {
+			a := c[k]
+			edges[from[a] + filled[a]] = {c[(k + 1) % 3], c[(k + 2) % 3]}
+			filled[a] += 1
+		}
+	}
+	for a in 0 ..< len(ids) {
+		around := edges[from[a]:from[a + 1]]
+		if len(around) == 0 {
+			continue
+		}
+		for e, i in around {
+			ahead, first := count_to(around, e.to)
+			back, _ := count_to(edges[from[e.to]:from[e.to + 1]], a)
+			if first != i || (a > e.to && back > 0) {
+				continue
+			}
+			if ahead != back {
+				r.open += 1
+			} else if ahead != 1 {
+				r.repeated += 1
+			}
+		}
+		begin := around[len(around) - 1].to
+		at, count := begin, 0
 		for {
-			n, ok := next[{v, at}]
+			_, i := count_to(around, at)
 			count += 1
-			if !ok || n == start[v] || count > incident[v] {
+			if i < 0 || around[i].next == begin || count > len(around) {
 				break
 			}
-			at = n
+			at = around[i].next
 		}
-		if count != incident[v] {
+		if count != len(around) {
 			r.fans += 1
 		}
 	}

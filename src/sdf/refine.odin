@@ -13,13 +13,16 @@ SIZABLE :: f32(0.02)
 WALL_BATCH :: CHUNK * W / 2
 
 @(private)
+Thin_Count :: [REFINE_LEVELS + 1]u32
+
+@(private)
 Gap_Edge :: struct {
 	sample: u16,
 	axis:   u8,
 }
 
 @(private)
-thin_walls :: #force_inline proc "contextless" (w: ^Worker, code: []Instruction, constants: [^]f32, origin: [3]i32, grid: ^Grid, d: [^]f32) -> (found: int) {
+thin_walls :: #force_inline proc "contextless" (w: ^Worker, code: []Instruction, constants: [^]f32, origin: [3]i32, grid: ^Grid, d: [^]f32) -> (found: Thin_Count) {
 	list: [WALL_BATCH]Gap_Edge = ---
 	count := 0
 	#no_bounds_check for axis in 0 ..< 3 {
@@ -96,7 +99,7 @@ probe_points :: proc "contextless" (w: ^Worker, code: []Instruction, constants: 
 }
 
 @(private)
-confirm_walls :: proc "contextless" (w: ^Worker, code: []Instruction, constants: [^]f32, origin: [3]i32, grid: ^Grid, list: []Gap_Edge) -> (found: int) {
+confirm_walls :: proc "contextless" (w: ^Worker, code: []Instruction, constants: [^]f32, origin: [3]i32, grid: ^Grid, list: []Gap_Edge) -> (found: Thin_Count) {
 	#no_bounds_check {
 		for e, i in list {
 			edge_point(w, i * 2, origin, grid, e, 0)
@@ -105,6 +108,7 @@ confirm_walls :: proc "contextless" (w: ^Worker, code: []Instruction, constants:
 		g := probe_points(w, code, constants, len(list) * 2)
 		gd, gx, gy, gz := ([^]f32)(g.d), ([^]f32)(g.x), ([^]f32)(g.y), ([^]f32)(g.z)
 		inside: [WALL_BATCH]bool
+		level: [WALL_BATCH]u8
 		live := 0
 		for e, i in list {
 			n: [2]core.Vec3
@@ -131,16 +135,23 @@ confirm_walls :: proc "contextless" (w: ^Worker, code: []Instruction, constants:
 				continue
 			}
 			inside[live] = t[0] < 0
+			level[live] = 0
+			for k in 1 ..= REFINE_LEVELS {
+				if (to - from) * f32(int(1) << uint(k)) >= 1 {
+					level[live] = u8(k)
+					break
+				}
+			}
 			edge_point(w, live, origin, grid, e, (from + to) * 0.5)
 			live += 1
 		}
 		if live == 0 {
-			return 0
+			return
 		}
 		g = probe_points(w, code, constants, live)
 		gd = ([^]f32)(g.d)
 		for i in 0 ..< live {
-			found += 1 if (gd[i] < 0) != inside[i] else 0
+			found[level[i]] += 1 if (gd[i] < 0) != inside[i] else 0
 		}
 	}
 	return
@@ -167,22 +178,44 @@ too_thin :: proc "contextless" (m: ^Mesher) -> bool {
 }
 
 @(private)
-may_refine :: proc "contextless" (m: ^Mesher) -> bool {
+may_refine :: proc "contextless" (m: ^Mesher, levels: int) -> bool {
 	most := m.settings.max_triangles if m.settings.max_triangles > 0 else REFINE_TRIANGLES
-	return m.depth < REFINE_LEVELS && m.stats.triangles * 4 <= most && cell_fits(&m.bounds, m.grid.cell * 0.5, &m.settings)
+	return m.depth + levels <= REFINE_LEVELS && m.stats.triangles << uint(2 * levels) <= most && cell_fits(&m.bounds, m.grid.cell / f32(int(1) << uint(levels)), &m.settings)
 }
 
 @(private)
-refine_begin :: proc(m: ^Mesher) {
+levels_needed :: proc "contextless" (m: ^Mesher) -> int {
+	if m.stats.thin * REFINE_SHARE > m.stats.vertices {
+		left := m.stats.thin
+		for k in 1 ..= REFINE_LEVELS {
+			if !may_refine(m, k) {
+				break
+			}
+			left -= m.thin[k]
+			if left * REFINE_SHARE <= m.stats.vertices {
+				return k
+			}
+		}
+		return 0
+	}
+	if m.depth > 0 && m.stats.inward * 4 >= m.folds * 3 {
+		return 0
+	}
+	return 1 if may_refine(m, 1) else 0
+}
+
+@(private)
+refine_begin :: proc(m: ^Mesher, levels: int) {
 	if m.finer == nil {
 		m.finer = new(Mesher, m.allocator)
 		mesher_init(m.finer, m.allocator)
 	}
 	f := m.finer
-	f.depth = m.depth + 1
+	f.depth = m.depth + levels
+	f.folds = m.stats.inward if m.stats.thin * REFINE_SHARE <= m.stats.vertices else max(int) / 4
 	f.no_prune, f.no_flat = m.no_prune, m.no_flat
 	s := m.settings
-	s.cell = m.grid.cell * 0.5
+	s.cell = m.grid.cell / f32(int(1) << uint(levels))
 	context.allocator = locked_allocator(&f.locked)
 	prepare(f, s)
 	f.program = m.program

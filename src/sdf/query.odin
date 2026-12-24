@@ -136,15 +136,41 @@ eval_grid :: proc(t: ^core.Tape, origin: core.Vec3, step: f32, n: [3]int, out: [
 				}
 			}
 		}
-		d := distance_kernel(
-			probe.builder.code[:],
-			raw_data(probe.builder.constants),
-			{&x.v[0], &y.v[0], &z.v[0]},
-			raw_data(probe.regs.points),
-			raw_data(probe.regs.dists),
-			batches(count),
-		)
-		copy(out[from:from + count], ([^]f32)(d)[:count])
+		probe_batch(&probe, &x, &y, &z, out[from:from + count])
+	}
+}
+
+@(private)
+probe_batch :: proc(p: ^Probe, x, y, z: ^Wide(GRID_BATCHES), out: []f32) {
+	d := distance_kernel(
+		p.builder.code[:],
+		raw_data(p.builder.constants),
+		{&x.v[0], &y.v[0], &z.v[0]},
+		raw_data(p.regs.points),
+		raw_data(p.regs.dists),
+		batches(len(out)),
+	)
+	copy(out, ([^]f32)(d)[:len(out)])
+}
+
+eval_points :: proc(t: ^core.Tape, points: []core.Vec3, out: []f32) {
+	total := min(len(points), len(out))
+	probe: Probe
+	probe_make(&probe, t, GRID_BATCHES)
+	defer probe_free(&probe)
+	x, y, z: Wide(GRID_BATCHES)
+	for from := 0; from < total; from += GRID_BATCHES * W {
+		part := out[from:min(from + GRID_BATCHES * W, total)]
+		if !probe.ok {
+			for &d in part {
+				d = FAR
+			}
+			continue
+		}
+		for i in 0 ..< len(part) {
+			x.f[i], y.f[i], z.f[i] = points[from + i].x, points[from + i].y, points[from + i].z
+		}
+		probe_batch(&probe, &x, &y, &z, part)
 	}
 }
 

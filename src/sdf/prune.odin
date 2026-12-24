@@ -69,7 +69,7 @@ pick_face :: #force_inline proc "contextless" (b: Lane_Box, axis: int, source: F
 KEEP :: max(u32)
 
 @(private)
-prune_program :: proc(code: []Instruction, constants: [^]f32, store: [^]f32, lane: int, margin: f32, s: ^Prune_Scratch, out: ^[dynamic]Instruction) {
+prune_program :: proc(code: []Instruction, constants: [^]f32, store: [^]f32, lane: int, margin: f32, s: ^Prune_Scratch, out: ^[dynamic]Instruction, depth := f32(0)) {
 	n := len(code)
 	if len(s.lo) < n {
 		resize(&s.lo, n * 2)
@@ -81,7 +81,7 @@ prune_program :: proc(code: []Instruction, constants: [^]f32, store: [^]f32, lan
 	#no_bounds_check for i in 0 ..< n {
 		s.alive[i] = false
 	}
-	demand(s, u32(n - 1), 0, 0)
+	demand(s, u32(n - 1), -depth, 0)
 	kept := 0
 	#no_bounds_check for i := n - 1; i > 0; i -= 1 {
 		if !s.alive[i] {

@@ -129,13 +129,16 @@ push_triangle :: #force_inline proc "contextless" (out: [^]u32, n: int, a, b, c:
 	return n + 3
 }
 
-MID_CORNER :: 8
+@(private)
+beside :: #force_inline proc "contextless" (a, b: u8) -> bool {
+	return ((a << 1 | a >> 3 | a >> 1 | a << 3) & 15) & b != 0
+}
 
 @(private)
-push_ring :: proc "contextless" (near: ^[8]^Brick, ring: ^[8]u32, cells: ^[8]int, count, usual: int, out: [^]u32, from: int, flip: bool) -> int {
+push_ring :: proc "contextless" (near: ^[8]^Brick, ring: ^[8]u32, cells: ^[8]u8, count, usual: int, out: [^]u32, from: int, flip: bool) -> int {
 	#no_bounds_check {
 		at: [8]core.Vec3
-		owner: [8]int
+		owner: [8]u8
 		facing: core.Vec3
 		for i in 0 ..< count {
 			at[i] = position_of(near, ring[(usual + i) % count])
@@ -164,8 +167,7 @@ push_ring :: proc "contextless" (near: ^[8]^Brick, ring: ^[8]u32, cells: ^[8]int
 						apex[i][j] = u8(k)
 					}
 				}
-				side_by_side := owner[i] != MID_CORNER && owner[j] != MID_CORNER && (owner[i] + owner[j]) & 1 != 0
-				if side_by_side && span < count - 1 {
+				if span < count - 1 && beside(owner[i], owner[j]) {
 					best = -1e30
 				}
 				score[i][j] = best
@@ -209,18 +211,26 @@ stitch_edge :: #force_inline proc "contextless" (near: ^[8]^Brick, out: [^]u32, 
 		mids := [4]u32{corner_mid(&c[1], u, edges[1]), corner_mid(&c[2], v, edges[2]), corner_mid(&c[2], u, edges[2]), corner_mid(&c[3], v, edges[3])}
 		if mids[0] & mids[1] & mids[2] & mids[3] != MISSING {
 			ring: [8]u32
-			cells: [8]int
+			cells: [8]u8
 			count, start := 0, 0
 			for k in 0 ..< 4 {
-				ring[count] = c[k].ref
-				cells[count] = k
-				count += 1
+				if count > 0 && ring[count - 1] == c[k].ref {
+					cells[count - 1] |= 1 << uint(k)
+				} else {
+					ring[count] = c[k].ref
+					cells[count] = 1 << uint(k)
+					count += 1
+				}
 				if mids[k] != MISSING {
 					start = count
 					ring[count] = mids[k]
-					cells[count] = MID_CORNER
+					cells[count] = 0
 					count += 1
 				}
+			}
+			if ring[count - 1] == ring[0] {
+				count -= 1
+				cells[0] |= cells[count]
 			}
 			return push_ring(near, &ring, &cells, count, start, out, n, flip)
 		}
@@ -252,7 +262,7 @@ MAX_EDGE_INDICES :: 18
 @(private)
 brick_stitch :: #force_inline proc(w: ^Worker, near: ^[8]^Brick, cell: f32) {
 	brick := near[0]
-	flat := brick.state == .Flat
+	flat := brick.state == .Flat || brick.merged
 	rows := brick.rows
 	clear(&w.indices)
 	n := 0

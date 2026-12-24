@@ -98,6 +98,8 @@ Mesher :: struct {
 	bounds:     core.Aabb,
 	depth:      int,
 	finer:      ^Mesher,
+	thin:       [REFINE_LEVELS + 1]int,
+	folds:      int,
 	result:     core.Mesh,
 	stats:      Mesh_Stats,
 }
@@ -637,13 +639,16 @@ stitch_block :: #force_inline proc(m: ^Mesher, w: ^Worker, b: ^Block) {
 }
 
 @(private)
-layout :: proc(m: ^Mesher) -> (refine: bool) {
+layout :: proc(m: ^Mesher) -> (refine: int) {
+	m.thin = {}
 	vertices, indices := u32(0), u32(0)
 	bounds := core.EMPTY_AABB
 	for at in m.order {
 		b := &m.blocks[at]
 		for &brick in b.bricks {
-			m.stats.thin += int(brick.thin)
+			for n, k in brick.thin {
+				m.thin[k] += int(n)
+			}
 			if brick.state != .Flat && brick.state != .Full {
 				continue
 			}
@@ -654,8 +659,11 @@ layout :: proc(m: ^Mesher) -> (refine: bool) {
 			indices += brick.index_count
 			bounds = core.aabb_union(bounds, brick.bounds)
 			m.stats.bricks += 1
-			m.stats.bricks_flat += 1 if brick.state == .Flat else 0
+			m.stats.bricks_flat += 1 if brick.state == .Flat || brick.merged else 0
 		}
+	}
+	for n in m.thin {
+		m.stats.thin += n
 	}
 	m.stats.blocks = len(m.order)
 	m.stats.bricks_built = 0
@@ -667,15 +675,15 @@ layout :: proc(m: ^Mesher) -> (refine: bool) {
 	m.stats.vertices = int(vertices)
 	m.stats.triangles = int(indices / 3)
 	if !m.settings.no_refine && too_thin(m) {
-		if may_refine(m) {
-			return true
+		if levels := levels_needed(m); levels > 0 {
+			return levels
 		}
 		m.stats.capped = true
 	}
 	non_zero_resize(&m.result.vertices, int(vertices))
 	non_zero_resize(&m.result.indices, int(indices))
 	m.result.bounds = bounds
-	return false
+	return 0
 }
 
 COPY_GROUP :: 32
@@ -760,9 +768,9 @@ mesh_step :: proc(m: ^Mesher, budget_ms: f64) -> (done: bool) {
 			}
 			m.phase = .Layout
 		case .Layout:
-			if layout(m) {
+			if levels := layout(m); levels > 0 {
 				tidy(m)
-				refine_begin(m)
+				refine_begin(m, levels)
 				m.phase = .Refine
 				break
 			}

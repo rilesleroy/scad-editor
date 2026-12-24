@@ -55,6 +55,8 @@ rays_hit_spheres :: proc(t: ^testing.T) {
 @(test)
 rays_hit_random_trees :: proc(t: ^testing.T) {
 	seed(t, 61)
+	points: [1500]core.Vec3
+	depths: [1500]f32
 	for _ in 0 ..< 30 {
 		k := random_tree(5, true)
 		defer kit_free(&k)
@@ -64,10 +66,13 @@ rays_hit_random_trees :: proc(t: ^testing.T) {
 			d := linalg.normalize(random_point(8) - o)
 			hit, dist := sdf.raycast(&tape, o, d, 100)
 			first := f32(-1)
-			for i in 0 ..< 1500 {
-				s := f32(i) * 0.04
-				if p := o + d * s; max(abs(p.x), abs(p.y), abs(p.z)) <= 16 && sdf.eval(&tape, p) < -1e-3 {
-					first = s
+			for &p, i in points {
+				p = o + d * (f32(i) * 0.04)
+			}
+			sdf.eval_points(&tape, points[:], depths[:])
+			for p, i in points {
+				if max(abs(p.x), abs(p.y), abs(p.z)) <= 16 && depths[i] < -1e-3 {
+					first = f32(i) * 0.04
 					break
 				}
 			}

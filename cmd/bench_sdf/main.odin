@@ -115,7 +115,7 @@ median :: proc(times: []f64) -> f64 {
 
 measure :: proc(m: ^Model, cell: f32, threads: int) {
 	cold, warm: [RUNS]f64
-	triangles, built, total := 0, 0, 0
+	triangles, built, total, flat := 0, 0, 0, 0
 	error := 0.0
 	for i in 0 ..< RUNS {
 		mesher := new(sdf.Mesher)
@@ -126,6 +126,7 @@ measure :: proc(m: ^Model, cell: f32, threads: int) {
 		cold[i] = run(mesher, &tape, cell, threads)
 		triangles = len(mesher.result.indices) / 3
 		total = mesher.stats.bricks_built
+		flat = mesher.stats.bricks_flat
 		error = sdf.mass_props(&mesher.result, 1).volume / m.volume - 1
 		m.params[m.edit] += m.shift
 		warm[i] = run(mesher, &tape, cell, threads)
@@ -133,18 +134,20 @@ measure :: proc(m: ^Model, cell: f32, threads: int) {
 		m.params[m.edit] -= m.shift
 	}
 	fast := slice.min(cold[:])
-	middle := median(cold[:])
+	middle, edited := median(cold[:]), median(warm[:])
 	fmt.printfln(
-		"%-28s cell %.3f threads %d  cold %7.2f ms (best %7.2f)  %6.1fx old  warm %6.2f ms  bricks %d/%d  %7d tris  volume %+.4f%%",
+		"%-28s cell %.3f threads %d  cold %7.2f ms (best %7.2f) %6.1fx old  warm edit %6.2f ms %7.1fx old  rebuilt %d of %d bricks, %d flat  %7d tris  volume %+.4f%%",
 		m.name,
 		cell,
 		threads,
 		middle,
 		fast,
 		m.old_ms / middle,
-		median(warm[:]),
+		edited,
+		m.old_ms / edited,
 		built,
 		total,
+		flat,
 		triangles,
 		error * 100,
 	)

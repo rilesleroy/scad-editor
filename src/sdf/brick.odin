@@ -46,8 +46,9 @@ Brick :: struct {
 	index_count: u32,
 	first_vertex: u32,
 	first_index:  u32,
-	thin:      u32,
+	thin:      Thin_Count,
 	inward:    u32,
+	merged:    bool,
 	state:     Brick_State,
 }
 
@@ -105,6 +106,7 @@ Worker :: struct {
 	edge_index: [3][SAMPLES]u16,
 
 	cell_slot:  [PAD * PAD * PAD]u16,
+	cell_plane: [PAD * PAD * PAD]u8,
 	sums:       [MAX_SLOTS]Accumulator,
 	slot_cell:  [MAX_SLOTS]u16,
 	slot_case:  [MAX_SLOTS]u16,
@@ -346,7 +348,7 @@ part_blends :: proc "contextless" (w: ^Worker, code: []Instruction, constants: [
 		for i in count ..< batches(count) * W {
 			w.tx.f[i], w.ty.f[i], w.tz.f[i] = w.tx.f[count - 1], w.ty.f[count - 1], w.tz.f[count - 1]
 		}
-		g := gradient_base(code, constants, {&w.tx.v[0], &w.ty.v[0], &w.tz.v[0]}, store, batches(count))
+		g := gradient_kernel(code, constants, {&w.tx.v[0], &w.ty.v[0], &w.tz.v[0]}, store, batches(count))
 		gd, gx, gy, gz, gl := ([^]f32)(g.d), ([^]f32)(g.x), ([^]f32)(g.y), ([^]f32)(g.z), ([^]u32)(g.label)
 		for i in 0 ..< count {
 			if gl[i] & BLENDED != 0 {
@@ -461,7 +463,7 @@ refine_crossings :: proc "contextless" (w: ^Worker, code: []Instruction, constan
 			for i in count ..< batches(count) * W {
 				w.tx.f[i], w.ty.f[i], w.tz.f[i] = w.tx.f[count - 1], w.ty.f[count - 1], w.tz.f[count - 1]
 			}
-			g := gradient_base(code, constants, {&w.tx.v[0], &w.ty.v[0], &w.tz.v[0]}, store, batches(count))
+			g := gradient_kernel(code, constants, {&w.tx.v[0], &w.ty.v[0], &w.tz.v[0]}, store, batches(count))
 			gd, gx, gy, gz, gl := ([^]f32)(g.d), ([^]f32)(g.x), ([^]f32)(g.y), ([^]f32)(g.z), ([^]u32)(g.label)
 			for i in 0 ..< count {
 				c := int(w.pick[i])
@@ -511,7 +513,7 @@ bridge_faces :: proc "contextless" (w: ^Worker, code: []Instruction, constants: 
 		py.f[i] = p.y * grid.cell + grid.offset.y
 		pz.f[i] = p.z * grid.cell + grid.offset.z
 	}
-	d := ([^]f32)(distance_base(code, constants, {&px.v[0], &py.v[0], &pz.v[0]}, raw_data(w.registers.points), raw_data(w.registers.dists), 8 / W))
+	d := ([^]f32)(distance_kernel(code, constants, {&px.v[0], &py.v[0], &pz.v[0]}, raw_data(w.registers.points), raw_data(w.registers.dists), 8 / W))
 	bridged := u8(0)
 	for i in 0 ..< 6 {
 		if d[i] < 0 {
@@ -725,6 +727,54 @@ nearest_on_crease :: proc "contextless" (base, centre, u, fallback: core.Vec3) -
 }
 
 @(private)
+aim_crease :: #force_inline proc "contextless" (w: ^Worker, slot: int) -> bool {
+	#no_bounds_check {
+		w.corner[slot] = false
+		if w.spread.f[slot] <= CREASE_SPREAD || w.pointed.f[slot] >= 2e-3 {
+			return false
+		}
+		w.corner_at[slot] = {w.vx.f[slot], w.vy.f[slot], w.vz.f[slot]}
+		u := core.Vec3{w.ux.f[slot], w.uy.f[slot], w.uz.f[slot]}
+		l := math.sqrt(dot3(u, u))
+		if l <= 1e-12 {
+			return false
+		}
+		u /= l
+		w.ux.f[slot], w.uy.f[slot], w.uz.f[slot] = u.x, u.y, u.z
+		return true
+	}
+}
+
+@(private)
+is_smooth :: proc "contextless" (code: []Instruction, constants: [^]f32, cell: f32) -> bool {
+	#no_bounds_check for ins in code {
+		c := constants[ins.c:]
+		#partial switch ins.op {
+		case .Input, .Rigid, .Move, .Reflect, .Face, .Prism_Face, .Plane, .Inner, .Negate:
+		case .Sphere, .Side, .Circle2:
+			if c[0] < cell {
+				return false
+			}
+		case .Box:
+			if c[3] < cell {
+				return false
+			}
+		case .Cylinder, .Rect2, .Slot2:
+			if c[2] < cell {
+				return false
+			}
+		case .Torus:
+			if c[1] < cell || c[0] < c[1] + cell {
+				return false
+			}
+		case:
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
 find_corners :: proc "contextless" (w: ^Worker, code: []Instruction, constants: [^]f32, origin: [3]i32, grid: ^Grid, slots: int) {
 	xs, ys, zs := ([^]f32)(&w.px), ([^]f32)(&w.py), ([^]f32)(&w.pz)
 	start := core.Vec3{f32(origin.x) + 4, f32(origin.y) + 4, f32(origin.z) + 4}
@@ -732,17 +782,9 @@ find_corners :: proc "contextless" (w: ^Worker, code: []Instruction, constants: 
 		list: [CREASE_GROUP]u16 = ---
 		count := 0
 		for next < slots && count < CREASE_GROUP {
-			w.corner[next] = false
-			if w.spread.f[next] > CREASE_SPREAD && w.pointed.f[next] < 2e-3 {
-				w.corner_at[next] = {w.vx.f[next], w.vy.f[next], w.vz.f[next]}
-				u := core.Vec3{w.ux.f[next], w.uy.f[next], w.uz.f[next]}
-				l := math.sqrt(dot3(u, u))
-				if l > 1e-12 {
-					u /= l
-					w.ux.f[next], w.uy.f[next], w.uz.f[next] = u.x, u.y, u.z
-					list[count] = u16(next)
-					count += 1
-				}
+			if aim_crease(w, next) {
+				list[count] = u16(next)
+				count += 1
 			}
 			next += 1
 		}
@@ -771,7 +813,7 @@ find_corners :: proc "contextless" (w: ^Worker, code: []Instruction, constants: 
 		for i in points ..< batches(points) * W {
 			xs[i], ys[i], zs[i] = xs[points - 1], ys[points - 1], zs[points - 1]
 		}
-		d := ([^]f32)(distance_base(code, constants, {&w.px[0], &w.py[0], &w.pz[0]}, raw_data(w.registers.points), raw_data(w.registers.dists), batches(points)))
+		d := ([^]f32)(distance_kernel(code, constants, {&w.px[0], &w.py[0], &w.pz[0]}, raw_data(w.registers.points), raw_data(w.registers.dists), batches(points)))
 		creases: [CREASE_GROUP * 4]Crease = ---
 		found := 0
 		for i in 0 ..< count {
@@ -815,7 +857,7 @@ cut_creases :: proc "contextless" (w: ^Worker, code: []Instruction, constants: [
 			x[lane], y[lane], z[lane] = p.x, p.y, p.z
 		}
 		px, py, pz := transmute(V)x, transmute(V)y, transmute(V)z
-		g := gradient_base(code, constants, {&px, &py, &pz}, raw_data(w.store), 1)
+		g := gradient_kernel(code, constants, {&px, &py, &pz}, raw_data(w.store), 1)
 		gd, gx, gy, gz := ([^]f32)(g.d), ([^]f32)(g.x), ([^]f32)(g.y), ([^]f32)(g.z)
 		all := true
 		for &c, lane in group {
@@ -1032,7 +1074,7 @@ cell_active_at :: proc "contextless" (w: ^Worker, code: []Instruction, constants
 			py.f[i] = (f32(origin.y) + f32(y + (i >> 1) & 1)) * grid.cell + grid.offset.y
 			pz.f[i] = (f32(origin.z) + f32(z + i >> 2)) * grid.cell + grid.offset.z
 		}
-		d := ([^]f32)(distance_base(code, constants, {&px.v[0], &py.v[0], &pz.v[0]}, raw_data(w.registers.points), raw_data(w.registers.dists), 8 / W))
+		d := ([^]f32)(distance_kernel(code, constants, {&px.v[0], &py.v[0], &pz.v[0]}, raw_data(w.registers.points), raw_data(w.registers.dists), 8 / W))
 		inside := 0
 		for i in 0 ..< 8 {
 			inside += 1 if d[i] < 0 else 0
@@ -1050,7 +1092,7 @@ pull_cells :: proc "contextless" (w: ^Worker, code: []Instruction, constants: [^
 			p := slot_position(w, origin, grid, int(w.again[from + min(i, count - 1)]))
 			w.tx.f[i], w.ty.f[i], w.tz.f[i] = p.x, p.y, p.z
 		}
-		g := gradient_base(code, constants, {&w.tx.v[0], &w.ty.v[0], &w.tz.v[0]}, store, batches(count))
+		g := gradient_kernel(code, constants, {&w.tx.v[0], &w.ty.v[0], &w.tz.v[0]}, store, batches(count))
 		gd, gx, gy, gz := ([^]f32)(g.d), ([^]f32)(g.x), ([^]f32)(g.y), ([^]f32)(g.z)
 		for i in 0 ..< count {
 			s := int(w.again[from + i])
@@ -1322,6 +1364,92 @@ flat_vertex :: #force_inline proc(w: ^Worker, code: []Instruction, constants: [^
 	append(&w.vertices, core.Vertex{pos = pos, normal = normal, material = u32(label.material), node = u32(label.node)})
 }
 
+MAX_PLANES :: 4
+PATCH_ROOM :: 2.5
+
+@(private)
+Flat_Patch :: struct {
+	normal: core.Vec3,
+	level:  f32,
+	sum:    core.Vec3,
+	count:  f32,
+	label:  u32,
+}
+
+@(private)
+merge_planes :: proc(w: ^Worker, labels: []Label, origin: [3]i32, grid: ^Grid, n: int) -> bool {
+	planes: [MAX_PLANES]Flat_Patch
+	count := 0
+	inverse_cell := 1 / grid.cell
+	w.cell_plane = {}
+	#no_bounds_check for c in 0 ..< n {
+		normal := core.Vec3{w.nx.f[c], w.ny.f[c], w.nz.f[c]}
+		p := core.Vec3{w.lx.f[c], w.ly.f[c], w.lz.f[c]}
+		level := dot3(normal, p) - w.d.f[c] * inverse_cell
+		label := w.label.u[c] >> 8
+		at := 0
+		for ; at < count; at += 1 {
+			q := &planes[at]
+			if q.label == label && abs(q.level - level) < 1e-4 && abs(q.normal.x - normal.x) < 1e-5 && abs(q.normal.y - normal.y) < 1e-5 && abs(q.normal.z - normal.z) < 1e-5 {
+				break
+			}
+		}
+		if at == count {
+			if count == MAX_PLANES {
+				return false
+			}
+			planes[at] = {normal = normal, level = level, label = label}
+			count += 1
+		}
+		planes[at].sum += p
+		planes[at].count += 1
+		s := int(w.sample[c])
+		pad := ((s / (SIDE * SIDE) + 1) * PAD + s / SIDE % SIDE + 1) * PAD + s % SIDE + 1
+		mark := u8(at + 1)
+		for step in pad_around[w.axis[c]] {
+			cell := &w.cell_plane[pad + step]
+			if cell^ != 0 && cell^ != mark {
+				return false
+			}
+			cell^ = mark
+		}
+	}
+	for &q in planes[:count] {
+		q.sum /= q.count
+		for i in 0 ..< 3 {
+			room := min(q.sum[i], CELLS - q.sum[i])
+			if room < PATCH_ROOM * math.sqrt(max(0, 1 - q.normal[i] * q.normal[i])) {
+				return false
+			}
+		}
+	}
+	#no_bounds_check for z in 0 ..< CELLS {
+		for y in 0 ..< CELLS {
+			pad := ((z + 1) * PAD + y + 1) * PAD + 1
+			for x in 0 ..< CELLS {
+				w.refs[(z * CELLS + y) * CELLS + x] = u16(max(w.cell_plane[pad + x], 1) - 1)
+			}
+		}
+	}
+	clear(&w.vertices)
+	clear(&w.fans)
+	for &q in planes[:count] {
+		p := q.sum
+		p -= q.normal * (dot3(q.normal, p) - q.level)
+		label := labels[q.label]
+		append(
+			&w.vertices,
+			core.Vertex {
+				pos = {(f32(origin.x) + p.x) * grid.cell + grid.offset.x, (f32(origin.y) + p.y) * grid.cell + grid.offset.y, (f32(origin.z) + p.z) * grid.cell + grid.offset.z},
+				normal = q.normal,
+				material = u32(label.material),
+				node = u32(label.node),
+			},
+		)
+	}
+	return true
+}
+
 @(private)
 brick_build :: #force_inline proc(w: ^Worker, code: []Instruction, program: ^Program, origin: [3]i32, grid: ^Grid, out: ^Brick, no_flat: bool) {
 	constants := raw_data(program.constants)
@@ -1332,7 +1460,7 @@ brick_build :: #force_inline proc(w: ^Worker, code: []Instruction, program: ^Pro
 	d, mixed := brick_sample(w, code, constants, origin, grid)
 	linear := code_is_linear(code)
 	if !linear {
-		out.thin = u32(thin_walls(w, code, constants, origin, grid, d))
+		out.thin = thin_walls(w, code, constants, origin, grid, d)
 	}
 	if !mixed {
 		out.state = .Empty
@@ -1346,6 +1474,12 @@ brick_build :: #force_inline proc(w: ^Worker, code: []Instruction, program: ^Pro
 	}
 	n := find_crossings(w, d)
 	measure_crossings(w, code, constants, origin, grid, n)
+	if !no_flat && merge_planes(w, program.labels, origin, grid, n) {
+		out.state = .Full
+		out.merged = true
+		brick_store(w, out)
+		return
+	}
 	first := w.label.u[0] >> 8
 	differ := u32(0)
 	#no_bounds_check for i in 0 ..< n {
@@ -1354,7 +1488,13 @@ brick_build :: #force_inline proc(w: ^Worker, code: []Instruction, program: ^Pro
 	slots, multi := find_cells(w, code, constants, origin, grid)
 	accumulate(w, n, multi, 1 / grid.cell, differ == 0)
 	solve_cells(w, slots)
-	find_corners(w, code, constants, origin, grid, slots)
+	if is_smooth(code, constants, grid.cell) {
+		#no_bounds_check for i in 1 ..< slots {
+			aim_crease(w, i)
+		}
+	} else {
+		find_corners(w, code, constants, origin, grid, slots)
+	}
 	settle_cells(w, code, constants, origin, grid, slots)
 	write_vertices(w, program.labels, origin, grid, slots, differ == 0, first)
 	out.state = .Full
