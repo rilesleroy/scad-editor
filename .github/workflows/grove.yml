@@ -32,8 +32,11 @@ jobs:
           bin/grove shot demo/orchard.grove bin/program.png 600
       - name: Editor window
         run: |
-          bin/Grove.app/Contents/MacOS/grove edit demo/orchard.grove --shot "$PWD/bin/editor.png" 240
+          clang -dynamiclib -framework AppKit -Wno-deprecated-declarations tests/software_gl.m -o bin/software_gl.dylib
+          DYLD_INSERT_LIBRARIES="$PWD/bin/software_gl.dylib" bin/Grove.app/Contents/MacOS/grove edit demo/orchard.grove --shot "$PWD/bin/editor.png" 240
+          sips -g pixelWidth -g pixelHeight bin/editor.png
           ls -la bin/*.png
+          test "$(stat -f %z bin/editor.png)" -gt 40000 # an empty window compresses to far less
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -104,6 +104,11 @@ editor_main :: proc(path: string, shot := "", frames := 0, script := "") -> int 
 	rl.SetTraceLogLevel(.WARNING)
 	rl.SetConfigFlags({.WINDOW_HIGHDPI, .WINDOW_RESIZABLE, .MSAA_4X_HINT, .VSYNC_HINT})
 	rl.InitWindow(1440, 900, strings.clone_to_cstring(fmt.tprintf("%s — grove", os.base(path))))
+	if !rl.IsWindowReady() {
+		fmt.eprintln("grove: could not open a window; this machine offers no display with OpenGL 3.3.")
+		fmt.eprintln("The commands that need no window still work: see grove help.")
+		return 1
+	}
 	defer rl.CloseWindow()
 	rl.SetWindowMinSize(900, 560)
 	rl.SetExitKey(.KEY_NULL)
