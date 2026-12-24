@@ -298,12 +298,14 @@ read_meshes :: proc(p: ^Project, meshes, vertices, indices: []u8, allocator: run
 	next_vertex, next_index: u64
 	for i in 0 ..< count {
 		r := records(Mesh_Record, meshes, i)
+		thin := r.index_count & THIN_MESH != 0
+		r.index_count &~= THIN_MESH
 		if r.first_vertex != next_vertex || r.first_index != next_index || r.vertex_count > total_vertices - next_vertex || r.index_count > total_indices - next_index {
 			return .Bad_Mesh
 		}
 		next_vertex += r.vertex_count
 		next_index += r.index_count
-		append(&p.meshes, Cached_Mesh{hash = r.hash})
+		append(&p.meshes, Cached_Mesh{hash = r.hash, thin = thin})
 		m := &p.meshes[i].mesh
 		m.bounds = r.bounds
 		m.vertices = borrowed(core.Vertex, vertices[int(r.first_vertex) * size_of(core.Vertex):][:int(r.vertex_count) * size_of(core.Vertex)], allocator)

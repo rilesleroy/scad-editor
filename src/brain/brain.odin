@@ -322,7 +322,10 @@ route_segment :: proc(b: ^Brain, s: ^core.Session, text: string) -> (g: Segment)
 		t.low = strings.clone(t.low, a)
 		t.raw = strings.clone(t.raw, a)
 	}
-	correct_tokens(&b.model, tokens[:], names)
+	labelled := sets_labelled_param(&s.doc, tokens[:])
+	if !labelled {
+		correct_tokens(&b.model, tokens[:], names)
+	}
 	g.text = strings.clone(text, a)
 	g.tokens = tokens[:]
 	g.extra = make([dynamic]core.Arg, 0, 4, a)
@@ -331,6 +334,12 @@ route_segment :: proc(b: ^Brain, s: ^core.Session, text: string) -> (g: Segment)
 	copy(g.scores, scores)
 	if len(scores) == 0 {
 		g.class = DESIGN_CLASS
+		return
+	}
+	if labelled {
+		g.class = "set_param"
+		g.confidence = 1
+		g.sure = true
 		return
 	}
 	g.class = b.model.classes[scores[0].class]

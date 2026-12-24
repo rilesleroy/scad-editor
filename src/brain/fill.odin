@@ -1713,7 +1713,46 @@ fill_boolean :: proc(f: ^Fill, r: ^Reader) {
 	put_arg(c, strings.join(rest, ", ", context.temp_allocator), "b")
 }
 
+labelled_param :: proc(d: ^core.Document, tokens: []Token) -> string {
+	labels := make([dynamic]string, 0, 16, context.temp_allocator)
+	params := make([dynamic]string, 0, 16, context.temp_allocator)
+	for n, i in d.nodes {
+		if n.kind != .Param || .Dead in n.flags || n.name == core.NONE_STR || n.parent != core.ROOT {
+			continue
+		}
+		x := core.get_prop(d, core.Node_Id(i), .Doc)
+		if x != core.NONE_EXPR && d.exprs[x].op == .Str && core.str(d, d.exprs[x].str) != "" {
+			append(&labels, strings.to_lower(core.str(d, d.exprs[x].str), context.temp_allocator))
+			append(&params, core.str(d, n.name))
+		}
+	}
+	names := Names{labels[:]}
+	for _, i in tokens {
+		if index, count := match_name(names, tokens, i); count > 1 {
+			return params[index]
+		}
+	}
+	return ""
+}
+
+@(private)
+sets_labelled_param :: proc(d: ^core.Document, tokens: []Token) -> bool {
+	if len(tokens) < 4 || !one_of(tokens[0].low, []string{"set", "change", "make"}) || labelled_param(d, tokens) == "" {
+		return false
+	}
+	for t, i in tokens[1:] {
+		if t.kind == .Number && (tokens[i].low == "to" || tokens[i].low == "=") {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
 find_param :: proc(r: ^Reader) -> string {
+	if name := labelled_param(r.d, r.tokens); name != "" {
+		return name
+	}
 	list := make([dynamic]string, 0, 16, context.temp_allocator)
 	for n in r.d.nodes {
 		if n.kind == .Param && .Dead not_in n.flags && n.name != core.NONE_STR {
@@ -1771,7 +1810,7 @@ fill_param :: proc(f: ^Fill, r: ^Reader) {
 		fill_new_param(f, r)
 		return
 	}
-	if name != "" && len(r.refs) > 0 && !says(r, "param", "parameter", "variable", "slider") {
+	if name != "" && len(r.refs) > 0 && labelled_param(r.d, r.tokens) == "" && !says(r, "param", "parameter", "variable", "slider") {
 		if _, sized := label_of(strings.to_lower(name, context.temp_allocator)); sized {
 			fill_field(f, r)
 			return

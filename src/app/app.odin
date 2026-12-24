@@ -142,6 +142,7 @@ init :: proc(host: ^core.Host, renderer: ^gfx.Renderer) {
 	a.name = strings.clone("Untitled")
 	a.hover_part = -1
 	a.cam_reset = true
+	a.gui.time = now_of(a)
 	settings_load(a)
 	a.rig.camera.ortho = a.ortho_default
 	start_project(a)

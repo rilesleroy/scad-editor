@@ -79,8 +79,14 @@ every_suggestion_works_offline :: proc(t: ^testing.T) {
 				if chosen {
 					app.select_node(a, a.session.scene.parts[0].node)
 				}
+				before := strings.clone(source_now())
+				defer delete(before)
 				app.send_prompt(a, s)
 				settle(b)
+				if strings.has_prefix(s, "Set ") {
+					testing.expectf(t, source_now() != before && !strings.contains(s, "_"), "%v %q changed nothing", round, s)
+					testing.expectf(t, strings.contains(s, " mm") && len(a.thread.lines) > 1, "%q", s)
+				}
 				testing.expectf(t, steps_failed() == "", "%v %q: %s", round, s, steps_failed())
 				testing.expectf(t, len(a.thread.lines) > 1 && !a.thread.running, "%v %q gave no answer", round, s)
 				delete(s)
@@ -494,9 +500,17 @@ a_wall_too_thin_to_show_is_noted :: proc(t: ^testing.T) {
 	defer bench_free(b)
 	start(b)
 	a := app.the_app
-	thin := "part shell(mat=steel) {\n  subtract() {\n    sphere(r=200)\n    sphere(r=199.98)\n  }\n}\n"
+	thin := "part shell(mat=steel) {\n  subtract() {\n    box([40, 2, 2])\n    box([39.98, 1.98, 1.98])\n  }\n}\n"
 	testing.expect(t, app.open_source(a, "thin", thin))
 	settle(b)
+	testing.expect(t, app.mesh_thin(&a.meshes, app.part_mesh_id(&a.session.scene.parts[0], a.meshes.net)))
+	b.clock += 2
+	settle(b)
+	app.callbacks().shutdown()
+	start(b)
+	a = app.the_app
+	tick(b)
+	testing.expect_value(t, a.meshes.built, 0)
 	testing.expect(t, app.mesh_thin(&a.meshes, app.part_mesh_id(&a.session.scene.parts[0], a.meshes.net)))
 	app.open_source(a, app.EXAMPLES[0].name, app.EXAMPLES[0].source)
 	settle(b)

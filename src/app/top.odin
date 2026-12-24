@@ -280,11 +280,6 @@ menu_body :: proc(a: ^App, c: ^ui.Ctx) {
 		save_project(a)
 		a.sheet = .None
 	}
-	if a.previous.name != "" {
-		if ui.menu_item(c, "Previous project", .Undo, short_name(a.previous.name)) {
-			bring_back(a)
-		}
-	}
 	if a.compact {
 		if ui.menu_item(c, "Export\u2026", .Export) {
 			a.sheet = .Export
@@ -293,6 +288,7 @@ menu_body :: proc(a: ^App, c: ^ui.Ctx) {
 			open_sheet(a, .Settings)
 		}
 	}
+	previous_menu(a, c)
 	if ui.column(c, {w = ui.FILL, pad = {10, 10, 10, 4}}, "examples_head") {
 		ui.label(c, "Examples", .Label)
 	}

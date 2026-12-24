@@ -7,6 +7,74 @@ import "z:ui"
 
 BAR_WIDE :: f32(660)
 
+param_title :: proc(a: ^App, p: core.Param_Out) -> string {
+	same := 0
+	for other in a.session.scene.params {
+		same += int(strings.equal_fold(other.label, p.label))
+	}
+	if same == 1 && p.label != p.name && strings.contains(p.label, " ") {
+		return p.label
+	}
+	plain, _ := strings.replace_all(p.name, "_", " ", context.temp_allocator)
+	return plain
+}
+
+expr_mentions :: proc(d: ^core.Document, x: core.Expr_Id, name: string) -> bool {
+	for at := x; at != core.NONE_EXPR; at = d.exprs[at].next {
+		e := d.exprs[at]
+		if e.op == .Ident && core.str(d, e.str) == name || expr_mentions(d, e.a, name) || expr_mentions(d, e.b, name) || expr_mentions(d, e.c, name) {
+			return true
+		}
+	}
+	return false
+}
+
+joint_slides :: proc(d: ^core.Document, n: core.Node) -> bool {
+	for at := n.first_prop; at != core.NONE_PROP; at = d.props[at].next {
+		if d.props[at].key == .Type {
+			return core.str(d, d.exprs[d.props[at].expr].str) == "prismatic"
+		}
+	}
+	return false
+}
+
+param_unit :: proc(d: ^core.Document, name: string, depth := 0) -> string {
+	for n in d.nodes {
+		if .Dead in n.flags {
+			continue
+		}
+		for at := n.first_prop; at != core.NONE_PROP; at = d.props[at].next {
+			p := d.props[at]
+			if !expr_mentions(d, p.expr, name) {
+				continue
+			}
+			if n.kind == .Let || n.kind == .Param {
+				inner := core.str(d, n.name)
+				if p.key == .Value && depth < 4 && inner != name {
+					if unit := param_unit(d, inner, depth + 1); unit != "" {
+						return unit
+					}
+				}
+				continue
+			}
+			if n.kind == .Joint && (p.key == .Value || p.key == .Min || p.key == .Max) {
+				return " mm" if joint_slides(d, n) else " degrees"
+			}
+			f, known := core.field_of(n.kind, p.key)
+			if !known {
+				continue
+			}
+			if p.key == .Rot || f.type == .Angle {
+				return " degrees"
+			}
+			if p.key == .At || p.key == .Size || f.type == .Length || f.type == .Points2 {
+				return " mm"
+			}
+		}
+	}
+	return ""
+}
+
 suggestions :: proc(a: ^App) -> []string {
 	out := make([dynamic]string, 0, 6, context.temp_allocator)
 	scene := a.session.scene
@@ -38,7 +106,7 @@ suggestions :: proc(a: ^App) -> []string {
 			if p.step > 0 {
 				v = p.min + f64(int((v - p.min) / p.step + 0.5)) * p.step
 			}
-			append(&out, strings.concatenate({"Set ", p.name, " to ", number_short(v)}, context.temp_allocator))
+			append(&out, strings.concatenate({"Set ", param_title(a, p), " to ", number_short(v), param_unit(&a.session.doc, p.name)}, context.temp_allocator))
 			break
 		}
 	}

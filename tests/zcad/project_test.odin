@@ -23,9 +23,9 @@ sample_mesh :: proc(size: int) -> (m: core.Mesh) {
 
 sample :: proc(t: ^testing.T, src: string, mesh_size := 30) -> (p: zcad.Project) {
 	testing.expect(t, lang.parse(&p.doc, src, nil))
-	append(&p.meshes, zcad.Cached_Mesh{0x1234567890abcdef, sample_mesh(mesh_size)})
-	append(&p.meshes, zcad.Cached_Mesh{7, {}})
-	append(&p.meshes, zcad.Cached_Mesh{99, sample_mesh(12)})
+	append(&p.meshes, zcad.Cached_Mesh{0x1234567890abcdef, sample_mesh(mesh_size), true})
+	append(&p.meshes, zcad.Cached_Mesh{7, {}, false})
+	append(&p.meshes, zcad.Cached_Mesh{99, sample_mesh(12), false})
 	append(&p.chat, zcad.Chat_Line{true, "make a gripper"})
 	append(&p.chat, zcad.Chat_Line{false, ""})
 	append(&p.chat, zcad.Chat_Line{false, "Fertig: zwei Finger ✓"})

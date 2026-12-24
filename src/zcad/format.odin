@@ -57,6 +57,7 @@ Project :: struct {
 Cached_Mesh :: struct {
 	hash: u64,
 	mesh: core.Mesh,
+	thin: bool,
 }
 
 Chat_Line :: struct {
@@ -103,6 +104,8 @@ Mesh_Record :: struct {
 	index_count:  u64,
 	bounds:       core.Aabb,
 }
+
+THIN_MESH :: u64(1) << 63
 
 Chat_Record :: struct {
 	offset:    u64,

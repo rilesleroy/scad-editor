@@ -174,3 +174,15 @@ labels_name_real_tools :: proc(t: ^T) {
 		testing.expectf(t, ok, "%s is not a tool", c)
 	}
 }
+
+@(test)
+parameters_answer_to_their_labels :: proc(t: ^T) {
+	g := open_rig("param upper_l(140, min=80, max=220, doc=\"upper arm length\") param w(4, doc=\"wall\") part upper_arm { box([10, 10, upper_l]) } part base { box([w, 10, 10]) }")
+	defer close_rig(g)
+	phase, note := ask(g, "Set upper arm length to 175 mm")
+	testing.expectf(t, phase == .Done, "%v %s", phase, note)
+	expect_source(t, g, "param upper_l(175")
+	phase, note = ask(g, "change the upper arm length to 9 cm")
+	testing.expectf(t, phase == .Done, "%v %s", phase, note)
+	expect_source(t, g, "param upper_l(90")
+}

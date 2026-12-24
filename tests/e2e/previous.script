@@ -4,11 +4,14 @@ settle 300
 key ctrl+N
 wait 30
 shot kept.png
+prompt add a 60x40x20 box
+settle 300
+key ctrl+N
 settle 700
 click 1374 34
 settle 60
 shot menu.png
-click 1300 166
+click 1200 230
 settle 300
 shot back.png
 click 1342 34

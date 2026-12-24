@@ -12,6 +12,8 @@ SPIN_TIME :: f32(0.16)
 SPIN_REST :: f32(0.02)
 ZOOM_RATE :: f32(26)
 FLY_OMEGA :: f32(15)
+FLY_REST :: 2e-4
+FLY_REST_SPEED :: 3e-3
 DISTANCE_MIN :: f32(0.5)
 DISTANCE_MAX :: f32(200000)
 
@@ -121,7 +123,7 @@ rig_gesture :: proc(r: ^Rig, rect: core.Vec4, v: ui.View, dt: f32) {
 
 rig_step :: proc(r: ^Rig, rect: core.Vec4, dt: f32, snap: bool) -> (moving: bool) {
 	if r.flying {
-		more := ui.spring_step(&r.fly, dt, FLY_OMEGA) && !snap
+		more := ui.spring_step(&r.fly, dt, FLY_OMEGA) && !snap && !(abs(1 - r.fly.x) < FLY_REST && abs(r.fly.v) < FLY_REST_SPEED)
 		r.camera = camera_between(r.from, r.goal, r.fly.x if more else 1)
 		r.flying = more
 		r.spin, r.slide, r.zoom = {}, {}, 0

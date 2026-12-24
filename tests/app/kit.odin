@@ -19,6 +19,7 @@ Bench :: struct {
 	partial:  string,
 	final:    string,
 	broken:   bool,
+	only:     string,
 	failing:  map[string]bool,
 	opened:   int,
 }
@@ -61,8 +62,9 @@ bench_make :: proc(size := core.Vec2{1440, 900}) -> ^Bench {
 			return out
 		},
 		store_set = proc(name: string, data: []u8) -> bool {
-			bench.failing[name_kept(name)] = bench.broken
-			return !bench.broken && put(&bench.store, name, data)
+			refused := bench.broken || name == bench.only
+			note(name, refused)
+			return !refused && put(&bench.store, name, data)
 		},
 		store_failed = proc(name: string) -> bool {return bench.failing[name]},
 		speech_start = proc() {bench.speech = .Listening},
@@ -81,25 +83,31 @@ bench_make :: proc(size := core.Vec2{1440, 900}) -> ^Bench {
 	return b
 }
 
-name_kept :: proc(name: string) -> string {
-	for known in ([3]string{app.AUTOSAVE_NAME, app.PREVIOUS_NAME, app.SETTINGS_NAME}) {
-		if known == name {
-			return known
-		}
+put :: proc(into: ^map[string][]u8, name: string, data: []u8) -> bool {
+	if name in into {
+		key, old := delete_key(into, name)
+		delete(key)
+		delete(old)
 	}
-	return "other"
+	if len(data) > 0 {
+		kept := make([]u8, len(data))
+		copy(kept, data)
+		into[strings.clone(name)] = kept
+	}
+	return true
 }
 
-put :: proc(into: ^map[string][]u8, name: string, data: []u8) -> bool {
-	kept := make([]u8, len(data))
-	copy(kept, data)
-	if old, found := into[name]; found {
-		delete(old)
-		into[name] = kept
-		return true
+note :: proc(name: string, failed: bool) {
+	if name in bench.failing {
+		bench.failing[name] = failed
+	} else {
+		bench.failing[strings.clone(name)] = failed
 	}
-	into[strings.clone(name)] = kept
-	return true
+}
+
+restart :: proc(b: ^Bench) {
+	app.callbacks().shutdown()
+	start(b)
 }
 
 start :: proc(b: ^Bench) {
@@ -123,6 +131,9 @@ bench_free :: proc(b: ^Bench) {
 	delete(b.files)
 	delete(b.store)
 	delete(b.secrets)
+	for k in b.failing {
+		delete(k)
+	}
 	delete(b.failing)
 	free(b)
 	bench = nil

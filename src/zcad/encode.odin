@@ -88,7 +88,7 @@ encode :: proc(p: ^Project, allocator := context.allocator) -> []u8 {
 	place(out, header.sections[.Text], 0, k.text[:])
 	first_vertex, first_index := 0, 0
 	for m, i in meshes {
-		record := [1]Mesh_Record{{m.hash, u64(first_vertex), u64(len(m.mesh.vertices)), u64(first_index), u64(len(m.mesh.indices)), m.mesh.bounds}}
+		record := [1]Mesh_Record{{m.hash, u64(first_vertex), u64(len(m.mesh.vertices)), u64(first_index), u64(len(m.mesh.indices)) | (THIN_MESH if m.thin else 0), m.mesh.bounds}}
 		place(out, header.sections[.Meshes], i, bytes_of(record[:]))
 		place(out, header.sections[.Vertices], first_vertex, bytes_of(m.mesh.vertices[:]))
 		place(out, header.sections[.Indices], first_index, bytes_of(m.mesh.indices[:]))

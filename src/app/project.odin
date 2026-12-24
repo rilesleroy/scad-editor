@@ -1,6 +1,7 @@
 package app
 
 import "core:fmt"
+import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
 import "z:brain"
@@ -121,17 +122,15 @@ replace_document :: proc(a: ^App, doc: core.Document, name: string, keep: Keep) 
 	a.autosaved_revision = 0
 }
 
-open_project :: proc(a: ^App, data: []u8, keep := Keep.If_Touched) -> bool {
+open_project :: proc(a: ^App, data: []u8) -> bool {
 	p, err := zcad.decode(data)
 	if err != .None {
 		ui.toast(&a.gui, fmt.tprintf("Could not open the project: %s.", zcad.ERROR_TEXT[err]), .Error)
 		return false
 	}
 	defer zcad.project_free(&p)
-	open_decoded(a, &p, keep)
-	if keep != .Never {
-		mark_opened(a)
-	}
+	open_decoded(a, &p, .If_Touched)
+	mark_opened(a)
 	return true
 }
 
@@ -140,7 +139,7 @@ open_decoded :: proc(a: ^App, p: ^zcad.Project, keep: Keep) {
 	p.doc = {}
 	replace_document(a, doc, p.name, keep)
 	for &m in p.meshes {
-		meshes_store(&a.meshes, m.hash, &m.mesh, .Fine)
+		meshes_store(&a.meshes, m.hash, &m.mesh, .Fine).thin = m.thin
 	}
 	for c in p.chat {
 		thread_add(&a.thread, line_unpack(c.from_user, c.text))
@@ -207,7 +206,7 @@ project_bytes :: proc(a: ^App, mesh_room: int, allocator := context.allocator) -
 			}
 		}
 		room -= e.bytes
-		append(&p.meshes, zcad.Cached_Mesh{w.hash, e.mesh})
+		append(&p.meshes, zcad.Cached_Mesh{w.hash, e.mesh, e.thin})
 	}
 	return zcad.encode(&p, allocator)
 }
@@ -258,7 +257,7 @@ autosave_due :: proc(a: ^App) -> bool {
 }
 
 unsaved :: proc(a: ^App) -> bool {
-	if a.previous.held != nil && a.previous.failed {
+	if previous_failed(a) {
 		return true
 	}
 	return a.host != nil && a.host.store_failed != nil && a.host.store_failed(AUTOSAVE_NAME)
@@ -274,8 +273,8 @@ autosave_tick :: proc(a: ^App) {
 	if !autosave_due(a) || a.gesture || a.thread.running || a.rig.held {
 		return
 	}
-	if a.previous.held != nil {
-		a.autosave_at = max(a.previous.next, now_of(a)) + AUTOSAVE_SECONDS
+	if next, pending := previous_pending(a); pending {
+		a.autosave_at = max(next, now_of(a)) + AUTOSAVE_SECONDS
 		return
 	}
 	autosave_write(a)
@@ -284,8 +283,8 @@ autosave_tick :: proc(a: ^App) {
 autosave_now :: proc(a: ^App) {
 	a.autosaved_revision = a.session.doc.revision
 	a.dirty_chat = false
-	if a.previous.held != nil {
-		a.autosave_at = max(a.previous.next, now_of(a)) + AUTOSAVE_SECONDS
+	if next, pending := previous_pending(a); pending {
+		a.autosave_at = max(next, now_of(a)) + AUTOSAVE_SECONDS
 		return
 	}
 	autosave_write(a)
@@ -305,11 +304,19 @@ autosave_write :: proc(a: ^App) {
 }
 
 start_project :: proc(a: ^App) {
+	previous_load(a)
 	if a.host != nil && a.host.store_get != nil {
 		if data := a.host.store_get(AUTOSAVE_NAME); data != nil {
 			defer delete(data)
-			if len(data) > 0 && open_project(a, data, .Never) {
-				return
+			if len(data) > 0 {
+				p, err := zcad.decode(data)
+				if err == .None {
+					defer zcad.project_free(&p)
+					open_decoded(a, &p, .Never)
+					previous_match(a)
+					return
+				}
+				previous_set_aside(a, data, err)
 			}
 		}
 	}
@@ -334,7 +341,9 @@ settings_load :: proc(a: ^App) {
 		case "ortho":
 			a.ortho_default = true
 		case:
-			previous_read(a, line)
+			if strings.has_prefix(line, "opened ") {
+				a.opened, _ = strconv.parse_u64_of_base(line[len("opened "):], 16)
+			}
 		}
 	}
 }
@@ -351,7 +360,6 @@ settings_store :: proc(a: ^App) {
 			"boxes\n" if a.boxes else "",
 			"ortho\n" if a.ortho_default else "",
 			fmt.tprintf("opened %x\n", a.opened),
-			fmt.tprintf("previous %x %s\n", a.previous.stored_print, one_line(a.previous.stored_name)) if a.previous.stored_name != "" else "",
 		},
 		context.temp_allocator,
 	)
