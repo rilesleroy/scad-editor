@@ -110,6 +110,7 @@ App :: struct {
 	opened_lines:    int,
 	saved_revision:  u64,
 	autosaved_revision: u64,
+	autosaved_meshes: int,
 	autosave_at:     f64,
 	dirty_chat:      bool,
 	wake_at:         f64,

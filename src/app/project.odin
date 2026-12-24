@@ -265,8 +265,10 @@ unsaved :: proc(a: ^App) -> bool {
 
 autosave_tick :: proc(a: ^App) {
 	revision := a.session.doc.revision
-	if revision != a.autosaved_revision || a.dirty_chat {
+	meshed := a.meshes.built != a.autosaved_meshes && !a.meshes.pending
+	if revision != a.autosaved_revision || a.dirty_chat || meshed {
 		a.autosaved_revision = revision
+		a.autosaved_meshes = a.meshes.built if meshed else a.autosaved_meshes
 		a.dirty_chat = false
 		a.autosave_at = now_of(a) + AUTOSAVE_SECONDS
 	}
