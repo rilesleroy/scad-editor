@@ -89,6 +89,9 @@ read_change :: proc(r: ^Reader) -> (c: Change) {
 		}
 	}
 	for t, i in r.tokens {
+		if t.kind == .Number && (t.unit == .Factor || t.unit == .Percent || t.unit == .None && (is_word(r, i + 1, "as") || t.num == 0.5 && is_word(r, i + 1, "the", "its"))) {
+			r.settled[i] = true
+		}
 		if t.kind == .Word {
 			switch t.low {
 			case "twice", "double", "doubled":
@@ -126,9 +129,11 @@ read_change :: proc(r: ^Reader) -> (c: Change) {
 		}
 		q.used = true
 		c.value, c.unit = q.value, q.unit
-		if q.label != .None && q.label <= .Angle {
+		if q.label != .None && (q.label <= .Angle || q.label == .Radius_A || q.label == .Radius_B || q.label == .Corner || q.label == .Outer || q.label == .Inner) {
 			c.label = q.label
 		}
+		relative := sign != 0 || is_word(r, q.token + 1, "more", "less") || is_word(r, q.token - 1, "add")
+		r.settled[q.token] ||= relative
 		to := is_word(r, q.token - 1, "to") || (q.token > 1 && r.tokens[q.token - 1].low == "=")
 		if sign != 0 && !to {
 			c.kind = .Add
@@ -211,6 +216,7 @@ find_slot :: proc(r: ^Reader, target: core.Node_Id, label: Label) -> (slot: Slot
 			return
 		}
 	}
+	label := label
 	node := target
 	if kind not_in SOLIDS && kind != .Board && kind not_in tools.ELECTRONICS && kind != .Shell && kind != .Joint && kind != .Polar && kind != .Grid {
 		node = solid_leaf(d, target)
@@ -218,6 +224,16 @@ find_slot :: proc(r: ^Reader, target: core.Node_Id, label: Label) -> (slot: Slot
 			return
 		}
 		kind = d.nodes[node].kind
+	}
+	#partial switch label {
+	case .Inner:
+		return
+	case .Outer:
+		label = .Diameter
+	case .Radius_A:
+		if kind != .Cone && kind != .Torus && kind != .Star {
+			label = .Radius
+		}
 	}
 	#partial switch kind {
 	case .Box, .Wedge, .Ellipsoid, .Rect, .Slot:
@@ -368,6 +384,44 @@ param_ident :: proc(d: ^core.Document, e: core.Expr_Id) -> string {
 }
 
 @(private)
+owned_param :: proc(d: ^core.Document, e: core.Expr_Id, value: f64) -> string {
+	name := param_ident(d, e)
+	if name == "" {
+		return ""
+	}
+	id := core.find_named(d, name, .Param)
+	if low, ok := tools.prop_num(d, id, .Min); ok && core.get_prop(d, id, .Min) != core.NONE_EXPR && value < low {
+		return ""
+	}
+	if high, ok := tools.prop_num(d, id, .Max); ok && core.get_prop(d, id, .Max) != core.NONE_EXPR && value > high {
+		return ""
+	}
+	uses := 0
+	for n in d.nodes {
+		if .Dead in n.flags {
+			continue
+		}
+		for p := n.first_prop; p != core.NONE_PROP; p = d.props[p].next {
+			uses += count_name(d, d.props[p].expr, d.nodes[id].name)
+		}
+	}
+	return uses == 1 ? name : ""
+}
+
+@(private)
+count_name :: proc(d: ^core.Document, e: core.Expr_Id, name: core.Str_Id, depth := 0) -> (n: int) {
+	if e == core.NONE_EXPR || depth > 60 {
+		return
+	}
+	x := d.exprs[e]
+	n += int(x.op == .Ident && x.str == name)
+	for c := x.a; c != core.NONE_EXPR; c = d.exprs[c].next {
+		n += count_name(d, c, name, depth + 1)
+	}
+	return n + count_name(d, x.b, name, depth + 1) + count_name(d, x.c, name, depth + 1)
+}
+
+@(private)
 round_value :: proc(v: f64) -> f64 {
 	return math.round(v * 1e4) / 1e4
 }
@@ -393,7 +447,7 @@ emit_slot :: proc(f: ^Fill, r: ^Reader, slot: Slot, c: Change) -> bool {
 	if slot.index < 0 {
 		now, _ := tools.prop_num(d, slot.node, slot.key)
 		next := apply_change(c, now, slot.factor)
-		if name := param_ident(d, e); name != "" {
+		if name := owned_param(d, e, next); name != "" {
 			call := add_call(f, "set_param")
 			put_arg(call, name, "name")
 			put_arg(call, next, "value")
@@ -403,26 +457,42 @@ emit_slot :: proc(f: ^Fill, r: ^Reader, slot: Slot, c: Change) -> bool {
 	}
 	now, _ := tools.prop_vec(d, slot.node, slot.key)
 	next := apply_change(c, now[slot.index], slot.factor)
-	count := d.nodes[slot.node].kind == .Board || d.nodes[slot.node].kind == .Rect || d.nodes[slot.node].kind == .Slot ? 2 : 3
+	touched: [3]bool
+	touched[slot.index] = true
+	now[slot.index] = next
+	if e != core.NONE_EXPR && d.exprs[e].op == .Vec {
+		at := d.exprs[e].a
+		for _ in 0 ..< slot.index {
+			if at != core.NONE_EXPR {
+				at = d.exprs[at].next
+			}
+		}
+		if name := owned_param(d, at, next); name != "" {
+			call := add_call(f, "set_param")
+			put_arg(call, name, "name")
+			put_arg(call, next, "value")
+			return true
+		}
+	}
+	return emit_vec(f, r, slot.node, slot.key, now, touched)
+}
+
+@(private)
+emit_vec :: proc(f: ^Fill, r: ^Reader, node: core.Node_Id, key: core.Key, value: [3]f64, touched: [3]bool) -> bool {
+	d := r.d
+	kind := d.nodes[node].kind
+	count := kind == .Board || kind == .Rect || kind == .Slot ? 2 : 3
 	items := make([]string, count, context.temp_allocator)
-	numbers := make([]f64, count, context.temp_allocator)
 	plain := true
+	e := core.get_prop(d, node, key)
 	at := core.NONE_EXPR
 	if e != core.NONE_EXPR && d.exprs[e].op == .Vec {
 		at = d.exprs[e].a
 	}
 	for i in 0 ..< count {
-		numbers[i] = i == slot.index ? next : now[i]
-		items[i] = number_text(numbers[i])
+		items[i] = number_text(round_value(value[i]))
 		if at != core.NONE_EXPR {
-			if i == slot.index {
-				if name := param_ident(d, at); name != "" {
-					call := add_call(f, "set_param")
-					put_arg(call, name, "name")
-					put_arg(call, next, "value")
-					return true
-				}
-			} else if d.exprs[at].op != .Num {
+			if !touched[i] && d.exprs[at].op != .Num {
 				items[i] = expr_text(d, at)
 				plain = false
 			}
@@ -430,9 +500,9 @@ emit_slot :: proc(f: ^Fill, r: ^Reader, slot: Slot, c: Change) -> bool {
 		}
 	}
 	if plain {
-		return emit_field(f, r, slot.node, core.KEY_WORDS[slot.key], numbers)
+		return emit_field(f, r, node, core.KEY_WORDS[key], vector(value, count))
 	}
-	return emit_field(f, r, slot.node, core.KEY_WORDS[slot.key], items)
+	return emit_field(f, r, node, core.KEY_WORDS[key], items)
 }
 
 @(private)

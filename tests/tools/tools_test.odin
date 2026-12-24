@@ -755,6 +755,70 @@ rename_and_delete_follow_references :: proc(t: ^T) {
 	has_text(t, b, "C1.2")
 }
 
+CHAIN :: `part base { box([40, 30, 10]) }
+part post(at=[0, 0, 20]) { box([10, 10, 30]) }
+part arm(at=[30, 0, 40]) { box([60, 10, 6]) }
+part hand(at=[70, 0, 40]) { box([10, 10, 10]) }
+joint shoulder(revolute, a=post, b=arm, axis=[0, 0, 1])
+joint wrist(revolute, a=arm, b=hand, axis=[1, 0, 0])
+check clear(gap(post, hand) > 0.5)
+`
+
+@(test)
+merging_parts_keeps_their_joints :: proc(t: ^T) {
+	s := open_session(CHAIN)
+	defer tools.session_free(s)
+	r := good(t, s, "boolean", `{"op":"union","a":"base","b":"post"}`)
+	testing.expectf(t, strings.contains(r.message, "shoulder") && strings.contains(r.message, "clear") && strings.contains(r.message, "now refer to base"), "%s", r.message)
+	has_text(t, s, "a=base, b=arm")
+	has_text(t, s, "gap(base, hand)")
+	good(t, s, "undo", `{}`)
+	has_text(t, s, "a=post, b=arm")
+	r = good(t, s, "boolean", `{"op":"union","a":"base","b":"hand"}`)
+	has_text(t, s, "a=arm, b=base")
+	good(t, s, "undo", `{}`)
+	bad(t, s, "boolean", `{"op":"union","a":"arm","b":"post"}`, "connected by the joint shoulder")
+	bad(t, s, "boolean", `{"op":"union","a":"base","b":"post, arm"}`, "connected by the joint shoulder")
+	bad(t, s, "boolean", `{"op":"union","a":"post","b":"hand"}`, "which would become one part")
+	bad(t, s, "boolean", `{"op":"subtract","a":"base","b":"post"}`, "the joint shoulder needs it")
+	good(t, s, "boolean", `{"op":"subtract","a":"post","b":"base"}`)
+	good(t, s, "undo", `{}`)
+	good(t, s, "delete", `{"target":"clear"}`)
+	bad(t, s, "boolean", `{"op":"union","a":"post","b":"hand"}`, "would close a loop")
+	loose := open_session(CHAIN + "part rail(at=[0, 60, 0]) { box([20, 5, 5]) }\njoint slide(prismatic, a=base, b=rail, axis=[1, 0, 0])\n")
+	defer tools.session_free(loose)
+	bad(t, loose, "boolean", `{"op":"union","a":"arm","b":"rail"}`, "hang from two joints")
+}
+
+@(test)
+colour_reaches_shapes_as_well_as_parts :: proc(t: ^T) {
+	s := open_session("part base(mat=steel) { box([40, 30, 10]) sphere(r=8, at=[0, 0, 10]) }\npart cap(at=[0, 60, 0]) { cylinder(r=5, h=4) }\nbox([10, 10, 10], at=[60, 0, 0])\n")
+	defer tools.session_free(s)
+	good(t, s, "set_color", `{"target":"cap","color":"red"}`)
+	has_text(t, s, "part cap(")
+	good(t, s, "set_color", `{"target":"sphere","color":"blue"}`)
+	has_text(t, s, "material sphere_colour(kind=steel")
+	has_text(t, s, "mat=sphere_colour")
+	good(t, s, "set_color", `{"target":"sphere","color":"green"}`)
+	testing.expect_value(t, strings.count(source(s), "material "), 1)
+	colour_count :: proc(s: ^core.Session) -> int {
+		return strings.count(source(s), "color=")
+	}
+	before := colour_count(s)
+	good(t, s, "set_color", `{"target":"cylinder","color":"white"}`)
+	testing.expect_value(t, colour_count(s), before)
+	testing.expect_value(t, strings.count(source(s), "material "), 1)
+	loose := ""
+	for id in tools.nodes_of(&s.doc, core.ROOT, {.Box}) {
+		if s.doc.nodes[id].parent == core.ROOT {
+			loose = fmt.tprintf("#%d", u32(id))
+		}
+	}
+	good(t, s, "set_color", fmt.tprintf(`{{"target":"%s","color":"blue"}}`, loose))
+	has_text(t, s, "box_colour")
+	testing.expect(t, len(s.scene.materials) > 0)
+}
+
 @(test)
 router_connects_everything :: proc(t: ^T) {
 	s := open_session(BOARD)

@@ -83,7 +83,16 @@ PHRASES := [?]Phrase_Set {
 {add} {a} {shape} r {len} h {len}
 {add} {a} {shape} between {num},{num},{num} and {num},{num},{num}
 {add} {a} {shape} with base radius {len} and top radius {len}
-{add} {a} primitive`},
+{add} {a} primitive
+{add} {a} (cylinder|tube|ring|pipe|disc) with [an|] (outer|outside) diameter [of] {len} and [an|] (inner|inside) diameter [of] {len} [and {len} (tall|long|thick)]
+{add} {a} (cylinder|tube|ring|pipe|box) {len} (wide|across|in diameter) with {len} walls [and {len} (tall|long)]
+{add} {a} (cube|box|square plate) (of|with) side {len}
+{add} {a} (cube|box) with {len} sides
+{add} {a} (mounting|base|flat|square|round|cover|back|front|adapter) (plate|panel) [{dim2}|{dim3}|{len} thick|{dim2} and {len} thick]
+{add} {a} ({dim2}|{dim3}) (mounting|base|flat|cover|adapter|back) (plate|panel)
+(cube|box|square plate|block) (of|with) side [length] {len}
+{shape} {dim2} [and|] {len} thick
+{add} {a} ({dim2}|{dim3}) {shape} with rounded (corners|edges)`},
 	{"cut_hole", `(drill|cut|make|add|punch|bore|put|poke|create) a {len} hole
 (drill|cut|make|add|punch|bore|put|poke|create) a {len} hole {at}
 (drill|cut|make|add|punch|bore|put|poke) {cnt} {len} holes
@@ -120,7 +129,8 @@ perforate {it}
 (make|drill) a hole {len} from the edge
 (make|drill) holes {len} from (each|the) edge
 put bolt holes in {it}
-{cnt} evenly spaced holes in {it}`},
+{cnt} evenly spaced holes in {it}
+drill {cnt} holes for m{n} (screws|bolts) in the corners of (the {part}|{ref})`},
 	{"add_pattern", `(make|create|add) a (ring|circle) of {cnt} {part}s [with radius {len}|{len} across]
 (ring|circle) of {cnt} {part}s (around|with radius|at radius) {len}
 (put|place|space) {cnt} {part}s (in a circle|in a ring|around a circle) [of radius {len}]
@@ -179,7 +189,12 @@ blend {ref} and {ref} with a {len} radius
 smooth union {ref} and {ref}
 take {ref} away from {ref}
 (knock|punch) {ref} out of {ref}
-glue {ref} and {ref} together`},
+glue {ref} and {ref} together
+(join|merge|combine|fuse|weld|union|put) (everything|all of it|all the parts|all of them|the whole lot|the pieces) [together|into one [part|piece|solid|body]]
+(make|turn) (everything|them|these|those|both|the parts|the pieces) [into] (one|a single) (solid|piece|body|part)
+use {ref} to (carve|cut|bite|hollow) [out|into|away] {ref}
+(keep|leave) only where (they|these|both|the two) (overlap|meet|intersect|cross)
+(union|merge|join|fuse|combine) (these|those|the) (two|three|parts|shapes|pieces|bodies|solids)`},
 	{"round_edges", `(radius|round over|ease) the (edges|corners) [at|by|to|with] {len}
 round [off] the edges
 round [off] the edges (of|on) {it} [by {len}]
@@ -205,7 +220,9 @@ make the (corners|edges) (round|rounder|rounded|smooth|softer|less sharp) [{len}
 rounded (edges|corners) {len}
 (the|those) edges are too sharp
 break the sharp edges
-(edge|corner) radius {len} on {it}`},
+(edge|corner) radius {len} on {it}
+make the (edges|corners) [of {it}] (rounder|softer|smoother|less sharp|rounded)
+(soften|smooth) the (edges|corners) [of {it}] [by {len}]`},
 	{"hollow", `hollow [out] {it}
 hollow [out] {it} with {len} walls
 hollow [out] {it} (to|leaving) (a|) {len} wall[s]
@@ -269,7 +286,13 @@ edit the {dimname}
 use {n} (sides|copies|teeth|layers) instead
 {it} is too (tall|wide|thin|thick|short|long), make it {len}
 resize {it} to {dim3}
-make {it} {dim3}`},
+make {it} {dim3}
+(shrink|grow|bring|take|drop|raise|reduce|increase) {ref} {dimname} (down|up|) to {len}
+(shrink|grow|bring|reduce|increase) the {dimname} of {ref} (down|up|) to {len}
+(change|take|bring|move) the {dimname} from {len} to {len}
+{ref} should be (twice|half|three times) as (tall|wide|thick|long|deep|high)
+the wall should be (twice|half|three times|{len}) [as] thick
+(limit|restrict|clamp) the (elbow|shoulder|wrist|hinge|{part}) [joint] (between|to between|from) {num} (and|to) {num} [degrees]`},
 	{"set_param", `make the {param} (parameter|param|variable|slider) {num}
 make {param} {num}
 {param} to {num}
@@ -324,7 +347,13 @@ align {it} with {ref}
 move {it} so it sits on {ref}
 move {refdes} to {num}, {num}
 move {it} along (x|y|z) by {len}
-offset {it} {len} in (x|y|z)`},
+offset {it} {len} in (x|y|z)
+(scoot|nudge|shift|slide|budge) {ref} (a little|a bit|a touch|slightly) [to the] (left|right|up|down|back|forward)
+(put|place|set) {ref} at (the origin|the center|zero|{num}, {num}|{num},{num},{num})
+(move|send|bring|take|shift) {ref} to {num} {num} {num}
+(move|send|bring|take|shift) {ref} to {num}, {num}, {num}
+(drop|bring|lower|raise|lift) {ref} (down|up) [by] {len}
+(put|set|rest|place|stack) {ref} on [top of] {ref}`},
 	{"rotate", `rotate {it}
 rotate {it} [by] {deg}
 rotate {it} {deg} (around|about|on|in) (x|y|z|the x axis|the y axis|the z axis|the vertical axis)
@@ -471,7 +500,11 @@ work on {ref}
 go to {ref}
 i want to edit {ref}
 which one is {ref}, highlight it
-lets work on {ref} (now|next)`},
+lets work on {ref} (now|next)
+(highlight|select|pick|focus on) ({refdes}|{ref}) [for me|please|now]
+(show me|point out) where {ref} is
+(highlight|pick out) the {comp}
+(grab|pick|choose|take) {ref}`},
 	{"add_part", `add a [new] part
 add a [new] part (called|named) {name}
 (create|make|start|begin) a [new|separate] part (called|named|for) [the] {name}
@@ -710,7 +743,13 @@ will the (led|circuit|motor) (light up|turn on|work|run)
 plot the (voltage|current|waveform) [at {net}]
 test the circuit
 (is|are) the (led|resistor) (getting|dissipating) too much (current|power)
-operating point`},
+operating point
+(spice|sim) (it|this|that|the board|the circuit)
+(run|put) (it|this) through spice
+(will|does|is) the (led|motor|chip|circuit) (get|getting|have) enough (current|power|voltage)
+(whats|what is|what will be) the voltage (on|at|of) ({net}|{net}|{pin})
+(whats|what is) {net} (sitting at|at) [in the simulation]
+how many volts (are|is) (on|at) ({net}|{pin})`},
 	{"measure", `measure {it}
 measure (the distance|the gap|the clearance|the space) between {ref} and {ref}
 (what is|whats|how much is) the (distance|gap|clearance|spacing) (between|from) {ref} (and|to) {ref}
@@ -741,7 +780,10 @@ how much (material|filament|plastic|resin) (does|will) {it} (use|need|take)
 how light is {it}
 mass properties
 list the weight of each part
-what will it weigh in {mat}`},
+what will it weigh in {mat}
+is {it} (heavy|light|too heavy|very heavy)
+(where does|does) {it} balance
+how many (grams|kilos) (will|does) {it} (weigh|come to)`},
 	{"run_checks", `run [the|all the|all] checks
 (check|verify) (everything|all requirements|the requirements|my constraints|the constraints|it all)
 (do|does) (all the|all|the|my) (checks|requirements|tests|constraints) (pass|hold|still pass|still hold)
@@ -817,7 +859,9 @@ tell me about (the model|this design|it|this|{ref})
 status of the model
 what does this (thing|model|design) do
 how many parts (are there|does it have)
-recap`},
+recap
+what (am i|are we) looking at [here]
+(what is|whats) (this|this thing|on the screen|on screen|in the scene)`},
 	{"list_materials", `(list|show|give me|print|display) [me] (the|all|all the|every|available|your|) materials
 (what|which) (materials|material|filaments|plastics|metals) (are there|do you have|can i use|are available|are supported|can i pick|do you know)
 materials
@@ -857,7 +901,11 @@ reapply (it|that|the last change)
 ctrl y
 i didnt mean to undo [that]
 restore what i (just undid|undid)
-(cancel|revert|reverse) the undo`},
+(cancel|revert|reverse) the undo
+put it back [the way it was|how it was] before (i|you) (hit|pressed|did|clicked) undo
+(i pressed|i hit) undo by (mistake|accident)
+bring back what i undid
+(that|the) undo was a mistake`},
 	{"clear_model", `(delete|remove|erase|clear|wipe) everything
 (delete|remove|erase|clear|wipe) (everything|it all|all of it) [please|now|and start over]
 (start|begin) (again|over) from (nothing|zero|scratch)
@@ -951,6 +999,8 @@ why (is|does|did) {it} (fail|failing|break|so heavy|not work|wobbly)
 (add|make) (some|more|nice|cool) (details|detail|features|decorations|ribs and gussets|texture|patterns)
 surprise me
 make something (cool|fun|interesting|useful|awesome)`},
+	{"template:enclosure", `(make|build|design|create|give me|i want|i need|add|) (a|an|me a|) [little|small|big|{dim3}] (box|case|container|project box|enclosure) with (a lid|lid|a removable lid|a separate lid|a cover) [{dim3}|{dim2} and {len} tall|{len} by {len}] [with {len} walls|and {len} walls|{len} walls]
+(make|build|design|create|give me|i want|i need) (a|an|me a) (lidded box|box and lid|two part box|snap box|project box with lid) [{dim3}] [{len} walls]`},
 	{"@none", `tell me about (napoleon|dinosaurs|the moon|yourself|history|your day|football|cats|the news|black holes)
 (whats|what is) your (favourite|favorite|name|favourite colour|favorite food|opinion|age)
 (find|get|show) me (a|the|some) [cheap|good|nearest] (hotel|restaurant|flight|doctor|bus|recipe|gas station|cats|pictures|photos)
@@ -981,5 +1031,17 @@ whats {num} (plus|minus|times|divided by) {num}
 (i am|im) (hungry|bored|tired|happy|sad|cold|late)
 (recommend|suggest) (a|some) (movie|book|restaurant|song|gift|recipe|vacation)
 (what|which) (movie|book|team|country|car|phone) (is|should i|do you) (best|watch|read|buy|like)
-(did|do) you (see|watch|like|hear) (the game|the news|the movie|cats|pizza)`},
+(did|do) you (see|watch|like|hear) (the game|the news|the movie|cats|pizza)
+(what is|whats|name) the (capital|population|currency|president|flag|language|history|national anthem|biggest city|leader) of (france|spain|germany|japan|china|brazil|india|italy|canada|texas|egypt|the world|england)
+(what is|whats) the (tallest|biggest|fastest|longest|oldest|deepest|richest|largest|smallest) (mountain|animal|country|river|planet|ocean|building|person|company|city|car|bird) [in the world|on earth]
+how (tall|big|old|far|heavy|long|fast|high|deep) is (mount everest|the moon|the sun|the eiffel tower|an elephant|a whale|the universe|mars|the nile|the president|a giraffe|the ocean|earth)
+(who|when|why) (invented|discovered|wrote|painted|founded|won|started|built) (the telephone|the world cup|gravity|hamlet|the mona lisa|google|america|the war|electricity|the internet|rome|the pyramids)
+how many (people|countries|planets|calories|days|states|languages|stars|bones) (are there|live|are|in) [in] (the world|china|an egg|a year|space|europe|the human body)
+why (is|are|do|does) (the sky blue|cats purr|people sleep|the sea salty|birds sing|leaves green|we dream)
+(what|which) (language|currency|religion|food) do (they|people) (speak|use|eat|have) in (brazil|japan|france|egypt|mexico)
+(what|when) (is|was) (the meaning of|the date of|the definition of|the origin of) (life|christmas|love|democracy|the word|the renaissance)
+(explain|describe) (quantum physics|relativity|photosynthesis|the french revolution|inflation|evolution|democracy|bitcoin) [to me]
+where (is|are) (france|my keys|my phone|the bathroom|london|the nearest shop|the station|everyone)
+(what|whats the) time is it [now|in tokyo|in new york]
+(what|which) (day|month|year) is (it|today)`},
 }

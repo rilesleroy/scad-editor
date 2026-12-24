@@ -109,6 +109,23 @@ known_word :: proc(m: ^Model, w: string) -> bool {
 	return found
 }
 
+@(private)
+is_vocabulary :: proc(w: string) -> bool {
+	if _, ok := shape_of(w); ok {
+		return true
+	}
+	if _, ok := component_of(w); ok {
+		return true
+	}
+	if _, ok := colour_of(w); ok || is_material_word(w) {
+		return true
+	}
+	if _, ok := label_of(w); ok {
+		return true
+	}
+	return one_of(w, COUNTED[:]) || one_of(w, PLURAL_NOUNS[:]) || one_of(w, MODIFIERS[:]) || one_of(w, GENERIC_NOUNS[:]) || one_of(w, MEASURE_WORDS[:])
+}
+
 correct_word :: proc(m: ^Model, w: string) -> string {
 	if len(w) == 3 && !known_word(m, w) {
 		for x in SHAPES {
@@ -125,7 +142,7 @@ correct_word :: proc(m: ^Model, w: string) -> string {
 			return w
 		}
 	}
-	if known_word(m, stem(w)) {
+	if known_word(m, stem(w)) || is_vocabulary(w) {
 		return w
 	}
 	limit := len(w) >= 7 ? 2 : 1

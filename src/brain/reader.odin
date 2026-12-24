@@ -30,6 +30,9 @@ Label :: enum u8 {
 	Sink,
 	Clearance,
 	Corner,
+	Outer,
+	Inner,
+	Ring,
 	Taken,
 }
 
@@ -111,6 +114,7 @@ Ref :: struct {
 	named: bool,
 	kind:  core.Kind,
 	maybe: []core.Node_Id,
+	inside: bool,
 }
 
 Reader :: struct {
@@ -129,6 +133,8 @@ Reader :: struct {
 	at_mask:    [3]bool,
 	count:      int,
 	claimed:    []bool,
+	settled:    []bool,
+	last:       int,
 }
 
 label_of :: proc(low: string) -> (Label_Word, bool) {
@@ -226,6 +232,16 @@ claim :: proc(r: ^Reader, from, to: int) {
 }
 
 @(private)
+is_size_text :: proc(r: ^Reader, start, end: int) -> bool {
+	for i in start + 1 ..< end - 1 {
+		if is_joiner(r.tokens[i]) && r.tokens[i - 1].kind == .Number && r.tokens[i + 1].kind == .Number {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
 read_position :: proc(r: ^Reader) {
 	for t, i in r.tokens {
 		start := -1
@@ -242,7 +258,7 @@ read_position :: proc(r: ^Reader) {
 			start += 1
 		}
 		v, mask, count, end := read_vector(r, start)
-		if count == 0 {
+		if count == 0 || t.low == "to" && r.g.class != "move" && is_size_text(r, start, end) {
 			continue
 		}
 		r.at, r.at_mask, r.at_count = v, mask, count
@@ -312,6 +328,77 @@ read_dims :: proc(r: ^Reader) {
 	}
 }
 
+MODIFIERS := [?]string{"base", "bottom", "top", "upper", "lower", "outer", "inner", "outside", "inside", "major", "minor", "tube", "ring", "corner", "edge", "overall", "total", "small", "big", "second"}
+
+@(private)
+modify_label :: proc(r: ^Reader, q: ^Quantity, at: int) {
+	if q.label != .Radius && q.label != .Diameter {
+		return
+	}
+	across := q.label == .Diameter
+	scale := across ? 0.5 : 1.0
+	switch {
+	case is_word(r, at, "corner", "edge"):
+		q.label = .Corner
+	case is_word(r, at, "outer", "outside", "overall", "total"):
+		q.label = .Outer
+		scale = across ? 1.0 : 2.0
+	case is_word(r, at, "inner", "inside"):
+		q.label = .Inner
+		scale = across ? 1.0 : 2.0
+	case is_word(r, at, "top", "upper", "second", "small", "tube", "minor"):
+		q.label = .Radius_B
+	case is_word(r, at, "bottom", "base", "lower", "ring", "big", "major"):
+		q.label = .Radius_A
+	case:
+		return
+	}
+	q.value *= scale
+}
+
+@(private)
+end_width :: proc(r: ^Reader, i: int) -> (Label, bool) {
+	if r.g.class != "add_shape" || !says(r, "cone", "frustum", "funnel", "taper", "tapered") {
+		return .None, false
+	}
+	for side in ([]int{i + 1, i - 1}) {
+		k := side
+		for is_word(r, k, "at", "the", "of", "is", "a", "on", "wide") && abs(k - i) < 5 {
+			k += side > i ? 1 : -1
+		}
+		if is_word(r, k, "top", "tip") {
+			return .Radius_B, true
+		}
+		if is_word(r, k, "bottom", "base") {
+			return .Radius_A, true
+		}
+	}
+	return .None, false
+}
+
+@(private)
+drop_old_values :: proc(r: ^Reader) {
+	replacing := one_of(r.g.class, []string{"set_field", "set_param", "round_edges", "hollow"})
+	for t, i in r.tokens {
+		if t.kind != .Number || r.claimed[i] {
+			continue
+		}
+		k := i
+		for is_word(r, k - 1, "the", "a", "just", "at") {
+			k -= 1
+		}
+		old := is_word(r, k - 1, "not", "was") || is_word(r, k - 1, "of") && is_word(r, k - 2, "instead") || is_word(r, k - 1, "than") && is_word(r, k - 2, "rather")
+		if !old && replacing && is_word(r, k - 1, "from") && !says(r, "limit", "limits", "range", "between", "restrict") {
+			for later in i + 1 ..< min(len(r.tokens), i + 4) {
+				old ||= is_word(r, later, "to") && later + 1 < len(r.tokens) && r.tokens[later + 1].kind == .Number
+			}
+		}
+		if old {
+			r.claimed[i] = true
+		}
+	}
+}
+
 @(private)
 read_quantities :: proc(r: ^Reader) {
 	taken := make([]bool, len(r.tokens), context.temp_allocator)
@@ -342,6 +429,11 @@ read_quantities :: proc(r: ^Reader) {
 		for next < len(r.tokens) && next < i + 3 && (is_word(r, next, "in", "of", "a", "more", "each") || r.tokens[next].low == "-") {
 			next += 1
 		}
+		if next + 1 < len(r.tokens) && is_word(r, next, ..MODIFIERS[:]) {
+			if l, ok := label_of(r.tokens[next + 1].low); ok && r.tokens[next + 1].kind == .Word && (!l.adjective || l.label == .Diameter) {
+				next += 1
+			}
+		}
 		after: Label_Word
 		has_after := false
 		if next < len(r.tokens) && r.tokens[next].kind == .Word && !taken[next] {
@@ -358,6 +450,11 @@ read_quantities :: proc(r: ^Reader) {
 			if has_after && (after.label == .Pins || after.label == .Layers || after.label == .Teeth || after.label == .Sides) && t.unit != .None {
 				has_after = false
 			}
+		}
+		if r.g.class == "add_shape" && (is_word(r, i + 1, "above", "below", "over", "under", "beneath", "behind", "beside", "away") || is_word(r, i + 1, "to", "left", "right", "in") && (is_word(r, i + 2, "of", "front") || is_word(r, i + 3, "left", "right"))) {
+			q.label = .Spacing
+			append(&r.quantities, q)
+			continue
 		}
 		if is_word(r, i + 1, "from", "in", "off", "away") {
 			for k in i + 1 ..< min(len(r.tokens), i + 6) {
@@ -382,28 +479,38 @@ read_quantities :: proc(r: ^Reader) {
 			if has_before && (before.label == .Pins || before.label == .Teeth) {
 				has_before = false
 			}
-			if has_before && prev > 0 && (before.label == .Radius || before.label == .Diameter) {
-				if is_word(r, prev - 1, "top", "upper", "second", "inner", "small", "tube") {
-					before.label = .Radius_B
-				} else if is_word(r, prev - 1, "bottom", "base", "lower", "outer", "ring", "big", "major") {
-					before.label = .Radius_A
-				} else if is_word(r, prev - 1, "corner", "edge") {
-					before.label = .Corner
-				}
-			}
 		}
 		if has_after && (after.adjective || !has_before) {
 			q.label = after.label
 			taken[next] = true
-			if (q.label == .Radius) && next > i + 1 && is_word(r, next - 1, "corner", "edge") {
-				q.label = .Corner
+			if next > i + 1 {
+				modify_label(r, &q, next - 1)
 			}
 		} else if has_before {
 			q.label = before.label
 			taken[prev] = true
+			modify_label(r, &q, prev - 1)
+		} else if side, ok := end_width(r, i); ok {
+			q.label = side
+			q.value /= 2
 		}
 		if q.label == .None && is_word(r, i + 1, "rounded", "corner", "corners", "round", "edge", "fillet") && t.unit == .Length {
 			q.label = .Corner
+		}
+		if r.g.class == "cut_hole" || r.g.class == "add_mounting_hole" {
+			ringed := is_word(r, i + 1, "circle", "ring", "pcd") || is_word(r, i + 1, "bolt", "diameter", "radius") && is_word(r, i + 2, "circle", "ring", "pcd")
+			for k := i - 1; k >= 0 && k > i - 6; k -= 1 {
+				if is_word(r, k, "circle", "ring", "pcd") {
+					ringed = true
+				}
+				if r.tokens[k].kind != .Word || !is_word(r, k, "circle", "ring", "pcd", "bolt", "of", "a", "with", "diameter", "radius", "is", "at", "on", "in", "around") {
+					break
+				}
+			}
+			if ringed {
+				q.value *= q.label == .Radius ? 2 : 1
+				q.label = .Ring
+			}
 		}
 		if q.label == .None && t.unit == .Degree {
 			q.label = .Angle
@@ -456,6 +563,9 @@ read_count :: proc(r: ^Reader) {
 				break
 			}
 			if one_of(t.low, COUNTED[:]) {
+				if _, shaped := shape_of(t.low); r.g.class == "add_shape" && !shaped && !one_of(t.low, []string{"copies", "copy", "times", "of", "items", "instances"}) {
+					break
+				}
 				r.count = int(q.value)
 				q.used = true
 				q.label = .Taken
@@ -486,6 +596,16 @@ new_item_word :: proc(r: ^Reader, i: int) -> bool {
 
 @(private)
 find_component :: proc(r: ^Reader, type: string) -> core.Node_Id {
+	#reverse for id in created_nodes(r, {.Comp}) {
+		if tools.prop_word(r.d, id, .Type) == type {
+			return id
+		}
+	}
+	for id in tools.current_nodes(r.s, {.Comp}) {
+		if r.d.nodes[id].kind == .Comp && tools.prop_word(r.d, id, .Type) == type {
+			return id
+		}
+	}
 	found := core.NONE_NODE
 	for id in tools.nodes_of(r.d, core.ROOT, {.Comp}) {
 		if tools.prop_word(r.d, id, .Type) != type {
@@ -505,32 +625,77 @@ likely_node :: proc(r: ^Reader, kind: core.Kind) -> (core.Node_Id, []core.Node_I
 	if len(all) == 0 {
 		return core.NONE_NODE, nil
 	}
-	for id in tools.current_nodes(r.s, tools.EVERYTHING) {
-		inside := core.NONE_NODE
-		count := 0
+	current := tools.current_nodes(r.s, tools.EVERYTHING)
+	for id in current {
+		if r.d.nodes[id].kind == kind {
+			return id, all
+		}
+	}
+	#reverse for id in created_nodes(r, tools.EVERYTHING) {
+		if r.d.nodes[id].kind == kind {
+			return id, all
+		}
+	}
+	loose, count := core.NONE_NODE, 0
+	for n in all {
+		if r.d.nodes[n].parent == core.ROOT {
+			loose = n
+			count += 1
+		}
+	}
+	if count == 1 {
+		return loose, all
+	}
+	for id in current {
+		inside, held := core.NONE_NODE, 0
 		for n in all {
-			if n == id {
-				return n, all
-			}
 			for up := r.d.nodes[n].parent; up != core.NONE_NODE && up != core.ROOT; up = r.d.nodes[up].parent {
 				if up == id {
 					inside = n
-					count += 1
+					held += 1
 					break
 				}
 			}
 		}
-		if count == 1 {
+		if held == 1 {
 			return inside, all
 		}
 	}
-	loose := core.NONE_NODE
-	for n in all {
-		if r.d.nodes[n].parent == core.ROOT {
-			loose = n
-		}
+	return core.NONE_NODE, all
+}
+
+@(private)
+inside_nodes :: proc(r: ^Reader, phrase: string) -> []core.Node_Id {
+	cut := strings.index(phrase, " in ")
+	if cut < 0 {
+		return nil
 	}
-	return loose, all
+	owner := core.find_named(r.d, phrase[cut + 4:])
+	shape, ok := shape_of(phrase[:cut])
+	if !ok || owner == core.NONE_NODE {
+		return nil
+	}
+	return tools.nodes_of(r.d, owner, {shape.kind})
+}
+
+INSIDE_CLASSES := [?]string{"set_material", "set_field", "delete", "round_edges", "hollow", "scale", "rotate", "rename", "select", "measure", "duplicate"}
+
+@(private)
+describes_end :: proc(r: ^Reader, i: int) -> bool {
+	if !one_of(r.tokens[i].low, MODIFIERS[:]) {
+		return false
+	}
+	if r.g.class != "add_shape" {
+		return is_word(r, i + 1, "radius", "diameter") && is_word(r, i + 2, "of")
+	}
+	if is_word(r, i + 1, "radius", "diameter", "width") || i > 0 && r.tokens[i - 1].kind == .Number {
+		return true
+	}
+	k := i - 1
+	for is_word(r, k, "the", "its") {
+		k -= 1
+	}
+	return is_word(r, k, "at") && k > 0 && r.tokens[k - 1].kind == .Number && says(r, "cone", "frustum", "funnel", "taper", "tapered")
 }
 
 @(private)
@@ -544,6 +709,9 @@ read_refs :: proc(r: ^Reader) {
 		}
 		if index, count := match_name(names, r.tokens, i); count > 0 {
 			if names_follow(i > 0 ? r.tokens[i - 1].low : "") && !is_word(r, i - 1, "rename") {
+				continue
+			}
+			if count == 1 && describes_end(r, i) {
 				continue
 			}
 			node := core.find_named(r.d, names.list[index])
@@ -563,6 +731,9 @@ read_refs :: proc(r: ^Reader) {
 				append(&r.refs, Ref{text = tools.name_of(r.d, id), token = i, count = 1, node = id, named = true})
 				continue
 			}
+		}
+		if r.g.class == "add_pattern" && is_word(r, i, "pattern") {
+			continue
 		}
 		s, shaped := shape_of(t.low)
 		if !shaped && !is_word(r, i, "hole", "holes", "cut", "pattern", "joint", "board", "pcb", "via", "trace", "zone") {
@@ -585,6 +756,21 @@ read_refs :: proc(r: ^Reader) {
 			phrase = strings.concatenate({r.tokens[i - 1].low, " ", phrase}, context.temp_allocator)
 			first = i - 1
 		}
+		if shaped && one_of(r.g.class, INSIDE_CLASSES[:]) && is_word(r, i + 1, "in", "of", "inside", "on") {
+			k := i + 2
+			for is_word(r, k, "the", "my") {
+				k += 1
+			}
+			if k < len(r.tokens) {
+				if index, count := match_name(names, r.tokens, k); count > 0 {
+					owner := core.find_named(r.d, names.list[index])
+					phrase = strings.concatenate({phrase, " in ", core.str(r.d, r.d.nodes[owner].name)}, context.temp_allocator)
+					append(&r.refs, Ref{text = phrase, token = first, count = k + count - first, inside = true})
+					i = k + count - 1
+					continue
+				}
+			}
+		}
 		append(&r.refs, Ref{text = phrase, token = first, count = i - first + 1, kind = shaped && first == i ? s.kind : .None})
 	}
 	for &ref in r.refs {
@@ -594,6 +780,8 @@ read_refs :: proc(r: ^Reader) {
 		id, problem := tools.resolve_ref(r.s, ref.text, tools.EVERYTHING)
 		if problem == "" {
 			ref.node = id
+		} else if ref.inside {
+			ref.maybe = inside_nodes(r, ref.text)
 		} else if ref.kind != .None {
 			ref.node, ref.maybe = likely_node(r, ref.kind)
 		}
@@ -609,8 +797,11 @@ read_segment :: proc(b: ^Brain, s: ^core.Session, g: ^Segment) -> (r: Reader) {
 	r.b, r.s, r.d, r.g = b, s, &s.doc, g
 	r.tokens = g.tokens
 	r.claimed = make([]bool, len(r.tokens), context.temp_allocator)
+	r.settled = make([]bool, len(r.tokens), context.temp_allocator)
+	r.last = -1
 	r.quantities = make([dynamic]Quantity, 0, 8, context.temp_allocator)
 	r.refs = make([dynamic]Ref, 0, 4, context.temp_allocator)
+	drop_old_values(&r)
 	read_position(&r)
 	read_dims(&r)
 	read_quantities(&r)
@@ -620,10 +811,12 @@ read_segment :: proc(b: ^Brain, s: ^core.Session, g: ^Segment) -> (r: Reader) {
 }
 
 take :: proc(r: ^Reader, labels: ..Label) -> (f64, bool) {
+	r.last = -1
 	for l in labels {
 		for &q in r.quantities {
 			if !q.used && q.label == l {
 				q.used = true
+				r.last = q.token
 				return q.value, true
 			}
 		}
@@ -631,13 +824,35 @@ take :: proc(r: ^Reader, labels: ..Label) -> (f64, bool) {
 	return 0, false
 }
 
+peek :: proc(r: ^Reader, label: Label) -> (f64, bool) {
+	for q in r.quantities {
+		if !q.used && q.label == label {
+			return q.value, true
+		}
+	}
+	return 0, false
+}
+
+plain_numbers :: proc(r: ^Reader) -> []f64 {
+	out := make([dynamic]f64, 0, 4, context.temp_allocator)
+	for &q in r.quantities {
+		if !q.used && q.label == .None && is_length(q.unit) {
+			q.used = true
+			append(&out, q.value)
+		}
+	}
+	return out[:]
+}
+
 take_plain :: proc(r: ^Reader, units: bit_set[Unit] = {.None, .Length, .Mil}) -> (f64, bool) {
+	r.last = -1
 	for pass in 0 ..< 2 {
 		for &q in r.quantities {
 			if q.used || q.label != .None || q.unit not_in units || (pass == 0 && q.unit == .None && units != {.None}) {
 				continue
 			}
 			q.used = true
+			r.last = q.token
 			return q.value, true
 		}
 	}
@@ -645,9 +860,11 @@ take_plain :: proc(r: ^Reader, units: bit_set[Unit] = {.None, .Length, .Mil}) ->
 }
 
 take_unit :: proc(r: ^Reader, units: bit_set[Unit]) -> (f64, bool) {
+	r.last = -1
 	for &q in r.quantities {
 		if !q.used && q.unit in units {
 			q.used = true
+			r.last = q.token
 			return q.value, true
 		}
 	}
@@ -672,7 +889,7 @@ axis_word :: proc(r: ^Reader) -> (string, bool) {
 	return "", false
 }
 
-NAME_ENDERS := [?]string{"at", "with", "and", "in", "on", "to", "that", "which", "from", "for", "of", "is", "a", "an", "the", "between", "by"}
+NAME_ENDERS := [?]string{"at", "with", "and", "in", "on", "to", "that", "which", "from", "for", "of", "is", "a", "an", "the", "between", "by", "made", "please", "having", "using", "where", "should", "now", "instead", "equal", "equals", "set", "so", "then", "near", "next", "if"}
 
 name_after :: proc(r: ^Reader, words: ..string) -> string {
 	for t, i in r.tokens {
@@ -691,6 +908,19 @@ name_after :: proc(r: ^Reader, words: ..string) -> string {
 	return ""
 }
 
+number_in_name :: proc(r: ^Reader, i: int) -> bool {
+	t := r.tokens[i]
+	if t.si || t.unit != .None || is_joiner(t) || t.num < 0 || t.num != f64(int(t.num)) || t.num > 9999 {
+		return false
+	}
+	if i + 1 < len(r.tokens) {
+		if _, labelled := label_of(r.tokens[i + 1].low); labelled || is_joiner(r.tokens[i + 1]) {
+			return false
+		}
+	}
+	return true
+}
+
 join_name :: proc(r: ^Reader, start: int) -> string {
 	sb := strings.builder_make(context.temp_allocator)
 	for i in start ..< min(len(r.tokens), start + 4) {
@@ -698,7 +928,7 @@ join_name :: proc(r: ^Reader, start: int) -> string {
 		if t.kind == .Punct || (t.kind == .Number && i == start) || (t.kind == .Word && one_of(t.low, NAME_ENDERS[:])) {
 			break
 		}
-		if t.kind == .Number && (t.si || is_joiner(t)) {
+		if t.kind == .Number && !number_in_name(r, i) {
 			break
 		}
 		if i > start {

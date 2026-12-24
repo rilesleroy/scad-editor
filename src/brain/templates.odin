@@ -101,9 +101,12 @@ Sheet :: struct {
 	name: string,
 	used: [dynamic]string,
 	board: string,
+	problem: string,
+	dims:  int,
+	count: int,
 }
 
-template_source :: proc(r: ^Reader, class: string) -> (source, board: string) {
+template_source :: proc(r: ^Reader, class: string) -> (source, board, problem: string) {
 	t := Sheet{r = r, b = strings.builder_make(context.temp_allocator)}
 	t.used = make([dynamic]string, context.temp_allocator)
 	t.mat, _, _, _ = find_material_phrase(r.tokens)
@@ -114,7 +117,44 @@ template_source :: proc(r: ^Reader, class: string) -> (source, board: string) {
 			break
 		}
 	}
-	return strings.to_string(t.b), t.board
+	check_sheet(&t, class)
+	return strings.to_string(t.b), t.board, t.problem
+}
+
+@(private)
+check_sheet :: proc(t: ^Sheet, class: string) {
+	if t.problem != "" {
+		return
+	}
+	left := ""
+	for q in t.r.quantities {
+		tok := t.r.tokens[q.token]
+		if !q.used && !(tok.spoken && tok.num == 1 && tok.unit == .None) && !in_a_name(t.r, q.token) {
+			left = q.unit == .Length ? fmt.tprintf("%s mm", number_text(q.value)) : number_text(q.value)
+			break
+		}
+	}
+	if left == "" && t.r.dim_count > t.dims {
+		left = number_text(t.r.dims[t.dims])
+	}
+	if left == "" && t.r.at_count > 0 {
+		left = "the position"
+	}
+	if left == "" && t.r.count > 1 && t.r.count != t.count {
+		left = number_text(f64(t.r.count))
+	}
+	if left != "" {
+		what := strings.trim_prefix(describe_tool(class), "Build ")
+		t.problem = fmt.tprintf("I cannot use %s when I build %s, so I did not build it. Leave it out, or say what it measures.", left, what)
+	}
+}
+
+@(private)
+within :: proc(t: ^Sheet, v, low, high: f64) -> f64 {
+	if (v < low || v > high) && t.problem == "" {
+		t.problem = fmt.tprintf("%s is outside what I can build here. Use %s to %s.", number_text(v), number_text(math.round(low * 100) / 100), number_text(math.round(high * 100) / 100))
+	}
+	return clamp(v, low, high)
 }
 
 @(private)
@@ -155,7 +195,7 @@ sized :: proc(t: ^Sheet, fallback, low, high: f64, labels: ..Label) -> f64 {
 	if !ok {
 		return fallback
 	}
-	return clamp(v, low, high)
+	return within(t, v, low, high)
 }
 
 @(private)
@@ -164,7 +204,7 @@ loose_length :: proc(t: ^Sheet, fallback, low, high: f64) -> f64 {
 	if !ok {
 		return fallback
 	}
-	return clamp(v, low, high)
+	return within(t, v, low, high)
 }
 
 @(private)
@@ -186,7 +226,8 @@ small_count :: proc(t: ^Sheet, fallback, low, high: int, words: ..string) -> int
 						q.used = true
 					}
 				}
-				return clamp(int(tok.num), low, high)
+				t.count = int(tok.num)
+				return int(within(t, tok.num, f64(low), f64(high)))
 			}
 		}
 	}
@@ -196,7 +237,9 @@ small_count :: proc(t: ^Sheet, fallback, low, high: int, words: ..string) -> int
 @(private)
 build_rover :: proc(t: ^Sheet) {
 	wheels := small_count(t, 4, 2, 8, "wheel", "wheels", "wheeled", "wd")
-	wheels += wheels % 2
+	if wheels % 2 == 1 {
+		wheels = int(within(t, f64(wheels), f64(wheels + 1), 8))
+	}
 	axles := max(1, wheels / 2)
 	wheel_d, has_d := 0.0, false
 	for &q in t.r.quantities {
@@ -212,7 +255,8 @@ build_rover :: proc(t: ^Sheet) {
 	length := sized(t, 0, 60, 1000, .Length)
 	width := sized(t, 0, 40, 800, .Width)
 	if t.r.dim_count >= 2 {
-		length, width = max(t.r.dims.x, 60), max(t.r.dims.y, 40)
+		length, width = within(t, t.r.dims.x, 60, 1000), within(t, t.r.dims.y, 40, 800)
+		t.dims = 2
 	}
 	if length == 0 {
 		length = loose_length(t, 180, 60, 1000)
@@ -223,7 +267,7 @@ build_rover :: proc(t: ^Sheet) {
 	if !has_d {
 		wheel_d = length * (axles > 2 ? 0.26 : 0.34)
 	}
-	wheel_r := clamp(wheel_d, 10, length) / 2
+	wheel_r := (has_d ? within(t, wheel_d, 10, length) : clamp(wheel_d, 10, length)) / 2
 	wheel_w := wheel_r * 0.7
 	height := max(length * 0.16, 16)
 	z := wheel_r + height * 0.2
@@ -345,11 +389,11 @@ build_arm :: proc(t: ^Sheet) {
 build_gripper :: proc(t: ^Sheet) {
 	opening := 0.0
 	if v, ok := take(t.r, .Width, .Diameter, .Spacing); ok {
-		opening = v
+		opening = within(t, v, 5, 400)
 	} else {
 		opening = loose_length(t, 40, 5, 400)
 	}
-	opening = clamp(opening, 5, 400)
+	t.count = 2
 	jaw := max(opening * 1.2, 30)
 	thick := max(opening * 0.18, 6)
 	deep := max(opening * 0.45, 16)
@@ -422,7 +466,9 @@ build_bracket :: proc(t: ^Sheet) {
 		}
 	}
 	thick := sized(t, 4, 1, 30, .Thick, .Wall)
-	if v, ok := take(t.r, .Diameter, .Width); ok && v >= 6 {
+	t.count = 4
+	if v, ok := take(t.r, .Diameter, .Width); ok {
+		v = within(t, v, 6, 400)
 		scale := v / m.face
 		m.face = v
 		m.pattern *= scale
@@ -466,7 +512,8 @@ build_sensor_mount :: proc(t: ^Sheet) {
 		kind, width, height = 2, 34, 34
 	}
 	if t.r.dim_count >= 2 {
-		width, height = clamp(t.r.dims.x, 10, 400), clamp(t.r.dims.y, 10, 400)
+		width, height = within(t, t.r.dims.x, 10, 400), within(t, t.r.dims.y, 10, 400)
+		t.dims = 2
 	} else {
 		width = sized(t, width, 10, 400, .Width, .Length)
 		height = sized(t, height, 10, 400, .Height)
@@ -498,17 +545,21 @@ build_sensor_mount :: proc(t: ^Sheet) {
 @(private)
 build_wheel :: proc(t: ^Sheet) {
 	width, has_w := take(t.r, .Width, .Thick, .Deep)
-	bore, has_bore := take(t.r, .Bore)
+	bore, has_bore := take(t.r, .Bore, .Inner)
 	d := 0.0
 	if v, ok := take(t.r, .Radius); ok {
-		d = v * 2
+		d = within(t, v * 2, 5, 2000)
+	} else if v, ok = take(t.r, .Outer); ok {
+		d = within(t, v, 5, 2000)
 	} else {
 		d = sized(t, 0, 5, 2000, .Diameter, .Height)
 	}
 	if t.r.dim_count >= 2 {
-		d = t.r.dims.x
+		d = within(t, t.r.dims.x, 5, 2000)
+		t.dims = 1
 		if !has_w {
 			width, has_w = t.r.dims.y, true
+			t.dims = 2
 		}
 	}
 	if d == 0 {
@@ -521,8 +572,8 @@ build_wheel :: proc(t: ^Sheet) {
 		bore = loose_length(t, clamp(d * 0.08, 2, 12), 0.5, d * 0.4)
 	}
 	r := d / 2
-	bore = clamp(bore, 0.5, d * 0.4)
-	width = clamp(width, 1, d * 3)
+	bore = within(t, bore, 0.5, d * 0.4)
+	width = within(t, width, 1, d * 3)
 	name := t.name != "" ? t.name : fresh(t, "wheel")
 	put(t, "part %s(mat=%s) {{", name, material_or(t, "pla_black"))
 	put(t, "  subtract {{")
@@ -553,35 +604,35 @@ build_gear :: proc(t: ^Sheet) {
 	if teeth == 0 {
 		teeth = 20
 	}
-	teeth = clamp(teeth, 6, 200)
+	teeth = int(within(t, f64(teeth), 6, 200))
 	module := 1.5
 	i := find_word(t.r, "module", "mod")
 	if i >= 0 {
 		for &q in t.r.quantities {
 			if !q.used && abs(q.token - i) <= 2 {
-				module = clamp(q.value, 0.2, 20)
+				module = within(t, q.value, 0.2, 40)
 				q.used = true
 				break
 			}
 		}
 	}
-	bore, has_bore := take(t.r, .Bore)
+	bore, has_bore := take(t.r, .Bore, .Inner)
 	thick := sized(t, 8, 0.5, 300, .Thick, .Width, .Height)
-	if v, ok := take(t.r, .Diameter); ok {
+	if v, ok := take(t.r, .Diameter, .Outer); ok {
 		module = v / f64(teeth + 2)
 	} else if v, ok = take(t.r, .Radius); ok {
 		module = v * 2 / f64(teeth + 2)
 	} else if v, ok = take_unit(t.r, {.Length}); ok {
 		module = v / f64(teeth + 2)
 	}
-	module = clamp(module, 0.2, 40)
+	module = within(t, module, 0.2, 40)
 	pitch := module * f64(teeth) / 2
 	root := pitch - module * 1.25
 	outer := pitch + module
 	if !has_bore {
 		bore = clamp(pitch * 0.25, 1, 12)
 	}
-	bore = clamp(bore, 0.5, root * 1.4)
+	bore = has_bore ? within(t, bore, 0.5, root * 1.4) : clamp(bore, 0.5, root * 1.4)
 	foot := module * 1.95
 	tip := module * 0.85
 	name := t.name != "" ? t.name : fresh(t, "gear")
@@ -609,17 +660,19 @@ build_gear :: proc(t: ^Sheet) {
 @(private)
 build_box :: proc(t: ^Sheet) {
 	size := [3]f64{80, 60, 30}
-	wall := sized(t, 2, 0.4, 20, .Wall, .Thick)
+	wall, has_wall := take(t.r, .Wall, .Thick)
 	if t.r.dim_count >= 2 {
-		size.x, size.y = max(t.r.dims.x, 10), max(t.r.dims.y, 10)
+		size.x, size.y = within(t, t.r.dims.x, 10, 2000), within(t, t.r.dims.y, 10, 2000)
 		if t.r.dim_count == 3 {
-			size.z = max(t.r.dims.z, 6)
+			size.z = within(t, t.r.dims.z, 6, 2000)
 		}
+		t.dims = t.r.dim_count
 	}
 	size.x = sized(t, size.x, 10, 2000, .Length)
 	size.y = sized(t, size.y, 10, 2000, .Width)
 	size.z = sized(t, size.z, 6, 2000, .Height, .Deep)
-	wall = min(wall, min(size.x, size.y, size.z) / 4)
+	thickest := min(size.x, size.y, size.z) / 4
+	wall = has_wall ? within(t, wall, 0.4, thickest) : min(2, thickest)
 	body := material_or(t, "pla_black")
 	case_name, lid := t.name != "" ? t.name : fresh(t, "case"), fresh(t, "lid")
 	r := min(4, min(size.x, size.y, size.z) / 4)
@@ -645,11 +698,13 @@ build_box :: proc(t: ^Sheet) {
 board_size :: proc(t: ^Sheet, least: [2]f64) -> [2]f64 {
 	size := least
 	if t.r.dim_count >= 2 {
-		size = {t.r.dims.x, t.r.dims.y}
-	} else {
-		size.x = sized(t, size.x, 1, 500, .Length, .Width)
+		size = {within(t, t.r.dims.x, least.x, 500), within(t, t.r.dims.y, least.y, 500)}
+		t.dims = 2
+		return size
 	}
-	return {max(size.x, least.x), max(size.y, least.y)}
+	size.x = sized(t, size.x, least.x, 500, .Length, .Width)
+	size.y = sized(t, size.y, least.y, 500, .Height, .Deep, .Width)
+	return size
 }
 
 @(private)
@@ -658,10 +713,11 @@ build_led_board :: proc(t: ^Sheet) {
 	if leds == 0 {
 		leds = small_count(t, 1, 1, 16, "led", "leds", "lights")
 	}
-	leds = clamp(leds, 1, 16)
+	leds = int(within(t, f64(leds), 1, 16))
+	t.count = leds
 	volts := 5.0
 	if v, ok := take_unit(t.r, {.Volt}); ok {
-		volts = clamp(v, 2.5, 48)
+		volts = within(t, v, 2.5, 48)
 	}
 	ohms := math.ceil((volts - 2) / 0.01 / 10) * 10
 	if v, ok := take_unit(t.r, {.Ohm}); ok {
@@ -728,6 +784,7 @@ next_index :: proc(d: ^core.Document, prefix: string) -> int {
 @(private)
 build_motor_driver :: proc(t: ^Sheet) {
 	size := board_size(t, {44, 34})
+	t.count = 2
 	name := t.name != "" ? t.name : fresh(t, "motor_driver")
 	d := t.r.d
 	u, j, c := next_index(d, "U"), next_index(d, "J"), next_index(d, "C")

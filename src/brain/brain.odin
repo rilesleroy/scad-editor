@@ -9,6 +9,7 @@ import "z:tools"
 ACCEPT_PROB :: f32(0.42)
 ACCEPT_MARGIN :: f32(0.12)
 CLEAR_PROB :: f32(0.85)
+DELETE_PROB :: f32(0.6)
 OTHER_CLASS :: "@none"
 DESIGN_CLASS :: "@design"
 TEMPLATE_PREFIX :: "template:"
@@ -336,9 +337,31 @@ route_segment :: proc(b: ^Brain, s: ^core.Session, text: string) -> (g: Segment)
 	g.confidence = scores[0].prob
 	g.sure = scores[0].prob >= ACCEPT_PROB && scores[0].prob - scores[1].prob >= ACCEPT_MARGIN
 	adjust_route(b, s, &g)
+	if g.class == "add_shape" && names_existing_shape(s, g.tokens) {
+		next_best(b, &g)
+	} else if plain_new_shape(g.tokens, names) {
+		g.class = "add_shape"
+		g.confidence = max(g.confidence, ACCEPT_PROB)
+		g.sure = true
+	}
+	if g.class == "pour_zone" && !mentions_copper(b, s, g.tokens) {
+		g.sure = false
+	}
+	if g.class == "delete" || g.class == "pose_joint" || g.class == "move" {
+		check_motion(b, &g)
+	}
 	known, strange := word_evidence(&b.model, g.tokens, names)
 	if strange > 0 && (known == 0 || strange >= known && g.confidence < CLEAR_PROB) {
 		g.sure = false
+	}
+	if (g.class == "measure" || g.class == "mass_report") && !measurable(g.tokens, names) {
+		g.sure = false
+	}
+	if asks_question(g.tokens) && g.class[0] != '@' {
+		def, ok := tools.find(class_tool(g.class))
+		if ok && def.mutates && g.class != "select" || (g.class == "describe_model" || g.class == "get_tree") && foreign_words(g.tokens, names) > 1 || g.tokens[0].low == "where" && (g.class == "mass_report" || g.class == "measure") && !mentions_balance(g.tokens) {
+			g.sure = false
+		}
 	}
 	if g.class == "clear_model" && (g.confidence < CLEAR_PROB || mentions_name(g.tokens, names)) {
 		g.sure = false
@@ -349,6 +372,188 @@ route_segment :: proc(b: ^Brain, s: ^core.Session, text: string) -> (g: Segment)
 		}
 	}
 	return
+}
+
+SHAPE_TALK := [?]string {
+	"add", "make", "create", "build", "draw", "insert", "generate", "design", "new", "need", "want", "give", "me", "i", "please", "a", "an", "another", "one", "of", "with", "and", "by", "is", "that", "thats", "x", "in",
+	"mounting", "flat", "round", "rounded", "circular", "square", "rectangular", "solid", "simple", "plain", "basic", "thin", "small", "big", "large", "little", "tiny", "long", "short", "tall", "corners", "edges", "corner", "cover", "front", "back", "adapter", "measuring", "sized", "called", "named", "side", "sides",
+}
+
+@(private)
+plain_new_shape :: proc(tokens: []Token, names: Names) -> bool {
+	shape_at := -1
+	building, single := false, false
+	for t, i in tokens {
+		if t.kind != .Word {
+			continue
+		}
+		if _, ok := shape_of(t.low); ok {
+			if shape_at >= 0 && i > shape_at + 1 {
+				return false
+			}
+			shape_at = shape_at < 0 ? i : shape_at
+			continue
+		}
+		if t.low == "called" || t.low == "named" {
+			break
+		}
+		if shape_at < 0 {
+			building ||= one_of(t.low, []string{"add", "create", "insert", "draw", "generate", "another", "new"})
+			single ||= t.low == "a" || t.low == "an"
+		}
+		_, label := label_of(t.low)
+		_, colour := colour_of(t.low)
+		if !label && !colour && !is_material_word(t.low) && !one_of(t.low, SHAPE_TALK[:]) && !one_of(t.low, MODIFIERS[:]) {
+			return false
+		}
+	}
+	if shape_at < 0 {
+		return false
+	}
+	if building || single {
+		return true
+	}
+	if _, count := match_name(names, tokens, shape_at); count > 0 {
+		return false
+	}
+	for t in tokens[:shape_at] {
+		if t.kind != .Number && !is_joiner(t) {
+			return false
+		}
+	}
+	return len(tokens) > 1
+}
+
+@(private)
+mentions_copper :: proc(b: ^Brain, s: ^core.Session, tokens: []Token) -> bool {
+	for t in tokens {
+		if is_net_word(t.low) || one_of(t.low, []string{"copper", "pour", "plane", "zone", "flood", "ground", "gnd", "net", "layer", "board", "pcb", "power"}) {
+			return true
+		}
+		if core.find_named(&s.doc, t.raw, .Net) != core.NONE_NODE {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+mentions_balance :: proc(tokens: []Token) -> bool {
+	for t in tokens {
+		if one_of(t.low, []string{"center", "centre", "gravity", "balance", "heaviest", "weight", "mass"}) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+asks_question :: proc(tokens: []Token) -> bool {
+	if len(tokens) < 2 || !one_of(tokens[0].low, []string{"which", "who", "whose", "why", "when", "where", "how", "what", "whats", "whos", "wheres"}) {
+		return false
+	}
+	return !one_of(tokens[1].low, []string{"if", "about"})
+}
+
+INFO_WORDS := [?]string{"looking", "at", "made", "make", "got", "so", "built", "build", "changed", "add", "added", "electrical", "drc", "erc", "rules", "error", "errors", "wrong", "connected", "net", "nets", "voltage", "current", "power", "output", "input", "pin", "pins", "bom", "buy", "cost", "order", "materials", "footprints", "available", "use", "using", "used", "source", "code", "text", "tree", "structure", "list", "names", "named", "called", "joints", "joint", "components", "checks", "check", "pass", "passing", "fail", "failing", "file", "project", "circuit", "simulate", "simulation", "flows", "through", "goes", "draw", "draws", "volts", "amps", "work", "works", "going", "here", "summary", "contents", "inside", "printed", "printing", "parameters", "params", "undo", "history", "see", "say", "says", "supported", "kinds", "types", "kind", "type", "different", "led", "steps", "last"}
+
+@(private)
+foreign_words :: proc(tokens: []Token, names: Names) -> (count: int) {
+	for i := 0; i < len(tokens); i += 1 {
+		t := tokens[i]
+		if t.kind != .Word || len(t.low) < 3 || one_of(t.low, INFO_WORDS[:]) || is_refdes(t.low) || is_pin_ref(t.low) || is_net_word(t.low) {
+			continue
+		}
+		if _, n := match_name(names, tokens, i); n > 0 {
+			i += n - 1
+			continue
+		}
+		if !is_vocabulary(t.low) && !one_of(t.low, FUNCTION_WORDS[:]) {
+			count += 1
+		}
+	}
+	return
+}
+
+PLACE_VERBS := [?]string{"put", "place", "set", "position", "stick", "drop", "move", "bring", "center", "centre"}
+
+@(private)
+names_existing_shape :: proc(s: ^core.Session, tokens: []Token) -> bool {
+	found := false
+	for t, i in tokens {
+		if t.kind != .Word {
+			continue
+		}
+		if one_of(t.low, []string{"add", "create", "new", "another", "insert", "draw", "generate", "a", "an", "need", "want", "give"}) {
+			return false
+		}
+		shape, shaped := shape_of(t.low)
+		if !shaped {
+			continue
+		}
+		if i == 0 || !one_of(tokens[i - 1].low, []string{"the", "that", "this", "my"}) {
+			return false
+		}
+		if i > 1 && one_of(tokens[i - 2].low, []string{"on", "of", "to", "above", "below", "beside", "near", "under", "behind", "inside", "in", "onto"}) {
+			continue
+		}
+		found ||= len(tools.nodes_of(&s.doc, core.ROOT, {shape.kind})) > 0
+	}
+	return found
+}
+
+@(private)
+check_motion :: proc(b: ^Brain, g: ^Segment) {
+	numbers := 0
+	turned, limited, heading := false, false, false
+	for t in g.tokens {
+		numbers += int(t.kind == .Number && is_length(t.unit) && !(t.spoken && t.num == 1))
+		turned ||= t.kind == .Number && (t.unit == .Degree || t.unit == .Turn)
+		limited ||= one_of(t.low, []string{"limit", "limits", "between", "range"})
+		for d in DIRECTIONS {
+			heading ||= d.word == t.low && len(d.word) > 1 && d.word != "drop" && d.word != "away"
+		}
+	}
+	if g.class == "delete" && numbers > 0 && heading || g.class == "pose_joint" && numbers >= 2 && !turned && !limited {
+		g.class = "move"
+		return
+	}
+	if g.class == "move" && !turned && (numbers > 0 && heading || numbers == 3) {
+		g.sure = true
+	}
+	if g.class == "delete" && g.confidence < DELETE_PROB {
+		g.sure = false
+	}
+}
+
+@(private)
+next_best :: proc(b: ^Brain, g: ^Segment) {
+	placing := len(g.tokens) > 0 && one_of(g.tokens[0].low, PLACE_VERBS[:])
+	total, first, second: f32
+	winner := ""
+	for sc in g.scores {
+		class := b.model.classes[sc.class]
+		if class == "add_shape" || strings.has_prefix(class, TEMPLATE_PREFIX) {
+			continue
+		}
+		total += sc.prob
+		if sc.prob > first {
+			first, second, winner = sc.prob, first, class
+		} else {
+			second = max(second, sc.prob)
+		}
+	}
+	if placing {
+		g.class = "move"
+		return
+	}
+	if winner == "" || winner[0] == '@' || total <= 0 {
+		g.sure = false
+		return
+	}
+	g.class = winner
+	g.confidence = first / total
+	g.sure = g.confidence >= ACCEPT_PROB && (first - second) / total >= ACCEPT_MARGIN && first > 0.05
 }
 
 FUNCTION_WORDS := [?]string {
@@ -366,7 +571,10 @@ word_evidence :: proc(m: ^Model, tokens: []Token, names: Names) -> (known, stran
 			i += count - 1
 			continue
 		}
-		if _, shaped := shape_of(t.low); shaped || is_refdes(t.low) || is_pin_ref(t.low) || is_net_word(t.low) {
+		if _, shaped := shape_of(t.low); shaped && has_number(tokens) {
+			known += 1
+			continue
+		} else if shaped || is_refdes(t.low) || is_pin_ref(t.low) || is_net_word(t.low) {
 			continue
 		}
 		if known_word(m, t.low) || known_word(m, stem(t.low)) || strings.contains_rune(t.low, '_') {
@@ -376,6 +584,16 @@ word_evidence :: proc(m: ^Model, tokens: []Token, names: Names) -> (known, stran
 		}
 	}
 	return
+}
+
+@(private)
+has_number :: proc(tokens: []Token) -> bool {
+	for t in tokens {
+		if t.kind == .Number && !t.spoken {
+			return true
+		}
+	}
+	return false
 }
 
 @(private)

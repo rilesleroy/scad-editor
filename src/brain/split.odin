@@ -22,6 +22,8 @@ split_steps :: proc(text: string, allocator := context.temp_allocator) -> []stri
 	inherited := ""
 	verb := lead_verb(tokens[:])
 	keep := false
+	drilled := false
+	shape_step := 0
 	i := 0
 	for i < len(tokens) {
 		t := tokens[i]
@@ -38,6 +40,26 @@ split_steps :: proc(text: string, allocator := context.temp_allocator) -> []stri
 				width = 1
 			case t.low == "then":
 				width = 1
+			case drilled && (t.low == "called" || t.low == "named" || (t.low == "and" || t.low == "," || t.low == "with") && names_rounding(tokens, i + 1)):
+				stop := i + 1
+				for stop < len(tokens) && tokens[stop].kind != .Punct && tokens[stop].low != "and" && tokens[stop].low != "then" && tokens[stop].low != "with" {
+					stop += 1
+				}
+				push_step(&out, text, tokens, start, i, begin, inherited, allocator)
+				tail := text[t.low == "," || t.low == "and" ? tokens[i + 1].begin : t.begin:tokens[stop - 1].end]
+				joiner := t.low == "," || t.low == "and" ? " with " : " "
+				out[shape_step] = strings.concatenate({out[shape_step], joiner, tail}, allocator)
+				i = stop
+				for i < len(tokens) && (tokens[i].kind == .Punct || tokens[i].low == "then" || tokens[i].low == "and") {
+					i += 1
+				}
+				start = i
+				begin = i < len(tokens) ? tokens[i].begin : len(text)
+				inherited = i < len(tokens) && !verb_at(tokens, i) ? "add" : ""
+				continue
+			case (t.low == "with" || t.low == "having") && adds_holes(tokens, start, i):
+				width = 1
+				inherit = true
 			case t.low == "after" && i + 1 < len(tokens) && tokens[i + 1].low == "that":
 				width = 2
 			case t.low == "and" || t.low == "," || t.low == "also" || t.low == "plus" || t.low == "&":
@@ -52,7 +74,7 @@ split_steps :: proc(text: string, allocator := context.temp_allocator) -> []stri
 					}
 					if had_then || verb_at(tokens, j) {
 						width = j - i
-					} else if !keep && one_of(verb, INHERIT_VERBS[:]) && starts_item(tokens, j) {
+					} else if !keep && (one_of(verb, INHERIT_VERBS[:]) || drilled) && starts_item(tokens, j) {
 						width = j - i
 						inherit = true
 					}
@@ -73,9 +95,14 @@ split_steps :: proc(text: string, allocator := context.temp_allocator) -> []stri
 		inherited = ""
 		if inherit {
 			inherited = "add"
+			if t.low == "with" || t.low == "having" {
+				drilled = true
+				shape_step = len(out) - 1
+			}
 		} else {
 			verb = lead_verb(tokens[i:])
 			keep = false
+			drilled = false
 		}
 	}
 	push_step(&out, text, tokens, start, len(tokens), begin, inherited, allocator)
@@ -130,6 +157,45 @@ verb_at :: proc(tokens: []Token, j: int) -> bool {
 		}
 	}
 	return true
+}
+
+@(private)
+adds_holes :: proc(tokens: []Token, start, with: int) -> bool {
+	shaped := false
+	for i in start ..< with {
+		t := tokens[i]
+		if t.kind != .Word {
+			continue
+		}
+		if one_of(t.low, []string{"hole", "holes", "the", "this", "that", "my", "it", "selected", "fill", "replace"}) {
+			return false
+		}
+		if _, ok := shape_of(t.low); ok {
+			shaped = true
+		}
+	}
+	if !shaped {
+		return false
+	}
+	for i in with + 1 ..< min(len(tokens), with + 8) {
+		t := tokens[i]
+		if t.low == "hole" || t.low == "holes" {
+			return true
+		}
+		if t.low == "and" || t.low == "," || t.low == "with" || t.low == "no" || t.low == "without" || t.low == ";" || t.low == "." {
+			return false
+		}
+	}
+	return false
+}
+
+@(private)
+names_rounding :: proc(tokens: []Token, j: int) -> bool {
+	j := j
+	if j < len(tokens) && tokens[j].kind == .Number {
+		j += 1
+	}
+	return j + 1 < len(tokens) && (tokens[j].low == "rounded" || tokens[j].low == "round") && (tokens[j + 1].low == "corners" || tokens[j + 1].low == "edges")
 }
 
 @(private)

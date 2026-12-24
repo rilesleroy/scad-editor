@@ -129,6 +129,48 @@ has_pronoun :: proc(r: ^Reader) -> bool {
 }
 
 @(private)
+after_subject :: proc(r: ^Reader, start: int, names_it: bool) -> int {
+	i := start
+	noun := -1
+	once := false
+	for i < len(r.tokens) {
+		if is_word(r, i, "a", "an", "the", "my", "our", ":") {
+			i += 1
+			continue
+		}
+		if !names_it {
+			break
+		}
+		t := r.tokens[i]
+		if is_word(r, i, "it", "this", "that", "these", "those", "selected", "current", "new") || t.kind == .Number && t.spoken && t.num == 1 {
+			i += 1
+			continue
+		}
+		skipped := false
+		for ref in r.refs {
+			if !once && ref.token == i && i + ref.count < len(r.tokens) {
+				i += ref.count
+				skipped, once = true, true
+				break
+			}
+		}
+		if skipped {
+			continue
+		}
+		if is_word(r, i, "part", "piece", "thing", "shape", "body", "object", "item", "component", "selection", "block", "solid", "model") {
+			noun = i
+			i += 1
+			continue
+		}
+		break
+	}
+	if join_name(r, i) == "" && noun >= 0 {
+		return noun
+	}
+	return i
+}
+
+@(private)
 extra_of :: proc(g: ^Segment, name: string) -> (core.Value, bool) {
 	for i := len(g.extra) - 1; i >= 0; i -= 1 {
 		if g.extra[i].name == name {
@@ -136,6 +178,18 @@ extra_of :: proc(g: ^Segment, name: string) -> (core.Value, bool) {
 		}
 	}
 	return nil, false
+}
+
+@(private)
+drilled_body :: proc(r: ^Reader, node: core.Node_Id) -> core.Node_Id {
+	if says(r, "hole", "holes", "cut", "bore") || !one_of(r.g.class, []string{"round_edges", "hollow", "set_material", "rename"}) {
+		return node
+	}
+	parent := r.d.nodes[node].parent
+	if parent == core.NONE_NODE || r.d.nodes[parent].kind != .Subtract || r.d.nodes[parent].first_child == node {
+		return node
+	}
+	return r.d.nodes[parent].first_child
 }
 
 find_target :: proc(r: ^Reader, f: ^Fill, accept: tools.Kinds, skip := -1, name := "target") -> (node: core.Node_Id, text: string, ok: bool) {
@@ -169,6 +223,9 @@ find_target :: proc(r: ^Reader, f: ^Fill, accept: tools.Kinds, skip := -1, name 
 	}
 	current := tools.current_nodes(r.s, accept)
 	if len(current) == 1 && (has_pronoun(r) || unknown_noun(r) == "") {
+		if body := drilled_body(r, current[0]); body != current[0] {
+			return body, node_ref(r.d, body), true
+		}
 		return current[0], "", true
 	}
 	sets := [2]tools.Kinds{accept & {.Part, .Board}, accept}
@@ -222,14 +279,23 @@ put_target :: proc(r: ^Reader, f: ^Fill, c: ^Call, accept: tools.Kinds, names: .
 	return id
 }
 
-fill_segment :: proc(b: ^Brain, s: ^core.Session, g: ^Segment) -> (f: Fill) {
+fill_segment :: proc(b: ^Brain, s: ^core.Session, g: ^Segment) -> Fill {
+	if f, done := fill_each(b, s, g); done {
+		return f
+	}
+	return fill_one(b, s, g)
+}
+
+@(private)
+fill_one :: proc(b: ^Brain, s: ^core.Session, g: ^Segment) -> (f: Fill) {
 	f.calls = make([dynamic]Call, 0, 4, context.temp_allocator)
 	f.options = make([dynamic]Choice, 0, 6, context.temp_allocator)
 	r := read_segment(b, s, g)
 	if strings.has_prefix(g.class, TEMPLATE_PREFIX) {
 		c := add_call(&f, "insert_source")
-		source, board := template_source(&r, g.class)
+		source, board, problem := template_source(&r, g.class)
 		put_arg(c, source, "source")
+		f.ask = problem
 		if board != "" {
 			route := add_call(&f, "route_trace")
 			put_arg(route, board, "board")
@@ -239,10 +305,13 @@ fill_segment :: proc(b: ^Brain, s: ^core.Session, g: ^Segment) -> (f: Fill) {
 	}
 	for &c in f.calls {
 		for x in g.extra {
-			if param_named(c.def, x.name) != nil && (x.name != "target" || len(f.calls) == 1) {
+			if param_named(c.def, x.name) != nil && (x.name != "target" || len(f.calls) == 1 && g.class != "set_field") {
 				put_arg(&c, x.value, x.name)
 			}
 		}
+	}
+	if !strings.has_prefix(g.class, TEMPLATE_PREFIX) {
+		check_numbers(&f, &r)
 	}
 	return
 }
@@ -297,25 +366,18 @@ fill_tool :: proc(f: ^Fill, r: ^Reader, class: string) {
 		fill_material(f, r)
 	case "rename":
 		c := add_call(f, class)
-		name := ""
+		name, name_at := "", len(r.tokens)
 		for t, i in r.tokens {
 			if t.kind == .Word && one_of(t.low, []string{"to", "called", "named", "call", "as", "name"}) {
-				start := i + 1
-				if t.low == "call" || t.low == "name" {
-					if is_word(r, start, "it", "this", "that") {
-						start += 1
-					} else if len(r.refs) > 0 && r.refs[0].token <= start + 1 && r.refs[0].token >= start {
-						start = r.refs[0].token + r.refs[0].count
-					} else {
-						continue
-					}
-				}
-				if is_word(r, start, "a", "an", "the") {
-					start += 1
-				}
+				start := after_subject(r, i + 1, t.low == "call" || t.low == "name")
 				if n := join_name(r, start); n != "" {
-					name = n
+					name, name_at = n, start
 				}
+			}
+		}
+		#reverse for ref, i in r.refs {
+			if ref.token >= name_at || ref.token + ref.count > name_at {
+				ordered_remove(&r.refs, i)
 			}
 		}
 		if name == "" && len(r.refs) > 0 {
@@ -402,18 +464,32 @@ fill_tool :: proc(f: ^Fill, r: ^Reader, class: string) {
 	case "add_via":
 		c := add_call(f, class)
 		put_arg(c, net_or_default(r, f), "net")
-		if r.at_count > 0 {
-			put_arg(c, vector(r.at, 2), "at")
-		} else {
-			put_arg(c, vector({}, 2), "at")
-		}
-		if v, ok := take(r, .Bore); ok {
-			put_arg(c, v, "drill", "hole")
+		drill, has_drill := take(r, .Bore)
+		if has_drill {
+			put_arg(c, drill, "drill", "hole")
 		}
 		if v, ok := take(r, .Diameter); ok {
 			put_arg(c, v, "diameter", "d")
 		} else if v, ok = take_unit(r, {.Length}); ok {
 			put_arg(c, v, "diameter", "d")
+		}
+		if r.at_count > 0 {
+			put_arg(c, vector(r.at, 2), "at")
+			return
+		}
+		spots := via_spots(r, clamp(r.count, 1, 24))
+		if len(spots) == 0 {
+			f.ask = "There is no free space for a via. Give a position, such as at 10, 5."
+			f.missing = "at"
+			return
+		}
+		shared := make([]core.Arg, len(c.args), context.temp_allocator)
+		copy(shared, c.args[:])
+		put_arg(c, vector(spots[0], 2), "at")
+		for p in spots[1:] {
+			more := add_call(f, class)
+			append(&more.args, ..shared)
+			put_arg(more, vector(p, 2), "at")
 		}
 	case "pour_zone":
 		c := add_call(f, class)
@@ -437,11 +513,24 @@ fill_tool :: proc(f: ^Fill, r: ^Reader, class: string) {
 			put_arg(c, m, "material")
 		}
 		put_arg(c, name_after(r, "called", "named"), "name")
+	case "mass_report":
+		noun := measured_noun(r)
+		body := false
+		for ref in r.refs {
+			body ||= ref.node != core.NONE_NODE
+		}
+		if (body || noun != "") && !says(r, "each", "every", "center", "centre", "inertia", "gravity", "all", "everything") {
+			fill_measure(f, r)
+			put_arg(&f.calls[0], "mass", "what")
+			return
+		}
+		add_call(f, class)
 	case "simulate":
 		c := add_call(f, class)
 		if v, ok := take_unit(r, {.Second}); ok {
 			put_arg(c, "tran", "mode")
 			put_arg(c, round_value(v * 1000), "stop")
+			settle(r)
 		} else if says(r, "transient", "time", "startup") {
 			put_arg(c, "tran", "mode")
 		}
@@ -657,6 +746,23 @@ round_radius :: proc(r: ^Reader) -> (f64, bool) {
 	return take(r, .Radius, .Diameter)
 }
 
+@(private)
+strange_shape :: proc(r: ^Reader) -> string {
+	for t, i in r.tokens {
+		if t.low == "called" || t.low == "named" {
+			break
+		}
+		if t.kind != .Word || !(i == 0 || is_word(r, i - 1, "a", "an", "another", "new")) || is_vocabulary(t.low) || is_joiner(t) {
+			continue
+		}
+		if one_of(t.low, ACTION_VERBS[:]) || one_of(t.low, INHERIT_VERBS[:]) || one_of(t.low, SHAPE_TALK[:]) || one_of(t.low, FUNCTION_WORDS[:]) || one_of(t.low, []string{"shape", "thing", "primitive", "part", "body", "solid", "object", "piece", "can", "could", "would", "let", "lets", "start", "have"}) {
+			continue
+		}
+		return t.raw
+	}
+	return ""
+}
+
 fill_shape :: proc(f: ^Fill, r: ^Reader) {
 	c := add_call(f, "add_shape")
 	w := Shape_Word{"box", .Box, false}
@@ -683,8 +789,9 @@ fill_shape :: proc(f: ^Fill, r: ^Reader) {
 		}
 	}
 	if !found {
-		if r.dim_count == 0 && len(r.quantities) == 0 {
-			f.ask = "Which shape should I add?"
+		stranger := strange_shape(r)
+		if r.dim_count == 0 && len(r.quantities) == 0 || stranger != "" {
+			f.ask = stranger != "" ? fmt.tprintf("I do not know the shape %s. Which of these is closest?", stranger) : "Which shape should I add?"
 			f.missing = "kind"
 			for kind in ([]core.Kind{.Box, .Cylinder, .Sphere, .Cone, .Torus}) {
 				word := core.KINDS[kind].word
@@ -693,16 +800,29 @@ fill_shape :: proc(f: ^Fill, r: ^Reader) {
 			return
 		}
 	}
+	if w.kind == .Box && w.flat && r.dim_count == 0 && !says(r, "square", "rectangular", "corners", "corner", "edges") {
+		_, across := peek(r, .Diameter)
+		_, radial := peek(r, .Radius)
+		if across || radial || says(r, "round", "circular") {
+			w = {"disc", .Cylinder, true}
+		}
+	}
 	put_arg(c, core.KINDS[w.kind].word, "kind")
 	size: [3]f64
 	#partial switch w.kind {
 	case .Box, .Wedge, .Ellipsoid:
-		if corner, ok := take(r, .Corner, .Radius); ok && w.kind == .Box {
+		if across, ok := peek(r, .Diameter); ok && w.kind == .Box {
+			f.ask = fmt.tprintf("A %s has no diameter. Say how long, wide and high it is, or ask for a cylinder %s mm across.", w.word, number_text(across))
+			f.missing = "size"
+			return
+		}
+		corner, cornered := take(r, .Corner, .Radius)
+		size = box_size(r, w)
+		if cornered && w.kind == .Box {
 			put_arg(c, corner, "r")
 		} else if w.kind == .Box && says(r, "rounded", "round") {
-			put_arg(c, 2.0, "r")
+			put_arg(c, round_value(min(2, min(size.x, size.y, size.z) / 3)), "r")
 		}
-		size = box_size(r, w)
 		put_arg(c, vector(size), "size")
 	case .Sphere:
 		v := 10.0
@@ -724,13 +844,21 @@ fill_shape :: proc(f: ^Fill, r: ^Reader) {
 			v, h = 4, 40
 		}
 		has_r, has_h := false, false
-		if x, ok := take(r, .Radius); ok {
+		if x, ok := take(r, .Radius, .Radius_A); ok {
 			v, has_r = x, true
-		} else if x, ok = take(r, .Diameter, .Width); ok {
+		} else if x, ok = take(r, .Diameter, .Outer, .Width); ok {
 			v, has_r = x / 2, true
 		}
-		if x, ok := take(r, .Height, .Length, .Deep, .Thick); ok {
+		if x, ok := take(r, .Height, .Length, .Deep); ok {
 			h, has_h = x, true
+		} else if x, ok = take(r, .Thick); ok && w.word != "tube" && w.word != "pipe" {
+			h, has_h = x, true
+		} else if ok {
+			for &q in r.quantities {
+				if q.token == r.last {
+					q.used = false
+				}
+			}
 		}
 		if r.dim_count >= 2 {
 			if !has_r {
@@ -779,24 +907,40 @@ fill_shape :: proc(f: ^Fill, r: ^Reader) {
 		if w.word == "frustum" || w.word == "funnel" {
 			b = 5
 		}
+		has_a, has_b, has_h := false, false, false
 		if x, ok := take(r, .Radius_A, .Radius); ok {
-			a = x
-		} else if x, ok = take(r, .Diameter, .Width); ok {
-			a = x / 2
+			a, has_a = x, true
+		} else if x, ok = take(r, .Diameter, .Outer, .Width); ok {
+			a, has_a = x / 2, true
 		}
 		if x, ok := take(r, .Radius_B, .Radius); ok {
-			b = x
-		} else if x, ok = take(r, .Diameter); ok {
-			b = x / 2
+			b, has_b = x, true
+		} else if x, ok = take(r, .Diameter, .Inner); ok {
+			b, has_b = x / 2, true
 		}
 		if x, ok := take(r, .Height, .Length, .Deep, .Thick); ok {
-			h = x
+			h, has_h = x, true
 		}
 		if r.dim_count >= 2 {
-			a, h = r.dims.x / 2, r.dims[r.dim_count - 1]
+			if !has_a {
+				a, has_a = r.dims.x / 2, true
+			}
+			if r.dim_count == 3 && !has_b {
+				b, has_b = r.dims.y / 2, true
+			}
+			if !has_h {
+				h, has_h = r.dims[r.dim_count - 1], true
+			}
 		}
-		if x, ok := take_plain(r); ok {
-			h = x
+		for x in plain_numbers(r) {
+			switch {
+			case !has_a:
+				a, has_a = x / 2, true
+			case !has_h:
+				h, has_h = x, true
+			case !has_b:
+				b, has_b = x / 2, true
+			}
 		}
 		size = {max(a, b) * 2, max(a, b) * 2, h}
 		put_arg(c, round_value(a), "r1")
@@ -817,6 +961,16 @@ fill_shape :: proc(f: ^Fill, r: ^Reader) {
 			l = x
 		}
 		half := max(l / 2 - v, v * 0.1)
+		if l / 2 > v {
+			for q in r.quantities {
+				if q.used && q.value == l {
+					r.settled[q.token] = true
+				}
+			}
+			if r.dim_count == 2 {
+				r.dim_count = 0
+			}
+		}
 		put_arg(c, vector({-half, 0, 0}), "a")
 		put_arg(c, vector({half, 0, 0}), "b")
 		put_arg(c, round_value(v), "r")
@@ -824,6 +978,19 @@ fill_shape :: proc(f: ^Fill, r: ^Reader) {
 	case .Torus:
 		a, b := 15.0, 3.0
 		has_a, has_b := false, false
+		if outer, ok := peek(r, .Outer); ok {
+			if inner, both := peek(r, .Inner); both && outer > inner {
+				a, b, has_a, has_b = (outer + inner) / 4, (outer - inner) / 4, true, true
+				take(r, .Outer)
+				settle(r)
+				take(r, .Inner)
+				settle(r)
+			} else if tube, thick := take(r, .Thick, .Radius_B); thick && outer > tube {
+				a, b, has_a, has_b = (outer - tube) / 2, tube / 2, true, true
+				take(r, .Outer)
+				settle(r)
+			}
+		}
 		if x, ok := take(r, .Radius_B); ok {
 			b, has_b = x, true
 		} else if x, ok = take(r, .Thick); ok {
@@ -857,6 +1024,22 @@ fill_shape :: proc(f: ^Fill, r: ^Reader) {
 		put_arg(c, round_value(a), "r1")
 		put_arg(c, round_value(b), "r2")
 	}
+	wall, walled := take(r, .Wall)
+	if !walled && (w.word == "tube" || w.word == "pipe") {
+		wall, walled = take(r, .Thick)
+	}
+	settle(r)
+	bore, bored := 0.0, false
+	if w.kind == .Cylinder || w.kind == .Prism {
+		if bore, bored = take(r, .Inner, .Bore); !bored && walled {
+			bore, bored = size.x - 2 * wall, true
+		}
+		if bored && (bore <= 0 || bore >= size.x) {
+			f.ask = fmt.tprintf("A bore of %s mm does not fit inside a diameter of %s mm.", number_text(round_value(bore)), number_text(round_value(size.x)))
+			f.missing = "bore"
+			return
+		}
+	}
 	name := name_after(r, "called", "named", "call")
 	if m, _, _, ok := find_material_phrase(r.tokens); ok {
 		put_arg(c, m, "material", "mat")
@@ -874,9 +1057,10 @@ fill_shape :: proc(f: ^Fill, r: ^Reader) {
 			onto = 0
 			put_arg(c, "model", "parent")
 		} else if b, ok := quick_bounds(r, ref.node, false); ok {
-			gap := 5.0
+			gap, spaced := 5.0, false
 			if x, given := take(r, .Spacing, .Edge); given {
-				gap = x
+				gap, spaced = x, true
+				settle(r)
 			}
 			lo, hi := bounds_of(b)
 			mid := (lo + hi) / 2
@@ -884,7 +1068,7 @@ fill_shape :: proc(f: ^Fill, r: ^Reader) {
 			p.z = lo.z + size.z / 2
 			switch {
 			case is_word(r, before, "under", "below", "beneath", "underneath"):
-				p.z = lo.z - size.z / 2
+				p.z = lo.z - size.z / 2 - (spaced ? gap : 0)
 			case is_word(r, before, "above", "over"):
 				p.z = hi.z + size.z / 2 + gap
 			case is_word(r, before, "in", "inside", "into", "within"):
@@ -907,6 +1091,7 @@ fill_shape :: proc(f: ^Fill, r: ^Reader) {
 		pitch := size.x * 1.5
 		if x, ok := take(r, .Spacing); ok {
 			pitch = x
+			settle(r)
 		}
 		base := r.at_count > 0 ? r.at : [3]f64{}
 		first := make([]core.Arg, len(c.args), context.temp_allocator)
@@ -921,6 +1106,20 @@ fill_shape :: proc(f: ^Fill, r: ^Reader) {
 			}
 			put_arg(more, vector({base.x + pitch * (f64(i) - f64(count - 1) / 2), base.y, base.z}), "at")
 		}
+	}
+	if (bored || walled) && count > 1 {
+		f.ask = "I can only make one hollow shape at a time. Add one, then repeat it."
+		f.missing = "count"
+		return
+	}
+	if bored {
+		h := add_call(f, "cut_hole")
+		put_arg(h, "it", "target")
+		put_arg(h, round_value(bore), "diameter", "d")
+	} else if walled {
+		h := add_call(f, "hollow")
+		put_arg(h, "it", "target")
+		put_arg(h, wall, "thick")
 	}
 	if name != "" && count == 1 {
 		n := add_call(f, "rename")
@@ -1004,6 +1203,31 @@ FACE_AXES := [?]struct {
 	{"right", 1, 2},
 }
 
+@(private)
+is_round :: proc(r: ^Reader, node: core.Node_Id) -> bool {
+	if node == core.NONE_NODE {
+		return false
+	}
+	if r.d.nodes[node].kind == .Cylinder {
+		return true
+	}
+	shapes := tools.nodes_of(r.d, node, tools.BODIES - tools.Kinds{.Part})
+	return len(shapes) == 1 && r.d.nodes[shapes[0]].kind == .Cylinder
+}
+
+@(private)
+four_corners :: proc(r: ^Reader, node: core.Node_Id, diameter: f64) -> bool {
+	if node == core.NONE_NODE || r.at_count > 0 || is_round(r, node) || face_word(r) != "" || says(r, "row", "line", "along", "circle", "ring", "around", "radially", "circular", "polar", "side", "ends", "end", "vertical", "vertically", "together", "adjacent", "evenly") {
+		return false
+	}
+	b, known := quick_bounds(r, node, true)
+	if !known {
+		return false
+	}
+	lo, hi := bounds_of(b)
+	return min(hi.x - lo.x, hi.y - lo.y) >= diameter * 5
+}
+
 fill_hole :: proc(f: ^Fill, r: ^Reader, class: string) {
 	accept := tools.BODIES + tools.Kinds{.Board}
 	node: core.Node_Id
@@ -1054,8 +1278,12 @@ fill_hole :: proc(f: ^Fill, r: ^Reader, class: string) {
 	}
 	depth, has_depth := take(r, .Deep, .Height, .Length)
 	edge, has_edge := take(r, .Edge)
+	settle(r)
 	pitch, has_pitch := take(r, .Spacing)
+	settle(r)
 	sink, has_sink := take(r, .Sink)
+	ring, has_ring := take(r, .Ring)
+	settle(r)
 	if !sized {
 		if v, given := take_plain(r); given {
 			diameter, sized = v, true
@@ -1066,7 +1294,7 @@ fill_hole :: proc(f: ^Fill, r: ^Reader, class: string) {
 			depth, has_depth = v, true
 		}
 	}
-	corners := says(r, "corner", "corners") || (class == "add_mounting_hole" && r.at_count == 0)
+	corners := says(r, "corner", "corners") || (r.count == 4 && !has_pitch && !has_ring && four_corners(r, node, diameter)) || (class == "add_mounting_hole" && r.at_count == 0)
 	is_board := node != core.NONE_NODE && r.d.nodes[node].kind == .Board
 	if (class == "add_mounting_hole" || is_board) && (corners || class == "add_mounting_hole") {
 		c := add_call(f, "add_mounting_hole")
@@ -1111,7 +1339,7 @@ fill_hole :: proc(f: ^Fill, r: ^Reader, class: string) {
 		directed |= says(r, w)
 	}
 	if count > 1 || corners || has_edge || (directed && face == "") {
-		b, known := quick_bounds(r, node, true)
+		b, known := quick_bounds(r, node, r.d.nodes[node].kind in tools.Kinds{.Part, .Subtract, .Group})
 		if known {
 			lo, hi := bounds_of(b)
 			axes := FACE_AXES[0]
@@ -1135,10 +1363,13 @@ fill_hole :: proc(f: ^Fill, r: ^Reader, class: string) {
 				if count > 4 {
 					resize(&offsets, 4)
 				}
-			case count > 1 && says(r, "circle", "ring", "around", "radially", "circular", "polar"):
+			case count > 1 && (has_ring || says(r, "circle", "ring", "around", "radially", "circular", "polar") || count > 2 && !has_pitch && !says(r, "row", "line", "along", "side") && is_round(r, node)):
 				radius := min(half.x, half.y) * 0.7
-				if v, given := take_plain(r); given {
+				if has_ring {
+					radius = ring / 2
+				} else if v, given := take_plain(r); given {
 					radius = v / 2
+					settle(r)
 				} else if has_edge {
 					radius = min(reach.x, reach.y)
 				}
@@ -1224,9 +1455,13 @@ fill_pattern :: proc(f: ^Fill, r: ^Reader) {
 		return
 	}
 	count := r.count
-	if count == 0 {
-		if v, ok := take_unit(r, {.None}); ok && v == math.floor(v) && v >= 1 {
-			count = int(v)
+	if count == 0 && r.dim_count < 2 {
+		for &q in r.quantities {
+			if !q.used && q.unit == .None && q.label == .None && q.value == math.floor(q.value) && q.value >= 1 {
+				count = int(q.value)
+				q.used = true
+				break
+			}
 		}
 	}
 	if says(r, "around", "circle", "circular", "radial", "radially", "ring", "polar", "round", "bolt") {
@@ -1238,6 +1473,7 @@ fill_pattern :: proc(f: ^Fill, r: ^Reader) {
 			put_arg(c, v / 2, "r")
 		} else if v, ok = take_unit(r, {.Length}); ok {
 			put_arg(c, v / (says(r, "circle") ? 2 : 1), "r")
+			settle(r)
 		}
 		if v, ok := take(r, .Angle); ok {
 			put_arg(c, v, "angle")
@@ -1299,6 +1535,60 @@ pair_up :: proc(r: ^Reader, shapes: []core.Node_Id) {
 	}
 }
 
+@(private)
+beside :: proc(r: ^Reader, a, b: core.Node_Id) -> bool {
+	return r.d.nodes[a].parent == r.d.nodes[b].parent && (r.d.nodes[a].kind == .Part) == (r.d.nodes[b].kind == .Part)
+}
+
+@(private)
+side_by_side :: proc(r: ^Reader, known: core.Node_Id) -> []core.Node_Id {
+	out := make([dynamic]core.Node_Id, 0, 8, context.temp_allocator)
+	parent := known == core.NONE_NODE ? core.ROOT : r.d.nodes[known].parent
+	parts := 0
+	for n := r.d.nodes[parent].first_child; n != core.NONE_NODE; n = r.d.nodes[n].next {
+		if r.d.nodes[n].kind in tools.BODIES && (known == core.NONE_NODE || beside(r, known, n)) {
+			append(&out, n)
+			parts += int(r.d.nodes[n].kind == .Part)
+		}
+	}
+	if known == core.NONE_NODE && len(out) == 1 {
+		if inner := tools.geometry_children(r.d, out[0]); len(inner) > 1 {
+			return inner
+		}
+	}
+	if known == core.NONE_NODE && parts > 1 && len(out) > parts {
+		#reverse for n, i in out {
+			if r.d.nodes[n].kind != .Part {
+				ordered_remove(&out, i)
+			}
+		}
+	}
+	return out[:]
+}
+
+@(private)
+pointing_word :: proc(r: ^Reader) -> int {
+	for t, i in r.tokens {
+		if t.kind != .Word {
+			continue
+		}
+		named := false
+		for ref in r.refs {
+			named ||= ref.token > i && ref.token <= i + 2 || i >= ref.token && i < ref.token + ref.count
+		}
+		if named {
+			continue
+		}
+		if t.low == "it" || t.low == "this" || t.low == "that" || t.low == "selection" || t.low == "selected" {
+			return i
+		}
+		if is_word(r, i - 1, "the") && one_of(t.low, []string{"body", "part", "shape", "object", "solid", "piece", "thing"}) {
+			return i
+		}
+	}
+	return -1
+}
+
 fill_boolean :: proc(f: ^Fill, r: ^Reader) {
 	c := add_call(f, "boolean")
 	op := "union"
@@ -1319,65 +1609,100 @@ fill_boolean :: proc(f: ^Fill, r: ^Reader) {
 		put_arg(c, v, "k")
 	}
 	shapes := make([dynamic]core.Node_Id, 0, 8, context.temp_allocator)
+	spots := make([dynamic]int, 0, 8, context.temp_allocator)
 	for ref in r.refs {
 		if ref.node != core.NONE_NODE && r.d.nodes[ref.node].kind in tools.BODIES {
 			append(&shapes, ref.node)
+			append(&spots, ref.token)
 		}
 	}
 	if len(shapes) == 2 && len(r.refs) == 2 {
 		pair_up(r, shapes[:])
 	}
+	plural, wanted := plural_words(r)
+	group := group_nodes(r, tools.BODIES)
+	if len(shapes) == 1 && !plural && len(group) == 1 && group[0] != shapes[0] {
+		if spot := pointing_word(r); spot >= 0 {
+			at := spot < spots[0] ? 0 : 1
+			inject_at(&shapes, at, group[0])
+			inject_at(&spots, at, spot)
+		} else if beside(r, shapes[0], group[0]) {
+			at := op == "subtract" && !says(r, "from") ? 0 : 1
+			inject_at(&shapes, at, group[0])
+			clear(&spots)
+		}
+	}
 	if len(shapes) >= 2 {
-		if op == "subtract" {
-			between := -1
-			for i in r.refs[0].token ..< r.refs[1].token {
-				if is_word(r, i, "from", "of", "in", "into", "away", "through") {
-					between = i
-				}
+		if op == "subtract" && len(spots) >= 2 {
+			swap := is_word(r, spots[0] - 1, "use", "using", "with") || is_word(r, spots[0] - 2, "use", "using", "with")
+			for i in spots[0] ..< spots[1] {
+				swap ||= is_word(r, i, "from", "of", "in", "into", "away", "through")
 			}
-			if between >= 0 {
+			if swap {
 				shapes[0], shapes[1] = shapes[1], shapes[0]
+			}
+		} else if op == "union" && len(shapes) == 2 && len(spots) == 2 {
+			for i in spots[0] ..< spots[1] {
+				if is_word(r, i, "into", "onto", "to") {
+					shapes[0], shapes[1] = shapes[1], shapes[0]
+					break
+				}
 			}
 		}
 	} else {
-		all := make([dynamic]core.Node_Id, 0, 8, context.temp_allocator)
-		parts := 0
-		for n := r.d.nodes[core.ROOT].first_child; n != core.NONE_NODE; n = r.d.nodes[n].next {
-			if r.d.nodes[n].kind in tools.BODIES {
-				append(&all, n)
-				parts += int(r.d.nodes[n].kind == .Part)
-			}
-		}
-		if parts > 1 && len(all) > parts {
-			#reverse for n, i in all {
-				if r.d.nodes[n].kind != .Part {
-					ordered_remove(&all, i)
-				}
-			}
-		}
-		if len(all) == 1 {
-			inner := tools.geometry_children(r.d, all[0])
-			if len(inner) > 1 {
-				clear(&all)
-				append(&all, ..inner)
-			}
-		}
-		if len(shapes) == 1 {
+		all := side_by_side(r, len(shapes) == 1 ? shapes[0] : core.NONE_NODE)
+		switch {
+		case len(shapes) == 0 && len(group) > 1 && (wanted == 0 || wanted == len(group)):
+			append(&shapes, ..group)
+		case len(shapes) == 0 && op != "subtract" && says(r, "all", "everything", "every", "whole") && wanted == 0 && len(all) > 1:
+			append(&shapes, ..all)
+		case len(shapes) == 0 && len(all) == max(wanted, 2):
+			append(&shapes, ..all)
+		case len(shapes) == 1 && !plural && len(all) == 2:
 			for n in all {
-				if n != shapes[0] && (len(all) == 2 || op == "union") {
+				if n != shapes[0] {
 					append(&shapes, n)
 				}
 			}
-			if op == "subtract" && len(shapes) == 2 && !says(r, "from") {
+			if len(shapes) == 2 && op == "subtract" && !says(r, "from") {
 				shapes[0], shapes[1] = shapes[1], shapes[0]
 			}
-		} else if len(all) == 2 || (op == "union" && len(all) > 1) {
-			append(&shapes, ..all[:])
 		}
 	}
 	if len(shapes) < 2 {
-		f.ask = "Name the two shapes to combine."
-		f.missing = "a"
+		known := len(shapes) == 1 ? shapes[0] : len(group) == 1 ? group[0] : core.NONE_NODE
+		cutter := op == "subtract" && len(shapes) == 1 && !says(r, "from")
+		role := cutter ? "a" : "b"
+		if v, given := extra_of(r.g, role); given && known != core.NONE_NODE {
+			put_arg(c, node_ref(r.d, known), cutter ? "b" : "a")
+			put_arg(c, v, role)
+			return
+		}
+		f.ask = "Say which shapes to combine. Name them, or select them first."
+		f.missing = role
+		if known == core.NONE_NODE {
+			return
+		}
+		name := tools.display_name(r.d, known)
+		switch {
+		case cutter:
+			f.ask = fmt.tprintf("What should %s cut?", name)
+		case op == "subtract":
+			f.ask = fmt.tprintf("What should be cut out of %s?", name)
+		case len(shapes) == 0:
+			f.ask = fmt.tprintf("Only %s is selected. What should it combine with?", name)
+		case:
+			f.ask = fmt.tprintf("What should %s combine with?", name)
+		}
+		for n in side_by_side(r, known) {
+			if n != known && len(f.options) < 6 {
+				label := tools.display_name(r.d, n)
+				if tools.name_of(r.d, n) == "" {
+					label = fmt.tprintf("%s #%d", label, u32(n))
+				}
+				append(&f.options, Choice{kind = .Argument, label = label, arg = {role, node_ref(r.d, n)}})
+			}
+		}
 		return
 	}
 	put_arg(c, node_ref(r.d, shapes[0]), "a")
@@ -1442,6 +1767,16 @@ fill_param :: proc(f: ^Fill, r: ^Reader) {
 			return
 		}
 	}
+	if name == "" && (says(r, "new", "add", "create", "define") || len(r.tokens) > 0 && one_of(r.tokens[0].low, PARAM_NOUNS[:])) {
+		fill_new_param(f, r)
+		return
+	}
+	if name != "" && len(r.refs) > 0 && !says(r, "param", "parameter", "variable", "slider") {
+		if _, sized := label_of(strings.to_lower(name, context.temp_allocator)); sized {
+			fill_field(f, r)
+			return
+		}
+	}
 	c := add_call(f, "set_param")
 	if name == "" {
 		name = identifier_token(r)
@@ -1473,29 +1808,94 @@ fill_param :: proc(f: ^Fill, r: ^Reader) {
 	put_arg(c, round_value(change.value), "value")
 }
 
+PARAM_ENDERS := [?]string{"set", "equal", "equals", "value", "valued", "default", "defaults", "defaulting", "starting", "start", "initially", "being", "should", "be", "range", "ranging", "min", "max", "minimum", "maximum", "step", "please"}
+PARAM_NOUNS := [?]string{"parameter", "param", "variable", "slider", "knob", "constant", "dimension"}
+
+@(private)
+param_name :: proc(r: ^Reader) -> string {
+	if name := identifier_token(r); name != "" {
+		return name
+	}
+	starts := [2][]string{{"called", "named"}, {"parameter", "param", "variable", "slider", "knob", "for"}}
+	for words in starts {
+		for t, i in r.tokens {
+			if t.kind != .Word || !one_of(t.low, words) {
+				continue
+			}
+			k := i + 1
+			for is_word(r, k, "a", "an", "the", "called", "named", "parameter", "param", "variable", "slider", "for", "it", "this", "new") || k < len(r.tokens) && r.tokens[k].low == ":" {
+				k += 1
+			}
+			if name := words_until(r, k); name != "" {
+				return name
+			}
+		}
+	}
+	for t, i in r.tokens {
+		if t.kind != .Word || !one_of(t.low, PARAM_NOUNS[:]) {
+			continue
+		}
+		k := i
+		for k > 0 && r.tokens[k - 1].kind == .Word && !is_word(r, k - 1, "a", "an", "the", "new", "add", "make", "create", "another", "my", "want", "need", "with", "define", "me", "give") {
+			k -= 1
+		}
+		if k < i {
+			b := strings.builder_make(context.temp_allocator)
+			for x in r.tokens[k:i] {
+				if strings.builder_len(b) > 0 {
+					strings.write_byte(&b, '_')
+				}
+				strings.write_string(&b, x.raw)
+			}
+			return strings.to_string(b)
+		}
+	}
+	for t, i in r.tokens {
+		if t.kind == .Word && (is_word(r, i - 1, "the", "a") || i + 1 < len(r.tokens) && r.tokens[i + 1].low == "=") && !one_of(t.low, PARAM_NOUNS[:]) && t.low != "new" {
+			return t.raw
+		}
+	}
+	return ""
+}
+
+@(private)
+words_until :: proc(r: ^Reader, start: int) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	for i in start ..< min(len(r.tokens), start + 4) {
+		t := r.tokens[i]
+		if t.kind == .Punct || t.kind == .Word && (one_of(t.low, NAME_ENDERS[:]) || one_of(t.low, PARAM_ENDERS[:]) && i > start) {
+			break
+		}
+		if t.kind == .Number {
+			if i == start || !number_in_name(r, i) {
+				break
+			}
+			for later in i + 1 ..< len(r.tokens) {
+				if r.tokens[later].kind == .Number {
+					strings.write_string(&b, "_")
+					strings.write_string(&b, number_text(t.num))
+					r.settled[i] = true
+					for &q in r.quantities {
+						if q.token == i {
+							q.used = true
+						}
+					}
+					break
+				}
+			}
+			break
+		}
+		if i > start {
+			strings.write_byte(&b, '_')
+		}
+		strings.write_string(&b, t.raw)
+	}
+	return strings.to_string(b)
+}
+
 fill_new_param :: proc(f: ^Fill, r: ^Reader) {
 	c := add_call(f, "add_param")
-	name := identifier_token(r)
-	if name == "" {
-		name = name_after(r, "called", "named", "parameter", "param", "variable", "slider", "for")
-	}
-	if len(name) > 2 && r.quantities != nil {
-		for q in r.quantities {
-			tail := fmt.tprintf("_%s", r.tokens[q.token].raw)
-			if strings.has_suffix(name, tail) {
-				name = name[:len(name) - len(tail)]
-				break
-			}
-		}
-	}
-	if name == "" {
-		for t, i in r.tokens {
-			if t.kind == .Word && (is_word(r, i - 1, "the", "a") || r.tokens[min(i + 1, len(r.tokens) - 1)].low == "=") && !is_word(r, i, "parameter", "param", "variable", "slider", "new") {
-				name = t.raw
-				break
-			}
-		}
-	}
+	name := param_name(r)
 	low, has_low := take(r, .Low)
 	high, has_high := take(r, .High)
 	step, has_step := take(r, .Step)
@@ -1626,11 +2026,12 @@ fill_field :: proc(f: ^Fill, r: ^Reader) {
 		}
 		if leaf != core.NONE_NODE {
 			if field, has_size := core.field_of(r.d.nodes[leaf].kind, .Size); has_size {
-				emit_field(f, r, leaf, "size", vector(r.dims, field.type == .Vec2 ? 2 : r.dim_count == 3 ? 3 : 2))
+				size := r.dims
 				if field.type == .Vec3 && r.dim_count == 2 {
 					now, _ := tools.prop_vec(r.d, leaf, .Size)
-					put_arg(&f.calls[len(f.calls) - 1], vector({r.dims.x, r.dims.y, now.z}), "value")
+					size.z = now.z
 				}
+				emit_vec(f, r, leaf, .Size, size, {true, true, r.dim_count == 3})
 				return
 			}
 		}
@@ -1655,7 +2056,7 @@ fill_field :: proc(f: ^Fill, r: ^Reader) {
 		if boxy {
 			sizes, _ = tools.prop_vec(r.d, leaf, .Size)
 		}
-		touched := false
+		touched: [3]bool
 		for &q in r.quantities {
 			slot, found := find_slot(r, node, q.label)
 			if !found {
@@ -1664,13 +2065,13 @@ fill_field :: proc(f: ^Fill, r: ^Reader) {
 			q.used = true
 			if boxy && slot.index >= 0 {
 				sizes[slot.index] = q.value
-				touched = true
+				touched[slot.index] = true
 				continue
 			}
 			emit_slot(f, r, slot, {kind = .Set, value = q.value, label = q.label})
 		}
-		if touched {
-			emit_field(f, r, leaf, "size", vector(sizes))
+		if touched != {} {
+			emit_vec(f, r, leaf, .Size, sizes, touched)
 		}
 		if len(f.calls) > before {
 			return
@@ -2014,7 +2415,14 @@ fill_material :: proc(f: ^Fill, r: ^Reader) {
 	if !ok && coloured {
 		c := add_call(f, "set_color")
 		if c.def != nil {
-			put_target(r, f, c, accept, "target")
+			node := put_target(r, f, c, accept, "target")
+			if node != core.NONE_NODE && r.d.nodes[node].kind == .Board {
+				clear(&f.calls)
+				mask := add_call(f, "set_material")
+				put_arg(mask, node_ref(r.d, node), "target")
+				put_arg(mask, colour.word, "material")
+				return
+			}
 			rgb := colour.rgb
 			put_arg(c, vector(rgb), "color")
 			return

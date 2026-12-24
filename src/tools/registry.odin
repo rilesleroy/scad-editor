@@ -227,8 +227,8 @@ registry_build :: proc() {
 	add_tool(&l, "set_material", "Make a part or shape from a material, or set the solder mask of a board.", "material finish plastic metal aluminium steel wood pla made of", run_set_material, true,
 		target("part, shape or board"),
 		material_param(true))
-	add_tool(&l, "set_color", "Change the colour of a part without changing its material.", "colour paint tint red blue black white", run_set_color, true,
-		target("part or material"),
+	add_tool(&l, "set_color", "Change the colour of a part or shape without changing its material.", "colour paint tint red blue black white", run_set_color, true,
+		target("part, shape or material"),
 		field("color", .Part, .Color, true, "colour name, #rrggbb, or linear [r, g, b] from 0 to 1"))
 	add_tool(&l, "rename", "Rename an item and update everything that refers to it.", "name call label title", run_rename, true,
 		target("item to rename"),

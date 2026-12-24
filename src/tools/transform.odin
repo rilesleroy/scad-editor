@@ -348,13 +348,52 @@ run_set_material :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result
 run_set_color :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
 	c := begin(s, args)
 	d := c.d
-	target := arg_node(&c, "target", {.Part, .Material})
-	put(&c, target, .Color, "color")
+	target := arg_node(&c, "target", BODIES + {.Material})
 	if c.err != "" {
 		return fail(c.err)
 	}
-	choose_only(s, target)
-	return node_result(s, fmt.tprintf("Changed the colour of %s.", display_name(d, target)), target)
+	painted := paint_node(d, target)
+	put(&c, painted, .Color, "color")
+	if c.err != "" {
+		return fail(c.err)
+	}
+	focus := target if kind_of(d, painted) == .Material else painted
+	choose_only(s, focus)
+	return node_result(s, fmt.tprintf("Changed the colour of %s.", display_name(d, focus)), focus)
+}
+
+paint_node :: proc(d: ^core.Document, target: core.Node_Id) -> core.Node_Id {
+	if kind_of(d, target) == .Part || kind_of(d, target) == .Material {
+		return target
+	}
+	parent := d.nodes[target].parent
+	if kind_of(d, parent) == .Part && len(geometry_children(d, parent)) == 1 {
+		return parent
+	}
+	base := ""
+	for up := target; up != core.NONE_NODE && up != core.ROOT && base == ""; up = d.nodes[up].parent {
+		base = prop_word(d, up, .Mat)
+	}
+	own := prop_word(d, target, .Mat)
+	for m in nodes_of(d, core.ROOT, {.Material}) {
+		if own == "" || name_of(d, m) != own {
+			continue
+		}
+		users := 0
+		for n := next_node(d, core.ROOT, core.ROOT); n != core.NONE_NODE; n = next_node(d, n, core.ROOT) {
+			users += int(n != m && node_mentions(d, n, d.nodes[m].name, {.Mat, .Kind, .Mask}))
+		}
+		if users == 1 {
+			return m
+		}
+	}
+	name := unique_name(d, fmt.tprintf("%s_colour", core.KINDS[kind_of(d, target)].word))
+	paint := core.add_node(d, core.ROOT, .Material, name)
+	if base != "" {
+		core.set_prop(d, paint, .Kind, name_expr(d, base))
+	}
+	core.set_prop(d, target, .Mat, core.ident(d, name))
+	return paint
 }
 
 rename_in_expr :: proc(d: ^core.Document, e: core.Expr_Id, from, to: core.Str_Id, quoted: bool) -> (n: int) {

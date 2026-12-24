@@ -76,6 +76,11 @@ prompts_are_split :: proc(t: ^T) {
 		{"make a cylinder, then round the edges, then make it steel", 3},
 		{"cut the sphere and the cylinder out of the box", 1},
 		{"measure the gap between arm and base", 1},
+		{"make a 60 x 40 mm mounting plate with four holes", 2},
+		{"box 30x30x5 with 3 holes and rounded corners called lid", 2},
+		{"make a 50mm disc with a 6mm bore", 1},
+		{"drill 4 holes with a 5mm diameter in the plate", 1},
+		{"fill the box with holes", 1},
 	}
 	for c in cases {
 		got := brain.split_steps(brain.clean_dictation(c.text))

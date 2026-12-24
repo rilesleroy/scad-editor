@@ -11,6 +11,8 @@ import "z:brain"
 import "z:core"
 import "z:tools"
 
+DEV_PATH :: "tests/brain/cases/dev.txt"
+
 SCENE :: `param wall(2.4, min=1, max=10)
 param gap(0.3, min=0.1, max=2)
 param clearance(0.4, min=0.1, max=2)
@@ -62,7 +64,8 @@ Tally :: struct {
 	all_right:                            int,
 	none, none_kept:                      int,
 	design, design_kept:                  int,
-	split_wrong, escalated, ran, refused: int,
+	split_wrong, escalated:               int,
+	called, succeeded, refused, asked:    int,
 	times:                                [dynamic]f64,
 }
 
@@ -299,7 +302,7 @@ show_steps :: proc(b: ^brain.Brain) {
 }
 
 main :: proc() {
-	path := "tests/brain/cases/held_out.txt"
+	path := DEV_PATH
 	verbose := false
 	for a in os.args[1:] {
 		if a == "-v" {
@@ -442,15 +445,16 @@ main :: proc() {
 			bad |= !full
 			t.all_right += int(full)
 			if len(run) > 0 {
-				t.ran += 1
+				t.called += 1
+				failed := false
 				for st in run {
-					if !st.result.ok {
-						t.refused += 1
-						bad = true
-						break
-					}
+					failed |= !st.result.ok
 				}
+				t.refused += int(failed)
+				t.succeeded += int(!failed)
+				bad |= failed
 			} else {
+				t.asked += 1
 				bad = true
 			}
 		}
@@ -470,12 +474,18 @@ main :: proc() {
 	}
 	mean := math.sum(t.times[:]) / f64(max(len(t.times), 1))
 	fmt.printfln("%s: %d prompts, %d steps", path, t.prompts, t.steps)
+	if strings.has_suffix(path, "dev.txt") {
+		fmt.println("This is development data. It includes the former held-out set, whose failures have been read and fixed, so these scores do not estimate accuracy on new prompts.")
+	}
 	fmt.printfln("tool accuracy, all steps          %5.1f%%  %d/%d", share(t.tool_right, t.steps), t.tool_right, t.steps)
 	fmt.printfln("tool accuracy, direct commands    %5.1f%%  %d/%d", share(t.direct_right, t.direct), t.direct_right, t.direct)
 	fmt.printfln("confident but wrong tool          %5.1f%%  %d/%d", share(t.sure_wrong, t.direct), t.sure_wrong, t.direct)
 	fmt.printfln("parameter accuracy, per value     %5.1f%%  %d/%d", share(t.key_right, t.keys), t.key_right, t.keys)
 	fmt.printfln("tool and every parameter right    %5.1f%%  %d/%d", share(t.all_right, t.direct), t.all_right, t.direct)
-	fmt.printfln("direct steps that ran             %5.1f%%  %d/%d, refused by the tool %d", share(t.ran, t.direct), t.ran, t.direct, t.refused)
+	fmt.printfln("direct steps that called a tool   %5.1f%%  %d/%d", share(t.called, t.direct), t.called, t.direct)
+	fmt.printfln("direct steps that succeeded       %5.1f%%  %d/%d", share(t.succeeded, t.direct), t.succeeded, t.direct)
+	fmt.printfln("direct steps the tool refused     %5.1f%%  %d/%d", share(t.refused, t.direct), t.refused, t.direct)
+	fmt.printfln("direct steps that called nothing  %5.1f%%  %d/%d", share(t.asked, t.direct), t.asked, t.direct)
 	fmt.printfln("out of scope declined or unsure   %5.1f%%  %d/%d", share(t.none_kept, t.none), t.none_kept, t.none)
 	fmt.printfln("open design escalated or unsure   %5.1f%%  %d/%d", share(t.design_kept, t.design), t.design_kept, t.design)
 	fmt.printfln("prompts escalated                 %5.1f%%  %d/%d", share(t.escalated, t.prompts), t.escalated, t.prompts)

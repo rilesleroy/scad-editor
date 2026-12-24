@@ -703,6 +703,82 @@ part_to_group :: proc(d: ^core.Document, part, parent: core.Node_Id, before := c
 	return part
 }
 
+merge_references :: proc(d: ^core.Document, a: core.Node_Id, others: []core.Node_Id, kind: core.Kind) -> (note: string, problem: string) {
+	keep := name_of(d, a)
+	is_merged :: proc(d: ^core.Document, others: []core.Node_Id, name: string) -> bool {
+		for b in others {
+			if name != "" && name_of(d, b) == name {
+				return true
+			}
+		}
+		return false
+	}
+	changed := make([dynamic]string, 0, 4, context.temp_allocator)
+	holder := core.NONE_NODE
+	joints := nodes_of(d, core.ROOT, {.Joint})
+	for j in joints {
+		first, second := prop_word(d, j, .A), prop_word(d, j, .B)
+		first_gone, second_gone := is_merged(d, others, first), is_merged(d, others, second)
+		label := display_name(d, j)
+		if (first_gone || first == keep) && (second_gone || second == keep) {
+			return "", fmt.tprintf("%s and %s are connected by the joint %s, so they move separately. Delete that joint first to combine them.", capital(first), second, label)
+		}
+		if kind == .Subtract && (first_gone || second_gone) {
+			return "", fmt.tprintf("Cutting uses up %s, but the joint %s needs it. Delete that joint first, or cut with a copy.", first_gone ? first : second, label)
+		}
+		if second_gone || second == keep {
+			if holder != core.NONE_NODE {
+				return "", fmt.tprintf("The combined part would hang from two joints, %s and %s. Delete one of them first.", display_name(d, holder), label)
+			}
+			holder = j
+		}
+		if first_gone || second_gone {
+			append(&changed, label)
+		}
+	}
+	checks := nodes_of(d, core.ROOT, {.Check})
+	to := d.nodes[a].name
+	for n in checks {
+		for b in others {
+			if d.nodes[b].name == core.NONE_STR || !node_mentions(d, n, d.nodes[b].name, {.Cond}) {
+				continue
+			}
+			label := display_name(d, n)
+			if kind == .Subtract {
+				return "", fmt.tprintf("Cutting uses up %s, but %s measures it. Delete that check first, or cut with a copy.", name_of(d, b), label)
+			}
+			if to != core.NONE_STR && node_mentions(d, n, to, {.Cond}) {
+				return "", fmt.tprintf("%s compares %s with %s, which would become one part. Delete that check first.", capital(label), name_of(d, b), keep)
+			}
+			rename_in_expr(d, core.get_prop(d, n, .Cond), d.nodes[b].name, to, false)
+			append(&changed, label)
+		}
+	}
+	for j in joints {
+		for b in others {
+			for key in ([]core.Key{.A, .B}) {
+				if prop_word(d, j, key) == name_of(d, b) {
+					core.set_prop(d, j, key, name_expr(d, keep))
+				}
+			}
+		}
+	}
+	up := keep
+	for _ in 0 ..< len(joints) {
+		_, up = joint_parent_of(d, up)
+		if up == "" {
+			break
+		}
+		if up == keep {
+			return "", fmt.tprintf("A chain of joints leads from %s back to the parts it would absorb, so combining them would close a loop. Delete one of those joints first.", keep)
+		}
+	}
+	if len(changed) == 0 {
+		return "", ""
+	}
+	return fmt.tprintf(" %s now %s %s.", capital(list_text(changed[:])), len(changed) == 1 ? "refers to" : "refer to", keep), ""
+}
+
 run_boolean :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
 	c := begin(s, args)
 	d := c.d
@@ -742,9 +818,15 @@ run_boolean :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
 		}
 	}
 	outer: core.Node_Id
+	moved := ""
 	if whole {
 		if len(geometry_children(d, a)) == 0 {
 			return failf("%s is empty.", label)
+		}
+		problem: string
+		moved, problem = merge_references(d, a, others[:], kind)
+		if problem != "" {
+			return fail(problem)
 		}
 		if !plain_frame(d, a) {
 			inner := core.add_node(d, core.ROOT, .Part, "")
@@ -796,7 +878,7 @@ run_boolean :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
 	case:
 		message = fmt.tprintf("Kept only where %s and %s overlap.", label, list_text(labels))
 	}
-	return node_result(s, message, focus)
+	return node_result(s, strings.concatenate({message, moved}, context.temp_allocator), focus)
 }
 
 run_round_edges :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {

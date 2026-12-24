@@ -1,6 +1,7 @@
 package brain
 
 import "core:fmt"
+import "core:math"
 import "core:strings"
 import "z:core"
 import "z:tools"
@@ -84,7 +85,7 @@ fill_joint :: proc(f: ^Fill, r: ^Reader) {
 	if len(parts) >= 2 {
 		first, second := parts[0], parts[1]
 		b, a = part_ref(r, first), part_ref(r, second)
-		if is_word(r, r.refs[first].token - 1, "from", "between") || is_word(r, r.refs[first].token - 2, "from", "between") {
+		if is_word(r, r.refs[first].token - 1, "from", "between", "joint") || is_word(r, r.refs[first].token - 1, "the") && is_word(r, r.refs[first].token - 2, "joint") || is_word(r, r.refs[first].token - 2, "from", "between") {
 			a, b = b, a
 		} else {
 			for i in r.refs[first].token ..< r.refs[second].token {
@@ -95,6 +96,13 @@ fill_joint :: proc(f: ^Fill, r: ^Reader) {
 		}
 	} else if len(parts) == 1 {
 		b = part_ref(r, parts[0])
+		current := tools.current_nodes(r.s, {.Part, .Board})
+		if spot := pointing_word(r); spot >= 0 && len(current) == 1 && node_ref(r.d, current[0]) != b {
+			a = node_ref(r.d, current[0])
+			if spot < r.refs[parts[0]].token {
+				a, b = b, a
+			}
+		}
 	}
 	put_arg(c, a, "a")
 	put_arg(c, b, "b")
@@ -231,6 +239,7 @@ fill_pose :: proc(f: ^Fill, r: ^Reader) {
 		v := q.value
 		if is_word(r, q.token - 1, "by") || is_word(r, q.token + 1, "more", "further") || is_word(r, q.token + 2, "more", "further") {
 			v += now
+			r.settled[q.token] = true
 		}
 		put_arg(c, round_value(v), "value")
 		return
@@ -499,6 +508,21 @@ fill_component :: proc(f: ^Fill, r: ^Reader) {
 }
 
 @(private)
+pin_is_free :: proc(r: ^Reader, board: core.Node_Id, comp, pin: string, avoid: []string) -> bool {
+	for x in avoid {
+		if strings.equal_fold(x, strings.concatenate({comp, ".", pin}, context.temp_allocator)) {
+			return false
+		}
+	}
+	for n in tools.nodes_of(r.d, board, {.Net}) {
+		if tools.net_has(r.d, n, comp, pin) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
 open_pin :: proc(r: ^Reader, comp: core.Node_Id, avoid: []string) -> string {
 	board := tools.enclosing(r.d, comp, {.Board})
 	b := tools.board_out(r.s, board)
@@ -507,6 +531,13 @@ open_pin :: proc(r: ^Reader, comp: core.Node_Id, avoid: []string) -> string {
 	}
 	name := tools.name_of(r.d, comp)
 	names := tools.pin_names(b, name)
+	if tools.prop_word(r.d, comp, .Type) == "led" || tools.prop_word(r.d, comp, .Type) == "d" {
+		want := says(r, "gnd", "ground") ? "cathode" : "anode"
+		pin := known_pin(r, comp, want)
+		if pin != want && pin_is_free(r, board, name, pin, avoid) {
+			return pin
+		}
+	}
 	outer: for p in names {
 		for x in avoid {
 			if strings.equal_fold(x, strings.concatenate({name, ".", p}, context.temp_allocator)) {
@@ -579,7 +610,22 @@ read_pins :: proc(r: ^Reader) -> []string {
 		}
 		comp := t.low
 		if !is_refdes(comp) {
-			continue
+			meant := core.NONE_NODE
+			for ref in r.refs {
+				if ref.token == i && ref.node != core.NONE_NODE && r.d.nodes[ref.node].kind == .Comp {
+					meant = ref.node
+				}
+			}
+			if t.low == "it" && meant == core.NONE_NODE {
+				current := tools.current_nodes(r.s, {.Comp})
+				if len(current) == 1 {
+					meant = current[0]
+				}
+			}
+			if meant == core.NONE_NODE {
+				continue
+			}
+			comp = tools.name_of(r.d, meant)
 		}
 		upper := strings.to_upper(comp, context.temp_allocator)
 		k := i + 1
@@ -686,6 +732,77 @@ net_or_default :: proc(r: ^Reader, f: ^Fill) -> string {
 }
 
 @(private)
+via_spots :: proc(r: ^Reader, count: int) -> [][3]f64 {
+	out := make([dynamic][3]f64, 0, count, context.temp_allocator)
+	boards := tools.nodes_of(r.d, core.ROOT, {.Board})
+	if len(boards) == 0 {
+		append(&out, [3]f64{})
+		return out[:]
+	}
+	b := tools.board_out(r.s, boards[0])
+	if b == nil {
+		append(&out, [3]f64{})
+		return out[:]
+	}
+	for len(out) < count {
+		best, best_score := [3]f64{}, max(f64)
+		reach := [2]int{int(b.size.x / 2 - 1), int(b.size.y / 2 - 1)}
+		for y in -reach.y ..= reach.y {
+			search: for x in -reach.x ..= reach.x {
+				p := [2]f64{f64(x), f64(y)}
+				score := p.x * p.x + p.y * p.y
+				if score >= best_score {
+					continue
+				}
+				for c in b.comps {
+					if p.x > f64(c.court[0].x) - 0.8 && p.x < f64(c.court[1].x) + 0.8 && p.y > f64(c.court[0].y) - 0.8 && p.y < f64(c.court[1].y) + 0.8 {
+						continue search
+					}
+				}
+				for h in b.holes {
+					if math.hypot(p.x - f64(h.at.x), p.y - f64(h.at.y)) < f64(h.d) / 2 + 1 {
+						continue search
+					}
+				}
+				for v in b.vias {
+					if math.hypot(p.x - f64(v.at.x), p.y - f64(v.at.y)) < 1.5 {
+						continue search
+					}
+				}
+				for v in out {
+					if math.hypot(p.x - v.x, p.y - v.y) < 1.5 {
+						continue search
+					}
+				}
+				for t in b.traces {
+					for i in 1 ..< len(t.path) {
+						if segment_distance(p, t.path[i - 1], t.path[i]) < f64(t.width) / 2 + 0.7 {
+							continue search
+						}
+					}
+				}
+				best, best_score = {p.x, p.y, 0}, score
+			}
+		}
+		if best_score == max(f64) {
+			return nil
+		}
+		append(&out, best)
+	}
+	return out[:]
+}
+
+@(private)
+segment_distance :: proc(p: [2]f64, from, to: core.Vec2) -> f64 {
+	a, b := [2]f64{f64(from.x), f64(from.y)}, [2]f64{f64(to.x), f64(to.y)}
+	d := b - a
+	size := d.x * d.x + d.y * d.y
+	t := size > 0 ? clamp(((p.x - a.x) * d.x + (p.y - a.y) * d.y) / size, 0, 1) : 0
+	q := a + d * t
+	return math.hypot(p.x - q.x, p.y - q.y)
+}
+
+@(private)
 width_of :: proc(r: ^Reader) -> (f64, bool) {
 	for &q in r.quantities {
 		if q.used || !is_length(q.unit) || (q.unit == .None && q.label != .Width && q.label != .Thick) {
@@ -693,6 +810,7 @@ width_of :: proc(r: ^Reader) -> (f64, bool) {
 		}
 		q.used = true
 		if q.unit == .Mil && q.value > 2 {
+			r.settled[q.token] = true
 			return round_value(q.value * 0.0254), true
 		}
 		return q.value, true
@@ -704,6 +822,20 @@ fill_connect :: proc(f: ^Fill, r: ^Reader) {
 	c := add_call(f, "connect_pins")
 	pins := read_pins(r)
 	net := net_word(r)
+	if plural, wanted := plural_words(r); plural && len(pins) == 0 {
+		group := group_nodes(r, {.Comp})
+		if len(group) >= 2 && (wanted == 0 || wanted == len(group)) && (len(group) == 2 || net != "") {
+			joined := make([dynamic]string, 0, len(group), context.temp_allocator)
+			for id in group {
+				append(&joined, strings.concatenate({tools.name_of(r.d, id), ".", open_pin(r, id, joined[:])}, context.temp_allocator))
+			}
+			pins = joined[:]
+		} else if len(group) > 2 {
+			f.ask = "Those parts can be connected in more than one way. Say which pins, such as R1 pin 2 to D1 pin 1."
+			f.missing = "pins"
+			return
+		}
+	}
 	if len(pins) == 0 {
 		f.ask = "Which pins? Say something like U1 pin 3 to R1 pin 1."
 		f.missing = "pins"
@@ -768,6 +900,7 @@ fill_supply :: proc(f: ^Fill, r: ^Reader) {
 	}
 	if v, ok := take_unit(r, {.Percent}); ok {
 		put_arg(c, v / 100, "duty")
+		settle(r)
 	}
 	positive := ""
 	for t, i in r.tokens {
@@ -802,6 +935,46 @@ fill_supply :: proc(f: ^Fill, r: ^Reader) {
 		}
 	}
 	put_arg(c, positive, "a")
+}
+
+MEASURE_WORDS := [?]string {
+	"what", "whats", "how", "is", "are", "tell", "me", "give", "show", "get", "find", "check", "report", "the", "its", "a", "an", "of", "in", "on", "to", "and", "for", "my", "our", "does", "do", "did", "can", "could", "you", "i", "we", "need", "want", "know", "please", "current", "currently", "right", "now", "much", "many", "there", "will", "would", "be", "have", "has", "take", "took", "up", "out", "all", "together", "everything", "whole", "entire", "total", "overall", "exact", "exactly", "approximate", "roughly", "where", "gravity", "inertia", "balance", "apart", "enough", "too", "very", "than", "so", "use", "uses", "need", "needs", "across", "around", "inside", "ok", "just", "again", "breakdown", "budget", "properties", "list", "between", "from", "each", "other", "any", "if", "by",
+	"measure", "measurement", "measurements", "calculate", "compute", "size", "sizes", "big", "bigger", "large", "small", "long", "longest", "wide", "widest", "tall", "tallest", "high", "deep", "thick", "thin", "far", "close", "distance", "gap", "clearance", "space", "room", "length", "width", "height", "depth", "thickness", "radius", "diameter", "dimension", "dimensions", "extent", "extents", "bounds", "bounding", "volume", "area", "surface", "footprint", "mass", "weight", "weigh", "weighs", "heavy", "heaviest", "light", "grams", "gram", "kilograms", "kg", "g", "mm", "millimeters", "cm", "inches", "inch", "overlap", "overlapping", "touch", "touching", "collide", "clash", "intersect", "intersecting", "fit", "fits", "material", "plastic", "filament", "metal",
+	"it", "this", "that", "them", "these", "those", "they", "model", "part", "parts", "thing", "design", "object", "shape", "shapes", "body", "piece", "assembly", "robot", "print", "board", "pcb", "selection", "selected", "one", "two", "sides", "side", "edge", "edges", "hole", "holes", "wall", "walls", "top", "bottom", "center", "centre", "centers", "scene",
+}
+
+@(private)
+measured_noun :: proc(r: ^Reader) -> string {
+	noun := unknown_noun(r)
+	return noun != "" && !one_of(strings.to_lower(noun, context.temp_allocator), MEASURE_WORDS[:]) ? noun : ""
+}
+
+measurable :: proc(tokens: []Token, names: Names) -> bool {
+	strange, sized := 0, false
+	for i := 0; i < len(tokens); i += 1 {
+		t := tokens[i]
+		if t.kind != .Word || len(t.low) < 2 {
+			continue
+		}
+		if l, ok := label_of(t.low); ok && l.label <= .Thick || one_of(t.low, []string{"big", "far", "heavy", "weigh", "weight", "mass", "volume", "area", "size", "large"}) {
+			sized = true
+		}
+		if _, count := match_name(names, tokens, i); count > 0 {
+			i += count - 1
+			continue
+		}
+		if _, shaped := shape_of(t.low); shaped || is_refdes(t.low) || is_pin_ref(t.low) || is_material_word(t.low) || one_of(t.low, MEASURE_WORDS[:]) || strings.contains_rune(t.low, '_') {
+			continue
+		}
+		if _, part := component_of(t.low); part {
+			continue
+		}
+		if i == 0 || !one_of(tokens[i - 1].low, []string{"the", "my", "our"}) {
+			return false
+		}
+		strange += 1
+	}
+	return strange == 0 || strange == 1 && sized
 }
 
 fill_measure :: proc(f: ^Fill, r: ^Reader) {
@@ -843,9 +1016,9 @@ fill_measure :: proc(f: ^Fill, r: ^Reader) {
 	put_arg(c, what, "what")
 	if len(r.refs) > 0 {
 		put_arg(c, ref_text(r, 0), "a")
-	} else if len(tools.current_nodes(r.s, tools.BODIES)) == 1 {
+	} else if len(tools.current_nodes(r.s, tools.BODIES)) == 1 && measured_noun(r) == "" {
 		put_arg(c, "it", "a")
-	} else if len(tools.nodes_of(r.d, core.ROOT, {.Part})) == 0 {
+	} else if len(tools.nodes_of(r.d, core.ROOT, {.Part})) == 0 && measured_noun(r) == "" {
 		put_arg(c, "model", "a")
 	} else {
 		put_target(r, f, c, tools.BODIES + tools.Kinds{.Board}, "a")
