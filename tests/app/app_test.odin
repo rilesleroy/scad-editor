@@ -516,3 +516,34 @@ a_wall_too_thin_to_show_is_noted :: proc(t: ^testing.T) {
 	settle(b)
 	testing.expect(t, !app.mesh_thin(&a.meshes, app.part_mesh_id(&a.session.scene.parts[0], a.meshes.net)))
 }
+
+@(test)
+the_robot_arm_bends_without_touching :: proc(t: ^testing.T) {
+	s := session_of(t, app.EXAMPLES[3].source)
+	defer {
+		tools.session_free(s)
+		free(s)
+	}
+	set :: proc(t: ^testing.T, s: ^core.Session, name: string, value: f64) {
+		r := tools.call(s, "set_param", {{"name", name}, {"value", value}})
+		testing.expect(t, r.ok, r.message)
+		tools.result_free(r)
+	}
+	Pose :: struct {
+		param: string,
+		a, b:  string,
+		at:    [3]f64,
+	}
+	for lengths in ([2][2]f64{{140, 120}, {80, 75}}) {
+		set(t, s, "upper_l", lengths[0])
+		set(t, s, "fore_l", lengths[1])
+		for pose in ([?]Pose{{"shoulder_pitch", "turret", "upper_arm", {-90, 28, 100}}, {"elbow_pitch", "upper_arm", "forearm", {-100, 72, 100}}, {"wrist_pitch", "forearm", "wrist", {-100, 48, 100}}}) {
+			for v in pose.at {
+				set(t, s, pose.param, v)
+				r := tools.call(s, "measure", {{"what", "overlap"}, {"a", pose.a}, {"b", pose.b}})
+				testing.expectf(t, r.ok && strings.contains(r.message, "do not overlap"), "%v %s %v: %s", lengths, pose.param, v, r.message)
+				tools.result_free(r)
+			}
+		}
+	}
+}
