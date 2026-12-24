@@ -6,11 +6,7 @@ permissions:
   contents: read
 jobs:
   macos:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, macos-15-intel]
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-latest
     timeout-minutes: 30
     defaults:
       run:
@@ -40,7 +36,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: grove-${{ matrix.os }}
+          name: grove-macos
           path: |
             grove/bin/*.png
             grove/bin/Grove.app
