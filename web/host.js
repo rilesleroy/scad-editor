@@ -364,6 +364,9 @@
 	const onPointer = (event) => {
 		event.preventDefault();
 		if (event.type === "pointerdown") {
+			if (!document.hasFocus()) {
+				window.focus();
+			}
 			canvas.setPointerCapture(event.pointerId);
 		}
 		if (event.pointerType === "touch") {
