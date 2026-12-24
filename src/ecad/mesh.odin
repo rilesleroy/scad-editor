@@ -6,6 +6,7 @@ import "z:core"
 TRACE_TOP :: f32(0.036)
 ZONE_TOP :: f32(0.034)
 SILK_TOP :: f32(0.042)
+VIA_TOP :: f32(0.046)
 OPENING_TOP :: f32(0.006)
 MASK_OPENING :: f32(0.05)
 
@@ -116,13 +117,14 @@ ring_shape :: proc "contextless" (ring: ^Ring, s: Shape, steps: int, trig: Trig,
 }
 
 @(private)
-slab :: proc(w: ^Writer, ring: ^Ring, top, bevel: f32, skin: Skin, walls: bool) #no_bounds_check {
+slab :: proc(w: ^Writer, ring: ^Ring, top, bevel: f32, skin: Skin, walls: bool, joined := false) #no_bounds_check {
 	n := ring.count
 	flip := w.sign < 0
 	zt := w.sign * (w.half + top)
 	zb := w.sign * w.half
 	nv := n * 3 if walls else n
-	ni := (n - 2) * 3 + (n * 6 if walls else 0)
+	hidden := n - 2 if joined else -1
+	ni := (n - 2) * 3 + ((n - 1 if joined else n) * 6 if walls else 0)
 	v, idx, base := block(w.mesh, nv, ni)
 	at := 0
 	for i in 0 ..< n {
@@ -151,6 +153,9 @@ slab :: proc(w: ^Writer, ring: ^Ring, top, bevel: f32, skin: Skin, walls: bool) 
 		v[n * 2 + i] = {{q.x, q.y, zb}, skin.material, normal, skin.node}
 	}
 	for i in 0 ..< n {
+		if i == hidden {
+			continue
+		}
 		j := i + 1 if i + 1 < n else 0
 		a, b := base + u32(n + i), base + u32(n + j)
 		c, d := base + u32(n * 2 + i), base + u32(n * 2 + j)
@@ -172,6 +177,9 @@ hole_ring :: proc(ring: ^Ring, at: core.Vec2, d: f32) {
 }
 
 HOLE_TOLERANCE :: f32(0.012)
+
+@(private)
+SPECK :: 1.5e-4
 
 @(private)
 annulus :: proc(w: ^Writer, outer, inner: ^Ring, matched: bool, center: core.Vec2, top, bevel: f32, skin, barrel: Skin) {
@@ -231,7 +239,7 @@ annulus :: proc(w: ^Writer, outer, inner: ^Ring, matched: bool, center: core.Vec
 			next_i := turned(inner.p[(start + j + 1) % ni], center, first_angle, ai) if j < ni else max(f32)
 			o := base + u32(i % no)
 			n := b1 + u32((start + j) % ni)
-			if next_o <= next_i {
+			if j >= ni || i < no && ao + next_o <= ai + next_i {
 				tri(idx, &at, flip, o, base + u32((i + 1) % no), n)
 				ao = next_o
 				i += 1
@@ -260,7 +268,7 @@ annulus :: proc(w: ^Writer, outer, inner: ^Ring, matched: bool, center: core.Vec
 
 @(private)
 Skins :: struct {
-	mask, raised, gold, fr4, silk, lit: u32,
+	mask, raised, gold, copper, fr4, silk, lit: u32,
 }
 
 @(private)
@@ -272,10 +280,30 @@ board_skins :: proc(b: ^core.Board_Out) -> (s: Skins) {
 	s.mask = u32(mask)
 	s.raised = u32(b.mask_copper) if b.mask_copper != 0 else s.mask
 	s.gold = u32(builtin_material("gold"))
+	s.copper = u32(builtin_material("copper"))
 	s.fr4 = u32(builtin_material("fr4"))
 	s.silk = u32(builtin_material("silk"))
 	s.lit = u32(builtin_material("led"))
 	return
+}
+
+@(private)
+Trig_Table :: [17]Trig
+
+@(private)
+trig_table :: proc() -> (t: Trig_Table) {
+	for i in 1 ..< len(t) {
+		t[i] = quarter_step(i)
+	}
+	return
+}
+
+@(private)
+seal_bounds :: proc(m: ^core.Mesh) {
+	m.bounds = core.EMPTY_AABB
+	#no_bounds_check for &v in m.vertices {
+		core.aabb_add(&m.bounds, v.pos)
+	}
 }
 
 board_mesh :: proc(b: ^core.Board_Out, highlight_net: int, allocator := context.allocator) -> core.Mesh {
@@ -284,136 +312,165 @@ board_mesh :: proc(b: ^core.Board_Out, highlight_net: int, allocator := context.
 	m.vertices = make([dynamic]core.Vertex, 0, 4096 + len(b.traces) * 48 + len(b.pads) * 48 + len(b.vias) * 200, allocator)
 	m.indices = make([dynamic]u32, 0, 8192 + len(b.traces) * 90 + len(b.pads) * 100 + len(b.vias) * 500, allocator)
 	skins := board_skins(b)
-	half := board_thickness(b) / 2
 	outline := outline_loops(b)
-	drills := board_drills(b)
-	substrate(&m, b, outline, drills, half, skins, highlight_net)
+	trig := trig_table()
+	substrate(&m, b, outline, board_drills(b), board_thickness(b) / 2, skins, highlight_net)
 	layers := board_layers(b)
-	steps_trig: [17]Trig
-	for i in 1 ..< len(steps_trig) {
-		steps_trig[i] = quarter_step(i)
+	copper_layer(&m, b, 0, outline, &skins, &trig, highlight_net)
+	if layers > 1 {
+		copper_layer(&m, b, layers - 1, outline, &skins, &trig, highlight_net)
 	}
-	ring, inner: Ring
-	for side in 0 ..< 2 {
-		layer := 0 if side == 0 else layers - 1
-		if side == 1 && layers == 1 {
-			continue
-		}
-		w := Writer{&m, half, 1 if side == 0 else -1}
-		for &z, zi in b.zones {
-			if z.layer == layer {
-				lit := highlight_net >= 0 && z.net == highlight_net
-				zone_slab(&w, b, zi, outline, {skins.lit if lit else skins.raised, u32(z.node)})
-			}
-		}
-		for &t, ti in b.traces {
-			width := trace_width(&t)
-			if t.layer != layer || width <= 0 {
-				continue
-			}
-			lit := highlight_net >= 0 && t.net == highlight_net
-			skin := Skin{skins.lit if lit else skins.raised, u32(t.node)}
-			steps := arc_steps(width / 2, 0.012)
-			prev: core.Vec2
-			have, drawn := false, false
-			lift := TRACE_TOP + f32(ti & 7) * 0.0002
-			for p, k in t.path {
-				if !is_finite(p) {
-					continue
-				}
-				if have && (p != prev || k == len(t.path) - 1 && !drawn) {
-					ring_shape(&ring, shape_segment(prev, p, width / 2), steps, steps_trig[steps], drawn)
-					slab(&w, &ring, lift, 0.015, skin, true)
-					drawn = true
-				}
-				prev = p
-				have = true
-			}
-		}
-	}
-	for &p in b.pads {
-		if !pad_usable(&p) || !pad_plated(&p) {
-			continue
-		}
-		lit := highlight_net >= 0 && p.net == highlight_net
-		skin := Skin{skins.lit if lit else skins.gold, u32(pad_node(b, &p))}
-		s := shape_pad(&p)
-		steps := arc_steps(max(s.r, 0.02), 0.012)
-		wide := s
-		wide.r += MASK_OPENING
-		wide_steps := arc_steps(wide.r, 0.02)
-		for side in 0 ..< 2 {
-			if !p.through && int(p.side) != side {
-				continue
-			}
-			w := Writer{&m, half, 1 if side == 0 else -1}
-			if p.through && p.drill > 0 {
-				ring_shape(&ring, s, steps, steps_trig[steps], false)
-				hole_ring(&inner, p.at, p.drill)
-				annulus(&w, &ring, &inner, false, p.at, PAD_TOP, 0.01, skin, skin)
-				continue
-			}
-			ring_shape(&ring, wide, wide_steps, steps_trig[wide_steps], false)
-			slab(&w, &ring, OPENING_TOP, 0, {skins.fr4, skin.node}, false)
-			ring_shape(&ring, s, steps, steps_trig[steps], false)
-			slab(&w, &ring, PAD_TOP, 0.01, skin, true)
-		}
-	}
-	for &v in b.vias {
-		if !via_usable(&v) {
-			continue
-		}
-		lit := highlight_net >= 0 && v.net == highlight_net
-		skin := Skin{skins.lit if lit else skins.gold, u32(v.node)}
-		solid := v.drill <= 0 || v.drill >= v.d
-		if !solid {
-			hole_ring(&inner, v.at, v.drill)
-			ring = inner
-			for i in 0 ..< ring.count {
-				ring.p[i] = v.at + ring.n[i] * v.d / 2
-			}
-		} else if v.drill < v.d {
-			steps := arc_steps(v.d / 2, 0.012)
-			ring_shape(&ring, shape_disc(v.at, v.d / 2), steps, steps_trig[steps], false)
-		} else {
-			continue
-		}
-		for side in 0 ..< 2 {
-			w := Writer{&m, half, 1 if side == 0 else -1}
-			if solid {
-				slab(&w, &ring, PAD_TOP - 0.004, 0.01, skin, true)
-			} else {
-				annulus(&w, &ring, &inner, true, v.at, PAD_TOP - 0.004, 0.01, skin, skin)
-			}
-		}
-	}
-	for s in silk_strokes(b) {
-		w := Writer{&m, half, 1 if s.side == .Top else -1}
-		if s.a == s.b {
-			ring_shape(&ring, shape_disc(s.a, s.width / 2), 3, steps_trig[3], false)
-		} else {
-			ring_shape(&ring, shape_segment(s.a, s.b, s.width / 2), 1, steps_trig[1], false)
-		}
-		slab(&w, &ring, SILK_TOP, 0, {skins.silk, u32(s.node)}, false)
-	}
-	m.bounds = core.EMPTY_AABB
-	#no_bounds_check for &v in m.vertices {
-		core.aabb_add(&m.bounds, v.pos)
-	}
+	silk_layer(&m, b, .Top, &skins, &trig)
+	silk_layer(&m, b, .Bottom, &skins, &trig)
+	seal_bounds(&m)
 	return m
 }
 
-substrate_mesh :: proc(b: ^core.Board_Out, allocator := context.allocator) -> core.Mesh {
+Board_Piece :: enum u8 {
+	Substrate,
+	Copper,
+	Silk,
+}
+
+piece_mesh :: proc(b: ^core.Board_Out, piece: Board_Piece, layer: int, highlight_net: int, allocator := context.allocator) -> core.Mesh {
+	context.allocator = context.temp_allocator
 	m: core.Mesh
 	m.vertices = make([dynamic]core.Vertex, 0, 1024, allocator)
 	m.indices = make([dynamic]u32, 0, 4096, allocator)
-	context.allocator = context.temp_allocator
-	substrate(&m, b, outline_loops(b), board_drills(b), board_thickness(b) / 2, board_skins(b), -1)
-	m.bounds = core.EMPTY_AABB
-	for &v in m.vertices {
-		core.aabb_add(&m.bounds, v.pos)
+	skins := board_skins(b)
+	trig := trig_table()
+	switch piece {
+	case .Substrate:
+		substrate(&m, b, outline_loops(b), board_drills(b), board_thickness(b) / 2, skins, highlight_net)
+	case .Copper:
+		if layer >= 0 && layer < board_layers(b) {
+			copper_layer(&m, b, layer, outline_loops(b), &skins, &trig, highlight_net)
+		}
+	case .Silk:
+		if layer == 0 || layer == 1 {
+			silk_layer(&m, b, core.Side(layer), &skins, &trig)
+		}
 	}
+	seal_bounds(&m)
 	return m
+}
+
+@(private)
+layer_writer :: proc(m: ^core.Mesh, b: ^core.Board_Out, layer: int) -> Writer {
+	half := board_thickness(b) / 2
+	last := board_layers(b) - 1
+	if layer == 0 {
+		return {m, half, 1}
+	}
+	if layer == last {
+		return {m, half, -1}
+	}
+	return {m, half - 2 * half * f32(layer) / f32(last), 1}
+}
+
+@(private)
+copper_layer :: proc(m: ^core.Mesh, b: ^core.Board_Out, layer: int, outline: [][]core.Vec2, skins: ^Skins, trig: ^Trig_Table, highlight_net: int) {
+	w := layer_writer(m, b, layer)
+	outer := layer == 0 || layer == board_layers(b) - 1
+	covered := skins.raised if outer else skins.copper
+	exposed := skins.gold if outer else skins.copper
+	ring, inner: Ring
+	for &z, zi in b.zones {
+		if z.layer == layer {
+			lit := highlight_net >= 0 && z.net == highlight_net
+			zone_slab(&w, b, zi, outline, {skins.lit if lit else covered, u32(z.node)})
+		}
+	}
+	for &t, ti in b.traces {
+		width := trace_width(&t)
+		if t.layer != layer || width <= 0 {
+			continue
+		}
+		lit := highlight_net >= 0 && t.net == highlight_net
+		skin := Skin{skins.lit if lit else covered, u32(t.node)}
+		steps := arc_steps(width / 2, 0.012)
+		prev: core.Vec2
+		have, drawn := false, false
+		lift := TRACE_TOP + f32(ti & 7) * 0.0002
+		for p, k in t.path {
+			if !is_finite(p) {
+				continue
+			}
+			if have && (p != prev || k == len(t.path) - 1 && !drawn) {
+				ring_shape(&ring, shape_segment(prev, p, width / 2), steps, trig[steps], drawn)
+				slab(&w, &ring, lift, 0.015, skin, true, drawn)
+				drawn = true
+			}
+			prev = p
+			have = true
+		}
+	}
+	bit := layer_bit(layer)
+	for &p in b.pads {
+		if !pad_usable(&p) || !pad_plated(&p) || pad_layers(b, &p) & bit == 0 {
+			continue
+		}
+		lit := highlight_net >= 0 && p.net == highlight_net
+		skin := Skin{skins.lit if lit else exposed, u32(pad_node(b, &p))}
+		s := shape_pad(&p)
+		steps := arc_steps(max(s.r, 0.02), 0.012)
+		if p.through && p.drill > 0 {
+			ring_shape(&ring, s, steps, trig[steps], false)
+			hole_ring(&inner, p.at, p.drill)
+			annulus(&w, &ring, &inner, false, p.at, PAD_TOP, 0.01, skin, skin)
+			continue
+		}
+		if outer {
+			wide := s
+			wide.r += MASK_OPENING
+			wide_steps := arc_steps(wide.r, 0.02)
+			ring_shape(&ring, wide, wide_steps, trig[wide_steps], false)
+			slab(&w, &ring, OPENING_TOP, 0, {skins.fr4, skin.node}, false)
+		}
+		ring_shape(&ring, s, steps, trig[steps], false)
+		slab(&w, &ring, PAD_TOP, 0.01, skin, true)
+	}
+	for &v in b.vias {
+		if !via_usable(&v) || v.drill >= v.d {
+			continue
+		}
+		lit := highlight_net >= 0 && v.net == highlight_net
+		skin := Skin{skins.lit if lit else exposed, u32(v.node)}
+		if v.drill <= 0 {
+			steps := arc_steps(v.d / 2, 0.012)
+			ring_shape(&ring, shape_disc(v.at, v.d / 2), steps, trig[steps], false)
+			slab(&w, &ring, VIA_TOP, 0.01, skin, true)
+			continue
+		}
+		hole_ring(&inner, v.at, v.drill)
+		ring.count = inner.count
+		for i in 0 ..< inner.count {
+			ring.n[i] = inner.n[i]
+			ring.p[i] = v.at + inner.n[i] * v.d / 2
+		}
+		annulus(&w, &ring, &inner, true, v.at, VIA_TOP, 0.01, skin, skin)
+	}
+}
+
+@(private)
+silk_layer :: proc(m: ^core.Mesh, b: ^core.Board_Out, side: core.Side, skins: ^Skins, trig: ^Trig_Table) {
+	w := Writer{m, board_thickness(b) / 2, 1 if side == .Top else -1}
+	ring: Ring
+	for s in silk_strokes(b) {
+		if s.side != side {
+			continue
+		}
+		if s.a == s.b {
+			ring_shape(&ring, shape_disc(s.a, s.width / 2), 3, trig[3], false)
+		} else {
+			ring_shape(&ring, shape_segment(s.a, s.b, s.width / 2), 1, trig[1], false)
+		}
+		slab(&w, &ring, SILK_TOP, 0, {skins.silk, u32(s.node)}, false)
+	}
+}
+
+substrate_mesh :: proc(b: ^core.Board_Out, allocator := context.allocator) -> core.Mesh {
+	return piece_mesh(b, .Substrate, 0, -1, allocator)
 }
 
 @(private)
@@ -436,6 +493,14 @@ edge_normals :: proc(r: ^Region, allocator := context.temp_allocator) -> []core.
 @(private)
 zone_slab :: proc(w: ^Writer, b: ^core.Board_Out, zi: int, outline: [][]core.Vec2, skin: Skin) {
 	r := zone_region(b, zi, outline, true)
+	solid := 0
+	for t in r.tris {
+		if quality, _ := tri_shape(r.points[t[0]], r.points[t[1]], r.points[t[2]]); quality > SPECK {
+			r.tris[solid] = t
+			solid += 1
+		}
+	}
+	resize(&r.tris, solid)
 	n := len(r.points)
 	if n < 3 {
 		return
@@ -454,12 +519,26 @@ zone_slab :: proc(w: ^Writer, b: ^core.Board_Out, zi: int, outline: [][]core.Vec
 	#no_bounds_check for i in 0 ..< n {
 		p := core.Vec2{f32(r.points[i].x), f32(r.points[i].y)}
 		d := normals[i]
+		reach := f64(max(f32))
 		if r.prev[i] >= 0 {
-			d += normals[r.prev[i]]
+			before := normals[r.prev[i]]
+			if d.x * before.x + d.y * before.y < -0.5 {
+				bend := before.x * d.y - before.y * d.x
+				tip := before - d
+				d = {-tip.y, tip.x} if bend > 0 else {tip.y, -tip.x}
+			} else {
+				d += before
+			}
+			e := r.points[i] - r.points[r.prev[i]]
+			reach = min(reach, e.x * e.x + e.y * e.y)
+		}
+		if r.next[i] >= 0 {
+			e := r.points[r.next[i]] - r.points[i]
+			reach = min(reach, e.x * e.x + e.y * e.y)
 		}
 		l := math.sqrt(d.x * d.x + d.y * d.y)
 		d = d / l if l > 1e-4 else normals[i]
-		q := p + d * 0.015
+		q := p + d * min(0.015, 0.45 * f32(math.sqrt(reach)))
 		normal := core.Vec3{d.x * 0.8, d.y * 0.8, w.sign * 0.6}
 		v[i] = {{p.x, p.y, zt}, skin.material, {0, 0, w.sign}, skin.node}
 		v[n + i] = {{p.x, p.y, zt}, skin.material, normal, skin.node}

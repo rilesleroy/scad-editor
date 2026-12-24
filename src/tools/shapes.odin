@@ -562,21 +562,15 @@ axis_words :: proc(a: [3]f64) -> string {
 	return point_text({a.x, a.y, a.z})
 }
 
-part_to_group :: proc(d: ^core.Document, part, parent: core.Node_Id) -> core.Node_Id {
-	group := core.add_node(d, parent, .Group, "")
-	for key in ([]core.Key{.At, .Rot, .Scale, .Mat, .K}) {
-		if e := core.get_prop(d, part, key); e != core.NONE_EXPR {
-			core.set_prop(d, group, key, e)
+part_to_group :: proc(d: ^core.Document, part, parent: core.Node_Id, before := core.NONE_NODE) -> core.Node_Id {
+	d.nodes[part].kind = .Group
+	for f in core.KINDS[.Part].fields {
+		if _, shared := core.field_of(.Group, f.key); !shared {
+			core.unset_prop(d, part, f.key)
 		}
 	}
-	c := d.nodes[part].first_child
-	for c != core.NONE_NODE {
-		next := d.nodes[c].next
-		relocate(d, c, group)
-		c = next
-	}
-	core.remove_node(d, part)
-	return group
+	relocate(d, part, parent, before)
+	return part
 }
 
 run_boolean :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {

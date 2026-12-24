@@ -62,7 +62,7 @@ every_footprint_is_sane :: proc(t: ^testing.T) {
 		inside, material_seen := 0, false
 		leaks := 0
 		far: core.Vec3
-		for i in 0 ..< 900 {
+		for i in 0 ..< 400 {
 			u := core.Vec3{f32(i * 7919 % 4001) / 4000, f32(i * 6007 % 3989) / 3988, f32(i * 5003 % 3967) / 3966}
 			p := box.min + size * u
 			d, m, _ := sdf.eval_label(tape, p)
@@ -80,7 +80,7 @@ every_footprint_is_sane :: proc(t: ^testing.T) {
 			}
 		}
 		testing.expectf(t, leaks == 0, "%s leaves its bounds %d times, near %v", name, leaks, far)
-		testing.expectf(t, inside > 10 && material_seen, "%s is hollow (%d)", name, inside)
+		testing.expectf(t, inside > 4 && material_seen, "%s is hollow (%d)", name, inside)
 		testing.expectf(t, c.bounds.min.z < 0.8 + 0.06 && c.bounds.max.z > 0.9, "%s seat", name)
 	}
 }

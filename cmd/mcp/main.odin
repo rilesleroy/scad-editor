@@ -40,8 +40,12 @@ document_load :: proc(m: ^Server) -> bool {
 			project, problem := zcad.decode(data)
 			if problem != {} {
 				note("%s is not a usable project: %v", m.path, problem)
+				delete(data)
 				return false
 			}
+			backing := m.project.backing
+			zcad.project_free(&m.project)
+			delete(backing)
 			m.project = project
 			doc = core.doc_clone(&m.project.doc)
 		} else {

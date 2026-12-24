@@ -450,8 +450,10 @@ region_build :: proc(loops: [][]core.Vec2, groups: []int, cuts: ^Cut_Set, triang
 		}
 	}
 	region_repair(&region)
+	region_weld(&region)
 	if triangulate {
 		region_fill(&region, allocator)
+		region_polish(&region)
 	}
 	return
 }
@@ -578,6 +580,69 @@ region_repair :: proc(r: ^Region) {
 		r.next[t] = h
 		r.prev[h] = t
 	}
+}
+
+@(private)
+WELD :: 1e-3
+
+@(private)
+region_weld :: proc(r: ^Region) {
+	n := len(r.points)
+	dropped := 0
+	drop :: proc(r: ^Region, i: i32) {
+		p, q := r.prev[i], r.next[i]
+		r.next[p] = q
+		r.prev[q] = p
+		r.next[i] = -1
+		r.prev[i] = -1
+	}
+	for i in 0 ..< i32(n) {
+		q := r.next[i]
+		if q < 0 || r.prev[i] < 0 {
+			dropped += 1
+			continue
+		}
+		d := r.points[q] - r.points[i]
+		if d.x * d.x + d.y * d.y >= WELD * WELD {
+			continue
+		}
+		drop(r, i)
+		dropped += 1
+		if r.next[q] == r.prev[q] {
+			last := r.next[q]
+			r.next[q], r.prev[q] = -1, -1
+			if last != q {
+				r.next[last], r.prev[last] = -1, -1
+			}
+		}
+	}
+	if dropped == 0 {
+		return
+	}
+	place := make([]i32, n, context.temp_allocator)
+	kept := i32(0)
+	for i in 0 ..< n {
+		if r.next[i] >= 0 && r.prev[i] >= 0 {
+			place[i] = kept
+			kept += 1
+		} else {
+			place[i] = -1
+		}
+	}
+	for i in 0 ..< n {
+		at := place[i]
+		if at < 0 {
+			continue
+		}
+		r.points[at] = r.points[i]
+		r.tags[at] = r.tags[i]
+		r.next[at] = place[r.next[i]]
+		r.prev[at] = place[r.prev[i]]
+	}
+	resize(&r.points, int(kept))
+	resize(&r.tags, int(kept))
+	resize(&r.next, int(kept))
+	resize(&r.prev, int(kept))
 }
 
 @(private)
@@ -907,5 +972,86 @@ region_fill :: proc(r: ^Region, allocator := context.allocator) {
 		f.owner[p] = -1
 		f.owner[left.right] = ir
 		release(&f, il)
+	}
+}
+
+@(private)
+THIN :: 4e-3
+
+@(private)
+tri_shape :: #force_inline proc "contextless" (a, b, c: Vec2d) -> (quality: f64, longest: int) {
+	u, v, w := b - a, c - b, a - c
+	l := [3]f64{u.x * u.x + u.y * u.y, v.x * v.x + v.y * v.y, w.x * w.x + w.y * w.y}
+	longest = 0 if l[0] >= l[1] && l[0] >= l[2] else 1 if l[1] >= l[2] else 2
+	quality = turn_of(a, b, c) / max(l[longest], 1e-30)
+	return
+}
+
+@(private)
+region_polish :: proc(r: ^Region) {
+	Thin :: struct {
+		tri:  i32,
+		next: i32,
+	}
+	thin := make([dynamic]Thin, 0, 256, context.temp_allocator)
+	first := make([]i32, len(r.points), context.temp_allocator)
+	slot := make([]i32, len(r.tris), context.temp_allocator)
+	pts := r.points[:]
+	for _ in 0 ..< 12 {
+		clear(&thin)
+		slice.fill(first, -1)
+		#no_bounds_check for &t, i in r.tris {
+			slot[i] = -1
+			quality, k := tri_shape(pts[t[0]], pts[t[1]], pts[t[2]])
+			if quality >= THIN {
+				continue
+			}
+			t = {t[k], t[(k + 1) % 3], t[(k + 2) % 3]}
+			append(&thin, Thin{i32(i), first[t[0]]})
+			first[t[0]] = i32(len(thin) - 1)
+			slot[i] = first[t[0]]
+		}
+		if len(thin) == 0 {
+			return
+		}
+		flips := 0
+		#no_bounds_check for i in 0 ..< len(r.tris) {
+			t := r.tris[i]
+			search: for k in 0 ..< 3 {
+				b, a, d := t[k], t[(k + 1) % 3], t[(k + 2) % 3]
+				for at := first[a]; at >= 0; at = thin[at].next {
+					j := thin[at].tri
+					if j < 0 || int(j) == i {
+						continue
+					}
+					o := r.tris[j]
+					if o[0] != a || o[1] != b {
+						continue
+					}
+					c := o[2]
+					if c == d || turn_of(pts[a], pts[d], pts[c]) <= 0 || turn_of(pts[d], pts[b], pts[c]) <= 0 {
+						continue
+					}
+					ca, cb := pts[a] - pts[c], pts[b] - pts[c]
+					da, db := pts[a] - pts[d], pts[b] - pts[d]
+					cross_c, dot_c := ca.x * cb.y - ca.y * cb.x, ca.x * cb.x + ca.y * cb.y
+					cross_d, dot_d := db.x * da.y - db.y * da.x, da.x * db.x + da.y * db.y
+					if cross_c * dot_d + dot_c * cross_d >= 0 {
+						continue
+					}
+					r.tris[j] = {a, d, c}
+					r.tris[i] = {d, b, c}
+					thin[at].tri = -1
+					if slot[i] >= 0 {
+						thin[slot[i]].tri = -1
+					}
+					flips += 1
+					break search
+				}
+			}
+		}
+		if flips == 0 {
+			return
+		}
 	}
 }

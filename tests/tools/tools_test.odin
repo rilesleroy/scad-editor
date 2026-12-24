@@ -117,6 +117,8 @@ CASES := []Case {
 	{"duplicate", ARM, `{"target":"arm"}`, "Copied arm as arm2.", `{"target":"arm","name":"base"}`, "already a part called base"},
 	{"delete", ARM, `{"target":"arm"}`, "Deleted arm.", `{"target":"leg"}`, "no item called leg"},
 	{"move_into", ARM, `{"target":"arm","parent":"base"}`, "Moved arm into base.", `{"target":"arm","parent":"arm"}`, "inside itself"},
+	{"move_node", ARM, `{"target":"arm","parent":"model","before":"base"}`, "Moved arm in front of base.", `{"target":"arm","parent":"box in arm"}`, "inside itself"},
+	{"set_locked", ARM, `{"target":"arm","locked":true}`, "Locked arm.", `{"target":"arm"}`, "needs locked"},
 	{"set_visibility", ARM, `{"target":"arm","visible":false}`, "Hid arm.", `{"target":"arm","visible":"maybe"}`, "true or false"},
 	{"select", ARM, `{"target":"arm, base"}`, "Selected arm and base.", `{"target":"leg"}`, "no item called leg"},
 	{"add_part", ARM, `{"name":"hand","material":"petg"}`, "Added an empty part called hand.", `{"name":"arm"}`, "Try arm2"},
@@ -560,6 +562,80 @@ gestures_share_one_undo :: proc(t: ^T) {
 	has_text(t, s, "wall(4.8")
 	testing.expect(t, tools.undo(s))
 	testing.expect_value(t, source(s), before)
+}
+
+@(test)
+gestures_delay_checks :: proc(t: ^T) {
+	s := open_session(ARM + "check light(mass(base) < 1000)\n")
+	defer tools.session_free(s)
+	tools.gesture_begin(s)
+	tools.gesture_begin(s)
+	good(t, s, "set_param", `{"name":"wall","value":3}`)
+	testing.expect(t, !s.scene.checks[0].done)
+	tools.gesture_end(s)
+	testing.expect(t, !s.scene.checks[0].done)
+	tools.gesture_end(s)
+	testing.expect(t, s.scene.checks[0].done && s.scene.checks[0].pass)
+}
+
+@(test)
+tree_moves_keep_ids :: proc(t: ^T) {
+	s := open_session(ARM + "param gap(1)\npart cut { subtract { box([9, 9, 9]) sphere(5) } }\n" + BOARD)
+	defer tools.session_free(s)
+	find :: proc(s: ^core.Session, ref: string) -> core.Node_Id {
+		id, _ := tools.resolve_ref(s, ref, tools.EVERYTHING)
+		return id
+	}
+	sphere, box, op := find(s, "sphere"), find(s, "box in cut"), find(s, "cut/subtract")
+	if op == core.NONE_NODE {
+		op = s.doc.nodes[box].parent
+	}
+	good(t, s, "move_node", fmt.tprintf(`{{"target":"#%d","parent":"#%d","before":"#%d"}}`, u32(sphere), u32(op), u32(box)))
+	testing.expect(t, s.doc.nodes[op].first_child == sphere && s.doc.nodes[sphere].next == box)
+	testing.expect(t, s.selection[0] == sphere)
+	good(t, s, "move_node", fmt.tprintf(`{{"target":"#%d","parent":"#%d"}}`, u32(sphere), u32(op)))
+	testing.expect(t, s.doc.nodes[op].last_child == sphere)
+	r := good(t, s, "move_node", fmt.tprintf(`{{"target":"#%d","parent":"#%d"}}`, u32(sphere), u32(op)))
+	testing.expect(t, !r.changed)
+	good(t, s, "move_node", `{"target":"gap","parent":"model","before":"wall"}`)
+	good(t, s, "move_node", `{"target":"C1","parent":"main","before":"U1"}`)
+	bad(t, s, "move_node", `{"target":"C1","parent":"model"}`, "Nothing was changed")
+	bad(t, s, "move_node", `{"target":"arm","parent":"wall"}`, "cannot hold other items")
+	bad(t, s, "move_node", `{"target":"arm","parent":"model","before":"box in base"}`, "not directly inside")
+	arm := find(s, "arm")
+	good(t, s, "move_node", `{"target":"arm","parent":"base"}`)
+	testing.expect(t, s.doc.nodes[arm].parent == find(s, "base") && s.doc.nodes[arm].kind == .Group)
+	testing.expect(t, tools.undo(s))
+	testing.expect(t, s.doc.nodes[arm].kind == .Part)
+}
+
+@(test)
+locked_items_refuse_edits :: proc(t: ^T) {
+	s := open_session(ARM)
+	defer tools.session_free(s)
+	good(t, s, "set_locked", `{"target":"arm","locked":true}`)
+	bad(t, s, "move", `{"target":"arm","by":[1,0,0]}`, "arm is locked")
+	bad(t, s, "set_field", `{"target":"box in arm","field":"size","value":[1,2,3]}`, "arm is locked")
+	bad(t, s, "delete", `{"target":"arm"}`, "arm is locked")
+	good(t, s, "move", `{"target":"base","by":[1,0,0]}`)
+	good(t, s, "set_visibility", `{"target":"arm","visible":false}`)
+	testing.expect(t, strings.contains(good(t, s, "get_tree", `{}`).json, "\"locked\":true"))
+	good(t, s, "set_locked", `{"target":"arm","locked":false}`)
+	good(t, s, "move", `{"target":"arm","by":[1,0,0]}`)
+}
+
+@(test)
+components_follow_a_jointed_board :: proc(t: ^T) {
+	s := open_session("part base { box([10, 10, 10]) }\nboard b([30, 20], at=[0, 0, 20]) { comp R1(\"0603\", value=1k, type=r, at=[10, 0]) }\njoint j(revolute, a=base, b=b, axis=[0, 0, 1], value=90)\n")
+	defer tools.session_free(s)
+	found := false
+	for p in s.scene.parts {
+		if p.name == "R1" {
+			found = true
+			testing.expectf(t, abs(p.xform[3].x) < 0.01 && abs(p.xform[3].y - 10) < 0.01, "R1 is at %v", p.xform[3])
+		}
+	}
+	testing.expect(t, found)
 }
 
 @(test)

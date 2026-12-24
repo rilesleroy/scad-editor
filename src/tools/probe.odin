@@ -222,7 +222,7 @@ parts_gap :: proc(s: ^core.Session, a, b: int) -> f64 {
 			v, known := st.gaps[key]
 			if !known || p.hash == 0 || q.hash == 0 {
 				v = f64(sdf.gap(&p.tape, &q.tape, mp, mq))
-				if len(st.gaps) > 4096 {
+				if len(st.gaps) > 512 {
 					clear(&st.gaps)
 				}
 				st.gaps[key] = v

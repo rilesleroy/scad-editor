@@ -42,27 +42,65 @@ mesh_volume :: proc(m: ^core.Mesh) -> f64 {
 	return total
 }
 
-check_mesh :: proc(t: ^testing.T, m: ^core.Mesh) {
-	for i in m.indices {
-		testing.expect(t, int(i) < len(m.vertices))
+SLIVER :: 1e-4
+FACING :: 0.1
+
+Facing :: struct {
+	triangles: int,
+	backwards: int,
+	slivers:   int,
+	worst:     f64,
+	at:        core.Vec3,
+	longest:   f64,
+}
+
+mesh_facing :: proc(m: ^core.Mesh) -> (f: Facing) {
+	wide :: proc(v: core.Vec3) -> [3]f64 {
+		return {f64(v.x), f64(v.y), f64(v.z)}
 	}
-	flipped, unnormal := 0, 0
+	dot :: proc(a, b: [3]f64) -> f64 {
+		return a.x * b.x + a.y * b.y + a.z * b.z
+	}
+	f.worst = 1
+	for i := 0; i < len(m.indices); i += 3 {
+		a, b, c := &m.vertices[m.indices[i]], &m.vertices[m.indices[i + 1]], &m.vertices[m.indices[i + 2]]
+		f.triangles += 1
+		u, w, e := wide(b.pos) - wide(a.pos), wide(c.pos) - wide(a.pos), wide(c.pos) - wide(b.pos)
+		longest := math.sqrt(max(dot(u, u), dot(w, w), dot(e, e)))
+		n := [3]f64{u.y * w.z - u.z * w.y, u.z * w.x - u.x * w.z, u.x * w.y - u.y * w.x}
+		double_area := math.sqrt(dot(n, n))
+		if double_area <= SLIVER * longest * longest {
+			f.slivers += 1
+			continue
+		}
+		mean := wide(a.normal) + wide(b.normal) + wide(c.normal)
+		facing := dot(n, mean) / (double_area * max(math.sqrt(dot(mean, mean)), 1e-12))
+		if !(facing > FACING) {
+			f.backwards += 1
+		}
+		if facing < f.worst {
+			f.worst = facing
+			f.at = a.pos
+			f.longest = longest
+		}
+	}
+	return
+}
+
+check_mesh :: proc(t: ^testing.T, m: ^core.Mesh, loc := #caller_location) {
+	for i in m.indices {
+		testing.expect(t, int(i) < len(m.vertices), loc = loc)
+	}
+	unnormal := 0
 	for v in m.vertices {
 		l := v.normal.x * v.normal.x + v.normal.y * v.normal.y + v.normal.z * v.normal.z
 		unnormal += 1 if !(l > 0.9 && l < 1.1) else 0
-		testing.expect(t, v.pos.x == v.pos.x && v.pos.y == v.pos.y)
+		testing.expect(t, v.pos.x == v.pos.x && v.pos.y == v.pos.y && v.pos.z == v.pos.z, loc = loc)
 	}
-	for i := 0; i < len(m.indices); i += 3 {
-		a, b, c := &m.vertices[m.indices[i]], &m.vertices[m.indices[i + 1]], &m.vertices[m.indices[i + 2]]
-		u, w := b.pos - a.pos, c.pos - a.pos
-		n := core.Vec3{u.y * w.z - u.z * w.y, u.z * w.x - u.x * w.z, u.x * w.y - u.y * w.x}
-		mean := a.normal + b.normal + c.normal
-		if n.x * mean.x + n.y * mean.y + n.z * mean.z < -1e-6 {
-			flipped += 1
-		}
-	}
-	testing.expectf(t, flipped == 0, "%d of %d triangles face backwards", flipped, len(m.indices) / 3)
-	testing.expectf(t, unnormal == 0, "%d normals are not unit", unnormal)
+	f := mesh_facing(m)
+	testing.expectf(t, f.backwards == 0, "backwards: %v", f, loc = loc)
+	testing.expectf(t, f.slivers * 200 <= f.triangles, "slivers: %v", f, loc = loc)
+	testing.expectf(t, unnormal == 0, "%d normals are not unit", unnormal, loc = loc)
 }
 
 @(test)
@@ -293,4 +331,73 @@ custom_outline_is_traced :: proc(t: ^testing.T) {
 	testing.expect(t, open_edges(&m) == 0)
 	testing.expectf(t, abs(m.bounds.max.x - 20) < 0.02 && abs(m.bounds.max.y - 10) < 0.02, "%v", m.bounds)
 	free_all(context.temp_allocator)
+}
+
+@(test)
+pieces_rebuild_the_board :: proc(t: ^testing.T) {
+	r: Rig
+	b := board_new(40, 30)
+	b.layers = 4
+	defer drop_board(&b)
+	part(&b, "R1", "0402", {-5, 0})
+	part(&b, "D1", "led_0603", {5, 0}, 45, .Bottom)
+	part(&b, "J1", "header4", {0, 8})
+	v := net(&b, "V33", "R1.1", "J1.1")
+	g := net(&b, "GND", "R1.2", "D1.1", "J1.2")
+	trace(&b, v, 0.3, 0, {-5.51, 0}, {-5.51, 8}, {-3.81, 8})
+	trace(&b, v, 0.3, 2, {-3.81, 8}, {-10, 0})
+	trace(&b, g, 0.3, 3, {5, 0}, {5, 5}, {-1.27, 8})
+	via(&b, g, {2, 2})
+	zone(&b, g, 1, 0.25)
+	out := rig(&r, b)
+	defer rig_end(&r)
+	whole := ecad.board_mesh(out, v)
+	defer core.mesh_destroy(&whole)
+	total := 0
+	for piece in ecad.Board_Piece {
+		for layer in -1 ..= 5 {
+			m := ecad.piece_mesh(out, piece, layer, v)
+			defer core.mesh_destroy(&m)
+			check_mesh(t, &m)
+			exists := piece == .Substrate || piece == .Copper && layer >= 0 && layer < 4 || piece == .Silk && (layer == 0 || layer == 1)
+			testing.expectf(t, (len(m.indices) > 0) == exists, "%v %d has %d indices", piece, layer, len(m.indices))
+			if piece == .Copper && exists {
+				z := 0.8 - 1.6 * f32(layer) / 3
+				testing.expectf(t, m.bounds.min.z > z - 0.06 && m.bounds.max.z < z + 0.06, "layer %d at %v", layer, m.bounds)
+			}
+			if piece == .Substrate && layer == 0 || piece == .Copper && (layer == 0 || layer == 3) || piece == .Silk && exists {
+				total += len(m.indices)
+			}
+		}
+	}
+	testing.expectf(t, total == len(whole.indices), "pieces %d whole %d", total, len(whole.indices))
+}
+
+@(test)
+every_footprint_mesh_faces_outward :: proc(t: ^testing.T) {
+	names := ecad.footprint_names()
+	total: Facing
+	for name in names {
+		for angle in ([?]f32{0, 37}) {
+			r: Rig
+			b := board_new(120, 120)
+			part(&b, "U1", name, {3, -2}, angle)
+			part(&b, "U2", name, {-1, 4}, angle + 90, .Bottom)
+			g := net(&b, "GND")
+			trace(&b, g, 0.25, 0, {-50, -50}, {-30, -50}, {-20, -40}, {-20, 40})
+			via(&b, g, {-20, 40})
+			zone(&b, g, 0, 0.2)
+			out := rig(&r, b)
+			m := ecad.board_mesh(out, -1)
+			f := mesh_facing(&m)
+			total.triangles += f.triangles
+			total.slivers += f.slivers
+			testing.expectf(t, f.backwards == 0, "%s at %v: %v", name, angle, f)
+			testing.expectf(t, f.slivers * 200 <= f.triangles, "%s at %v: %v", name, angle, f)
+			core.mesh_destroy(&m)
+			rig_end(&r)
+			drop_board(&b)
+		}
+	}
+	testing.expectf(t, total.triangles > 100_000 && total.slivers == 0, "%v", total)
 }

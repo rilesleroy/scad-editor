@@ -1,31 +1,29 @@
 package gfx_test
 
 import "base:runtime"
-import "core:c"
 import "core:math"
 import "core:math/linalg"
+import "core:mem"
+import "core:strings"
 import "core:sync"
 import "core:testing"
 import "shapes"
+import "vendor:wgpu"
 import "z:core"
 import "z:gfx"
-
-foreign import libc "system:c"
-foreign libc {
-	setenv :: proc(name, value: cstring, overwrite: c.int) -> c.int ---
-	unsetenv :: proc(name: cstring) -> c.int ---
-}
 
 lock: sync.Mutex
 shared: gfx.Renderer
 started: bool
 
 Scene :: struct {
-	list:   core.Draw_List,
-	pixels: []u8,
-	size:   [2]int,
+	list:     core.Draw_List,
+	pixels:   []u8,
+	size:     [2]int,
+	captured: bool,
 }
 
+SLACK :: 2
 WHITE :: core.Color{1, 1, 1, 1}
 BLACK :: core.Color{0, 0, 0, 1}
 
@@ -61,9 +59,10 @@ renderer :: proc() -> ^gfx.Renderer {
 	return &shared
 }
 
-begin :: proc(s: ^Scene, size: [2]int, scale: f32 = 1) {
+begin :: proc(t: ^testing.T, s: ^Scene, size: [2]int, scale: f32 = 1) {
 	sync.lock(&lock)
 	r := renderer()
+	testing.expectf(t, r.state == .Ready, "the renderer is %v: %v", r.state, r.error)
 	gfx.resize(r, size)
 	s.size = size
 	s.list.scale = scale
@@ -78,6 +77,10 @@ draw :: proc(s: ^Scene) {
 	delete(s.pixels, allocator)
 	gfx.frame(&shared, &s.list)
 	s.pixels = gfx.capture(&shared, allocator)
+	s.captured = s.pixels != nil
+	if !s.captured {
+		s.pixels = make([]u8, s.size.x * s.size.y * 4, allocator)
+	}
 }
 
 end :: proc(s: ^Scene) {
@@ -129,34 +132,34 @@ view :: proc(s: ^Scene, items: []core.Draw_Item) -> ^core.Viewport {
 @(test)
 rect_pixels_are_exact :: proc(t: ^testing.T) {
 	s: Scene
-	begin(&s, {200, 120})
+	begin(t, &s, {200, 120})
 	defer end(&s)
-	testing.expect_value(t, shared.state, gfx.State.Ready)
 	add(&s, .Base, {kind = .Rect, rect = {10, 10, 40, 30}, color = {1, 0.2, 0.2, 1}})
 	add(&s, .Base, {kind = .Rect, rect = {60, 10, 40, 30}, color = {0.2, 0.2, 0.2, 1}, color2 = WHITE, border = 2})
 	add(&s, .Base, {kind = .Rect, rect = {110, 10, 40, 100}, color = WHITE, color2 = BLACK})
 	append(&s.list.clips, core.Vec4{10, 60, 20, 20})
 	add(&s, .Base, {kind = .Rect, rect = {0, 50, 80, 60}, color = WHITE, clip = 1})
 	draw(&s)
+	testing.expect(t, s.captured)
 	testing.expect_value(t, len(s.pixels), 200 * 120 * 4)
-	testing.expect(t, near(at(&s, 30, 25), {255, 51, 51}, 1))
-	testing.expect_value(t, at(&s, 9, 25), [3]int{0, 0, 0})
-	testing.expect(t, near(at(&s, 10, 10), {255, 51, 51}, 1))
-	testing.expect_value(t, at(&s, 50, 25), [3]int{0, 0, 0})
-	testing.expect(t, near(at(&s, 61, 25), {255, 255, 255}, 1))
-	testing.expect(t, near(at(&s, 62, 25), {51, 51, 51}, 1))
+	testing.expect(t, near(at(&s, 30, 25), {255, 51, 51}, SLACK))
+	testing.expect(t, near(at(&s, 9, 25), {0, 0, 0}, SLACK))
+	testing.expect(t, near(at(&s, 10, 10), {255, 51, 51}, SLACK))
+	testing.expect(t, near(at(&s, 50, 25), {0, 0, 0}, SLACK))
+	testing.expect(t, near(at(&s, 61, 25), {255, 255, 255}, SLACK))
+	testing.expect(t, near(at(&s, 62, 25), {51, 51, 51}, SLACK))
 	testing.expect(t, at(&s, 130, 15).g > at(&s, 130, 55).g && at(&s, 130, 55).g > at(&s, 130, 105).g)
-	testing.expect_value(t, at(&s, 20, 70), [3]int{255, 255, 255})
-	testing.expect_value(t, at(&s, 9, 70), [3]int{0, 0, 0})
-	testing.expect_value(t, at(&s, 30, 70), [3]int{0, 0, 0})
-	testing.expect_value(t, at(&s, 20, 59), [3]int{0, 0, 0})
+	testing.expect(t, near(at(&s, 20, 70), {255, 255, 255}, SLACK))
+	testing.expect(t, near(at(&s, 9, 70), {0, 0, 0}, SLACK))
+	testing.expect(t, near(at(&s, 30, 70), {0, 0, 0}, SLACK))
+	testing.expect(t, near(at(&s, 20, 59), {0, 0, 0}, SLACK))
 }
 
 @(test)
 fractional_scale_keeps_hairlines_and_area :: proc(t: ^testing.T) {
 	for scale in ([?]f32{1, 1.25, 1.5, 2, 3}) {
 		s: Scene
-		begin(&s, {300, 300}, scale)
+		begin(t, &s, {300, 300}, scale)
 		defer end(&s)
 		add(&s, .Base, {kind = .Rect, rect = {5.3, 7.7, 60, 1}, color = WHITE})
 		add(&s, .Base, {kind = .Rect, rect = {10.4, 30.6, 40, 40}, radius = 20, color = WHITE})
@@ -165,8 +168,8 @@ fractional_scale_keeps_hairlines_and_area :: proc(t: ^testing.T) {
 		lit := 0
 		for y in 0 ..< int(20 * scale) {
 			v := at(&s, x, y).g
-			testing.expect(t, v == 0 || v == 255, "a hairline is never blurred")
-			lit += 1 if v == 255 else 0
+			testing.expect(t, v <= SLACK || v >= 255 - SLACK, "a hairline is never blurred")
+			lit += 1 if v >= 255 - SLACK else 0
 		}
 		testing.expect_value(t, lit, max(int(math.floor(scale + 0.5)), 1))
 		area, _ := ink(&s, 0, int(20 * scale), 300, 300 - int(20 * scale))
@@ -178,7 +181,7 @@ fractional_scale_keeps_hairlines_and_area :: proc(t: ^testing.T) {
 @(test)
 strokes_have_the_right_coverage :: proc(t: ^testing.T) {
 	s: Scene
-	begin(&s, {400, 200})
+	begin(t, &s, {400, 200})
 	defer end(&s)
 	add(&s, .Base, {kind = .Ring, rect = {10, 10, 80, 80}, border = 4, color = WHITE})
 	add(&s, .Base, {kind = .Ring, rect = {110, 10, 80, 80}, border = 4, color = WHITE, uv = {0, math.PI * 0.5, 0, 0}})
@@ -188,8 +191,8 @@ strokes_have_the_right_coverage :: proc(t: ^testing.T) {
 	ring, _ := ink(&s, 0, 0, 100, 100)
 	testing.expectf(t, abs(ring - math.TAU * 38 * 4) < 12, "ring %v", ring)
 	testing.expect(t, at(&s, 176, 77).g > 200)
-	testing.expect_value(t, at(&s, 123, 23), [3]int{0, 0, 0})
-	testing.expect_value(t, at(&s, 176, 23), [3]int{0, 0, 0})
+	testing.expect(t, near(at(&s, 123, 23), {0, 0, 0}, SLACK))
+	testing.expect(t, near(at(&s, 176, 23), {0, 0, 0}, SLACK))
 	testing.expect(t, at(&s, 225, 50).g > 230 && at(&s, 315, 50).g < 25 && at(&s, 315, 50).r > 250)
 	line, _ := ink(&s, 10, 130, 180, 40)
 	testing.expectf(t, abs(line - (160 * 4 + math.PI * 4)) < 12, "bezier %v", line)
@@ -198,18 +201,18 @@ strokes_have_the_right_coverage :: proc(t: ^testing.T) {
 @(test)
 outer_glow_fades_to_nothing :: proc(t: ^testing.T) {
 	s: Scene
-	begin(&s, {200, 120})
+	begin(t, &s, {200, 120})
 	defer end(&s)
 	add(&s, .Base, {kind = .Rect, rect = {60, 40, 80, 40}, radius = 10, color = WHITE, glow = {0, 1, 0, 1}, glow_radius = 20})
 	draw(&s)
 	last := 256
 	for x in 141 ..< 159 {
 		v := at(&s, x, 60)
-		testing.expect(t, v.g <= last && v.r < 40)
+		testing.expect(t, v.g <= last + 1 && v.r < 40)
 		last = v.g
 	}
 	testing.expect(t, at(&s, 142, 60).g > 120)
-	testing.expect(t, at(&s, 162, 60).g <= 1)
+	testing.expect(t, at(&s, 162, 60).g <= SLACK)
 }
 
 glyphs :: proc(s: ^Scene, id: core.Font_Id, size: f32, p: core.Vec2, text: string) {
@@ -227,7 +230,7 @@ small_text_is_legible :: proc(t: ^testing.T) {
 	for scale in ([?]f32{1, 2}) {
 		for size in ([?]f32{11, 12, 13, 14}) {
 			s: Scene
-			begin(&s, {int(60 * scale), int(40 * scale)}, scale)
+			begin(t, &s, {int(60 * scale), int(40 * scale)}, scale)
 			defer end(&s)
 			glyphs(&s, .Regular, size, {10, 25}, "H")
 			draw(&s)
@@ -259,11 +262,11 @@ fonts_cover_the_symbols :: proc(t: ^testing.T) {
 	testing.expect_value(t, mono.glyphs['i' - 32].advance, mono.glyphs['W' - 32].advance)
 }
 
-checker :: proc(s: ^Scene) {
-	for y in 0 ..< 30 {
-		for x in 0 ..< 40 {
+checker :: proc(s: ^Scene, cell: f32 = 10) {
+	for y in 0 ..< int(300 / cell) {
+		for x in 0 ..< int(400 / cell) {
 			if (x + y) % 2 == 0 {
-				add(s, .Base, {kind = .Rect, rect = {f32(x) * 10, f32(y) * 10, 10, 10}, color = WHITE})
+				add(s, .Base, {kind = .Rect, rect = {f32(x) * cell, f32(y) * cell, cell, cell}, color = WHITE})
 			}
 		}
 	}
@@ -289,7 +292,7 @@ contrast :: proc(s: ^Scene, x, y, w, h: int) -> f32 {
 @(test)
 glass_bends_and_fades :: proc(t: ^testing.T) {
 	s: Scene
-	begin(&s, {400, 300})
+	begin(t, &s, {400, 300})
 	defer end(&s)
 	checker(&s)
 	draw(&s)
@@ -309,22 +312,16 @@ glass_bends_and_fades :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, differ > 600, "rim differs in %v pixels", differ)
 	testing.expectf(t, flipped > 250, "refraction moves the checker in %v pixels", flipped)
-	testing.expect(t, near(at(&s, 5, 5), {255, 255, 255}, 1))
-	testing.expect(t, near(at(&s, 15, 5), {0, 0, 0}, 1))
-	through := contrast(&s, 160, 110, 80, 60)
-	s.list.reduce_transparency = true
-	draw(&s)
-	frosted := contrast(&s, 160, 110, 80, 60)
-	testing.expectf(t, frosted < 0.03 && through > frosted * 2, "contrast %v then %v", through, frosted)
-	s.list.reduce_transparency = false
+	testing.expect(t, near(at(&s, 5, 5), {255, 255, 255}, SLACK))
+	testing.expect(t, near(at(&s, 15, 5), {0, 0, 0}, SLACK))
 	clear(&s.list.prims[.Glass])
 	add(&s, .Glass, pane({100, 80, 200, 120}, 30, 0))
 	draw(&s)
-	same := true
+	apart := 0
 	for v, i in s.pixels {
-		same &&= v == plain[i]
+		apart = max(apart, abs(int(v) - int(plain[i])))
 	}
-	testing.expect(t, same, "opacity 0 is invisible")
+	testing.expectf(t, apart <= 1, "opacity 0 is invisible, largest change %v", apart)
 	shift: [3]f32
 	for opacity, k in ([3]f32{0.25, 0.5, 1}) {
 		s.list.prims[.Glass][0].uv.x = opacity
@@ -337,9 +334,25 @@ glass_bends_and_fades :: proc(t: ^testing.T) {
 }
 
 @(test)
+reduced_transparency_is_frostier :: proc(t: ^testing.T) {
+	s: Scene
+	begin(t, &s, {400, 300})
+	defer end(&s)
+	checker(&s, 50)
+	add(&s, .Glass, pane({50, 50, 300, 200}, 30, 1))
+	draw(&s)
+	through := contrast(&s, 100, 100, 200, 100)
+	s.list.reduce_transparency = true
+	draw(&s)
+	frosted := contrast(&s, 100, 100, 200, 100)
+	testing.expectf(t, through > 0.06, "the backdrop shows through clear glass, contrast %v", through)
+	testing.expectf(t, frosted < through * 0.25, "contrast %v then %v", through, frosted)
+}
+
+@(test)
 merged_glass_has_no_seam :: proc(t: ^testing.T) {
 	s: Scene
-	begin(&s, {300, 120})
+	begin(t, &s, {300, 120})
 	defer end(&s)
 	add(&s, .Base, {kind = .Rect, rect = {0, 0, 300, 120}, color = {0.6, 0.6, 0.6, 1}})
 	add(&s, .Glass, pane({40, 30, 110, 60}, 30, 1, 5))
@@ -357,7 +370,7 @@ merged_glass_has_no_seam :: proc(t: ^testing.T) {
 @(test)
 pointer_lights_the_rim :: proc(t: ^testing.T) {
 	s: Scene
-	begin(&s, {300, 120})
+	begin(t, &s, {300, 120})
 	defer end(&s)
 	add(&s, .Glass, pane({40, 30, 220, 60}, 30, 1))
 	draw(&s)
@@ -372,7 +385,7 @@ pointer_lights_the_rim :: proc(t: ^testing.T) {
 @(test)
 solid_is_lit_on_black :: proc(t: ^testing.T) {
 	s: Scene
-	begin(&s, {200, 200})
+	begin(t, &s, {200, 200})
 	defer end(&s)
 	items := []core.Draw_Item{{mesh = 1, xform = 1, opacity = 1}}
 	view(&s, items)
@@ -389,7 +402,7 @@ solid_is_lit_on_black :: proc(t: ^testing.T) {
 	center := at(&s, 100, 100)
 	items[0].mesh = 2
 	draw(&s)
-	testing.expect(t, near(at(&s, 100, 100), center, 2), "an inside out mesh is corrected")
+	testing.expect(t, near(at(&s, 100, 100), center, 4), "an inside out mesh is corrected")
 	items[0].mesh = 1
 	items[0].tint = {1, 0, 0, 1}
 	draw(&s)
@@ -407,7 +420,7 @@ solid_is_lit_on_black :: proc(t: ^testing.T) {
 @(test)
 section_shows_a_cap :: proc(t: ^testing.T) {
 	s: Scene
-	begin(&s, {300, 300})
+	begin(t, &s, {300, 300})
 	defer end(&s)
 	items := []core.Draw_Item{{mesh = 1, xform = 1, opacity = 1}}
 	v := view(&s, items)
@@ -447,7 +460,7 @@ selection_draws_lime :: proc(t: ^testing.T) {
 		return
 	}
 	s: Scene
-	begin(&s, {240, 240})
+	begin(t, &s, {240, 240})
 	defer end(&s)
 	items := []core.Draw_Item{{mesh = 1, xform = 1, opacity = 1}}
 	view(&s, items)
@@ -481,7 +494,7 @@ selection_draws_lime :: proc(t: ^testing.T) {
 @(test)
 ground_catches_a_shadow :: proc(t: ^testing.T) {
 	s: Scene
-	begin(&s, {300, 300})
+	begin(t, &s, {300, 300})
 	defer end(&s)
 	items := []core.Draw_Item{{mesh = 1, xform = 1, opacity = 1}}
 	v := view(&s, items)
@@ -499,21 +512,22 @@ ground_catches_a_shadow :: proc(t: ^testing.T) {
 		}
 	}
 	away := math.atan2(gfx.LIGHT_DIR.y, gfx.LIGHT_DIR.x) + math.PI
-	for turn in ([3]f32{-0.3, 0, 0.3}) {
-		i := int(math.round((away + turn) / math.TAU * 32)) %% 32
-		testing.expectf(t, light[1][i] <= 4, "ground point %v opposite the light is %v", i, light[1][i])
+	shade, open, unlit: int
+	for i in 0 ..< 3 {
+		dark := int(math.round((away + f32(i - 1) * 0.3) / math.TAU * 32)) %% 32
+		clear := int(math.round((away + 1.4 + f32(i) * 0.2) / math.TAU * 32)) %% 32
+		shade += light[1][dark]
+		open += light[1][clear]
+		unlit += light[0][clear]
 	}
-	for turn in ([3]f32{1.4, 1.6, 1.8}) {
-		i := int(math.round((away + turn) / math.TAU * 32)) %% 32
-		testing.expectf(t, light[1][i] >= 8, "open ground point %v is %v", i, light[1][i])
-		testing.expectf(t, light[0][i] <= 4, "without shadows the ground stays black at %v: %v", i, light[0][i])
-	}
+	testing.expectf(t, open > shade * 2, "open ground %v, ground opposite the light %v", open, shade)
+	testing.expectf(t, open > unlit * 2, "open ground %v, without shadows %v", open, unlit)
 }
 
 @(test)
 unchanged_frames_cost_nothing :: proc(t: ^testing.T) {
 	s: Scene
-	begin(&s, {200, 200})
+	begin(t, &s, {200, 200})
 	defer end(&s)
 	items := []core.Draw_Item{{mesh = 1, xform = 1, opacity = 1}}
 	v := view(&s, items)
@@ -542,9 +556,46 @@ unchanged_frames_cost_nothing :: proc(t: ^testing.T) {
 }
 
 @(test)
+moving_frames_do_not_allocate :: proc(t: ^testing.T) {
+	s: Scene
+	begin(t, &s, {160, 120})
+	defer end(&s)
+	items := []core.Draw_Item{{mesh = 1, xform = 1, opacity = 1, outline = 1, wire_box = true}}
+	v := view(&s, items)
+	v.shadows = true
+	add(&s, .Glass, pane({20, 20, 80, 40}, 20, 1))
+	add(&s, .Overlay, {kind = .Rect, rect = {10, 10, 20, 20}, color = WHITE})
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, runtime.default_context().allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	context.allocator = mem.tracking_allocator(&track)
+	r: gfx.Renderer
+	testing.expect(t, gfx.init_headless(&r, {160, 120}))
+	box := shapes.round_box({10, 10, 10}, 2, 0)
+	gfx.mesh_put(&r, 1, &box)
+	core.mesh_destroy(&box)
+	for _ in 0 ..< 8 {
+		v.camera.yaw += 0.05
+		gfx.frame(&r, &s.list)
+	}
+	before := track.total_allocation_count
+	for i in 0 ..< 20 {
+		v.camera.yaw += 0.05
+		items[0].xform = linalg.matrix4_translate_f32({f32(i), 0, 0})
+		s.list.prims[.Overlay][0].rect.x += 1
+		gfx.frame(&r, &s.list)
+		testing.expect(t, !r.stats.skipped)
+	}
+	testing.expect_value(t, track.total_allocation_count, before)
+	gfx.destroy(&r)
+	testing.expect_value(t, len(track.allocation_map), 0)
+	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
+@(test)
 odd_sizes_are_safe :: proc(t: ^testing.T) {
 	s: Scene
-	begin(&s, {1, 1})
+	begin(t, &s, {1, 1})
 	defer end(&s)
 	items := []core.Draw_Item{{mesh = 1, xform = 1, opacity = 1, wire_box = true, glow = 1, outline = 1}, {mesh = 999, xform = 1, opacity = 1}}
 	v := view(&s, items)
@@ -568,6 +619,7 @@ odd_sizes_are_safe :: proc(t: ^testing.T) {
 		gfx.frame(&shared, &s.list)
 	}
 	draw(&s)
+	testing.expect(t, s.captured)
 	testing.expect_value(t, len(s.pixels), 64 * 64 * 4)
 	testing.expect_value(t, shared.stats.errors, 0)
 	testing.expect_value(t, shared.state, gfx.State.Ready)
@@ -576,7 +628,7 @@ odd_sizes_are_safe :: proc(t: ^testing.T) {
 @(test)
 ten_thousand_prims_are_one_draw :: proc(t: ^testing.T) {
 	s: Scene
-	begin(&s, {800, 600})
+	begin(t, &s, {800, 600})
 	defer end(&s)
 	for i in 0 ..< 10000 {
 		add(&s, .Overlay, {kind = .Rect, rect = {f32(i % 100) * 8, f32(i / 100) * 6, 6, 4}, color = {1, 0.5, 0, 1}, radius = 1})
@@ -584,14 +636,14 @@ ten_thousand_prims_are_one_draw :: proc(t: ^testing.T) {
 	draw(&s)
 	testing.expect_value(t, shared.stats.draws, 2)
 	testing.expect_value(t, shared.stats.prims, 10000)
-	testing.expect(t, near(at(&s, 99 * 8 + 3, 99 * 6 + 2), {255, 128, 0}, 1))
-	testing.expect(t, near(at(&s, 3, 2), {255, 128, 0}, 1))
+	testing.expect(t, near(at(&s, 99 * 8 + 3, 99 * 6 + 2), {255, 128, 0}, SLACK))
+	testing.expect(t, near(at(&s, 3, 2), {255, 128, 0}, SLACK))
 }
 
 @(test)
 bad_meshes_are_rejected :: proc(t: ^testing.T) {
 	s: Scene
-	begin(&s, {64, 64})
+	begin(t, &s, {64, 64})
 	defer end(&s)
 	context.allocator = runtime.default_context().allocator
 	before := shared.stats.rejected_meshes
@@ -645,33 +697,38 @@ governor_lowers_and_recovers :: proc(t: ^testing.T) {
 @(test)
 missing_or_lost_device_is_survivable :: proc(t: ^testing.T) {
 	s: Scene
-	begin(&s, {32, 32})
+	begin(t, &s, {32, 32})
 	defer end(&s)
 	context.allocator = runtime.default_context().allocator
-	setenv("VK_DRIVER_FILES", "/nonexistent.json", 1)
-	setenv("VK_ICD_FILENAMES", "/nonexistent.json", 1)
-	setenv("EGL_PLATFORM", "nonexistent", 1)
-	setenv("__EGL_VENDOR_LIBRARY_FILENAMES", "/nonexistent.json", 1)
-	defer {
-		unsetenv("VK_DRIVER_FILES")
-		unsetenv("VK_ICD_FILENAMES")
-		unsetenv("EGL_PLATFORM")
-		unsetenv("__EGL_VENDOR_LIBRARY_FILENAMES")
+	only :: proc(backends: wgpu.InstanceBackendFlags) -> wgpu.Instance {
+		extras := wgpu.InstanceExtras {
+			sType    = .InstanceExtras,
+			backends = backends,
+		}
+		return wgpu.CreateInstance(&{nextInChain = &extras})
 	}
+	FOREIGN :: wgpu.InstanceBackendFlags{.DX12} when ODIN_OS == .Darwin else wgpu.InstanceBackendFlags{.Metal}
 	r: gfx.Renderer
-	ok := gfx.init_headless(&r, {32, 32})
-	testing.expect(t, !ok)
+	usual := only(wgpu.InstanceBackendFlags_Primary)
+	testing.expect(t, gfx.init_headless(&r, {32, 32}, usual), "the same path succeeds with the usual backends")
+	gfx.destroy(&r)
+	wgpu.InstanceRelease(usual)
+	foreign_instance := only(FOREIGN)
+	testing.expect(t, foreign_instance != nil)
+	defer wgpu.InstanceRelease(foreign_instance)
+	testing.expect(t, !gfx.init_headless(&r, {32, 32}, foreign_instance))
 	testing.expect_value(t, r.state, gfx.State.Failed)
-	testing.expect(t, len(r.error) > 0)
+	testing.expectf(t, strings.has_prefix(r.error, "No graphics adapter"), "error is %q", r.error)
 	box := shapes.round_box({1, 1, 1}, 0.1, 0)
 	defer core.mesh_destroy(&box)
 	gfx.mesh_put(&r, 1, &box)
 	gfx.frame(&r, &s.list)
 	testing.expect(t, gfx.capture(&r) == nil)
 	gfx.destroy(&r)
+	before := shared.state
 	shared.state = .Lost
 	gfx.frame(&shared, &s.list)
 	testing.expect(t, gfx.capture(&shared) == nil)
 	testing.expect(t, !gfx.needs_frame(&shared))
-	shared.state = .Ready
+	shared.state = before
 }

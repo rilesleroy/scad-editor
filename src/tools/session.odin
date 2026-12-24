@@ -39,6 +39,7 @@ State :: struct {
 	top:        u64,
 	gesture:    int,
 	gesture_on: bool,
+	checks_due: bool,
 	masses:     map[u64]Mass_Entry,
 	gaps:       map[[4]u64]f64,
 	files:      [dynamic]Export_File,
@@ -133,6 +134,11 @@ rebuild :: proc(s: ^core.Session) {
 	st := state_of(s)
 	next := lang.evaluate(&s.doc, st.allocator)
 	if next != nil {
+		for p in next.parts {
+			if p.board >= 0 && p.board < len(next.boards) {
+				next.boards[p.board].xform = p.xform
+			}
+		}
 		ecad.resolve(next)
 	}
 	if s.scene != nil && s.scene != st.held {
@@ -152,6 +158,7 @@ refresh :: proc(s: ^core.Session) {
 	ensure_state(s)
 	rebuild(s)
 	run_check_queries(s)
+	state_of(s).checks_due = false
 	prune_selection(s)
 }
 
@@ -258,6 +265,15 @@ gesture_end :: proc(s: ^core.Session) {
 	st.gesture = max(0, st.gesture - 1)
 	if st.gesture == 0 {
 		st.gesture_on = false
+		settle_checks(s)
+	}
+}
+
+settle_checks :: proc(s: ^core.Session) {
+	st := state_of(s)
+	if st.checks_due {
+		st.checks_due = false
+		run_check_queries(s)
 	}
 }
 
@@ -364,6 +380,27 @@ rejection :: proc(s: ^core.Session, t: ^core.Tool, errors: []core.Diag) -> core.
 	return {ok = false, message = fmt.tprintf("Nothing was changed: %s%s.%s", strings.clone(diag_text(first), context.temp_allocator), place, more), json = json_text(&j)}
 }
 
+t_ignores_locks :: proc(t: ^core.Tool) -> bool {
+	switch t.name {
+	case "set_locked", "replace_source", "clear_model":
+		return true
+	}
+	return false
+}
+
+locked_change :: proc(before, after: ^core.Document) -> core.Node_Id {
+	for &n, i in before.nodes {
+		id := core.Node_Id(i)
+		if .Locked not_in n.flags || !alive(before, id) {
+			continue
+		}
+		if !alive(after, id) || node_source(before, id) != node_source(after, id) {
+			return id
+		}
+	}
+	return core.NONE_NODE
+}
+
 transact :: proc(s: ^core.Session, t: ^core.Tool, args: []core.Arg) -> core.Tool_Result {
 	st := state_of(s)
 	ensure_scene(s)
@@ -372,6 +409,11 @@ transact :: proc(s: ^core.Session, t: ^core.Tool, args: []core.Arg) -> core.Tool
 	st.held = s.scene
 	r := t.run(s, args)
 	touched := r.changed || s.doc.revision != before.doc.revision
+	if r.ok && touched && !t_ignores_locks(t) {
+		if held := locked_change(&before.doc, &s.doc); held != core.NONE_NODE {
+			r = failf("%s is locked, so nothing was changed. Unlock it with set_locked first.", capital(display_name(&before.doc, held)))
+		}
+	}
 	if r.ok && touched {
 		if s.doc.revision == before.doc.revision {
 			bump(s)
@@ -425,7 +467,11 @@ transact :: proc(s: ^core.Session, t: ^core.Tool, args: []core.Arg) -> core.Tool
 	}
 	r.changed = true
 	prune_selection(s)
-	run_check_queries(s)
+	if st.gesture > 0 {
+		st.checks_due = true
+	} else {
+		run_check_queries(s)
+	}
 	return r
 }
 
@@ -456,6 +502,7 @@ call :: proc(s: ^core.Session, name: string, args: []core.Arg) -> core.Tool_Resu
 		return own_result(transact(s, t, list))
 	}
 	ensure_scene(s)
+	settle_checks(s)
 	return own_result(t.run(s, list))
 }
 

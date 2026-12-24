@@ -1,5 +1,6 @@
 package test_ecad
 
+import "base:runtime"
 import "core:math"
 import "core:mem/virtual"
 import "core:strings"
@@ -21,7 +22,7 @@ part :: proc(b: ^core.Board_Out, name, footprint: string, at: core.Vec2 = {}, ro
 }
 
 net :: proc(b: ^core.Board_Out, name: string, pins: ..string) -> int {
-	refs := make([]core.Pin_Ref, len(pins), context.temp_allocator)
+	refs := make([]core.Pin_Ref, len(pins), runtime.heap_allocator())
 	for p, i in pins {
 		refs[i] = pin(p)
 	}
@@ -30,7 +31,7 @@ net :: proc(b: ^core.Board_Out, name: string, pins: ..string) -> int {
 }
 
 trace :: proc(b: ^core.Board_Out, net: int, width: f32, layer: int, path: ..core.Vec2) {
-	points := make([]core.Vec2, len(path), context.temp_allocator)
+	points := make([]core.Vec2, len(path), runtime.heap_allocator())
 	copy(points, path)
 	append(&b.traces, core.Trace_Out{node = core.Node_Id(2000 + len(b.traces)), net = net, layer = layer, width = width, path = points})
 }
@@ -40,7 +41,7 @@ via :: proc(b: ^core.Board_Out, net: int, at: core.Vec2, d: f32 = 0.6, drill: f3
 }
 
 zone :: proc(b: ^core.Board_Out, net: int, layer: int, clearance: f32, points: ..core.Vec2) {
-	list := make([]core.Vec2, len(points), context.temp_allocator)
+	list := make([]core.Vec2, len(points), runtime.heap_allocator())
 	copy(list, points)
 	append(&b.zones, core.Zone_Out{node = core.Node_Id(4000 + len(b.zones)), net = net, layer = layer, clearance = clearance, points = list})
 }

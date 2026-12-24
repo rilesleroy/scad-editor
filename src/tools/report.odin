@@ -599,6 +599,9 @@ tree_json :: proc(j: ^Json, d: ^core.Document, id: core.Node_Id, depth: int, lef
 	if .Hidden in d.nodes[id].flags {
 		json_bool(j, "hidden", true)
 	}
+	if .Locked in d.nodes[id].flags {
+		json_bool(j, "locked", true)
+	}
 	if d.nodes[id].first_prop != core.NONE_PROP {
 		json_open(j, '{', "fields")
 		for p := d.nodes[id].first_prop; p != core.NONE_PROP; p = d.props[p].next {

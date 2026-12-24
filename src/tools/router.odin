@@ -1,6 +1,5 @@
 package tools
 
-import "core:container/priority_queue"
 import "core:fmt"
 import "core:math"
 import "core:math/linalg"
@@ -49,12 +48,17 @@ Router :: struct {
 	via_drill: f32,
 	clearance: f32,
 	edge:      f32,
+	margin:    f32,
+	ring:      [RING][dynamic]Front,
 }
 
 Front :: struct {
 	cost: u32,
 	cell: i32,
 }
+
+RING :: 256
+VIA_COST :: 160
 
 segment_point :: proc(p, a, b: core.Vec2) -> (core.Vec2, f32) {
 	ab := b - a
@@ -176,6 +180,9 @@ router_free :: proc(r: ^Router) {
 	delete(r.owner)
 	delete(r.traces)
 	delete(r.vias)
+	for q in r.ring {
+		delete(q)
+	}
 }
 
 cell_at :: proc(r: ^Router, p: core.Vec2) -> (x, y: int) {
@@ -237,11 +244,9 @@ planes_of :: proc(r: ^Router, layer: int) -> [2]bool {
 
 router_obstacles :: proc(r: ^Router, net: int, width: f32) {
 	plane := r.nx * r.ny
-	for i in 0 ..< plane {
-		r.blocked[i] = r.outside[i]
-		r.blocked[plane + i] = r.outside[i]
-		r.via_stop[i] = r.outside[i]
-	}
+	copy(r.blocked[:plane], r.outside)
+	copy(r.blocked[plane:], r.outside)
+	copy(r.via_stop, r.outside)
 	b := r.b
 	for &p in b.pads {
 		reach := linalg.length(p.size) / 2
@@ -279,8 +284,7 @@ router_obstacles :: proc(r: ^Router, net: int, width: f32) {
 			if v.net != net {
 				stamp_stroke(r, {true, true}, v.at, v.at, v.d / 2, width)
 			} else {
-				s := Stroke{v.at, v.at}
-				stamp(r, r.via_stop, v.at, v.at, v.drill / 2 + r.via_drill / 2 + 0.25, &s, stroke_distance)
+				stop_near_via(r, v)
 			}
 		}
 	}
@@ -290,9 +294,18 @@ router_obstacles :: proc(r: ^Router, net: int, width: f32) {
 	}
 }
 
+stop_near_via :: proc(r: ^Router, v: core.Via_Out) {
+	s := Stroke{v.at, v.at}
+	stamp(r, r.via_stop, v.at, v.at, v.drill / 2 + r.via_drill / 2 + 0.25, &s, stroke_distance)
+}
+
 router_outside :: proc(r: ^Router, width: f32) {
 	half := r.b.size / 2
 	margin := r.edge + max(width, r.via_d) / 2
+	if margin == r.margin {
+		return
+	}
+	r.margin = margin
 	for i in 0 ..< r.nx * r.ny {
 		p := cell_point(r, i)
 		away := p - r.center
@@ -507,12 +520,12 @@ anchor :: proc(r: ^Router, c: Copper, p: core.Vec2) -> core.Vec2 {
 	return p
 }
 
-front_less :: proc(a, b: Front) -> bool {
-	return a.cost < b.cost
+front_push :: #force_inline proc(r: ^Router, estimate, cost: u32, cell: int) {
+	append(&r.ring[estimate % RING], Front{cost, i32(cell)})
 }
 
-front_swap :: proc(q: []Front, i, k: int) {
-	q[i], q[k] = q[k], q[i]
+octile :: #force_inline proc "contextless" (dx, dy: int) -> u32 {
+	return u32(10 * max(dx, dy) + 4 * min(dx, dy))
 }
 
 route_join :: proc(r: ^Router, net: int, width: f32, list: []Copper) -> bool {
@@ -529,56 +542,107 @@ route_join :: proc(r: ^Router, net: int, width: f32, list: []Copper) -> bool {
 		r.cost[i] = max(u32)
 		r.from[i] = -1
 	}
-	queue: priority_queue.Priority_Queue(Front)
-	priority_queue.init(&queue, front_less, front_swap, 1024)
-	defer priority_queue.destroy(&queue)
+	for &q in r.ring {
+		clear(&q)
+	}
+	lo, hi := [2]int{max(int), max(int)}, [2]int{-1, -1}
+	open := 0
+	for i in 0 ..< total {
+		o := r.owner[i]
+		if o >= 0 && list[o].cluster != first {
+			at := [2]int{i % plane % r.nx, i % plane / r.nx}
+			lo, hi = {min(lo.x, at.x), min(lo.y, at.y)}, {max(hi.x, at.x), max(hi.y, at.y)}
+		}
+	}
+	if hi.x < 0 {
+		return false
+	}
+	least := max(u32)
 	for i in 0 ..< total {
 		o := r.owner[i]
 		if o >= 0 && list[o].cluster == first {
+			x, y := i % plane % r.nx, i % plane / r.nx
 			r.cost[i] = 0
-			priority_queue.push(&queue, Front{0, i32(i)})
+			least = min(least, octile(max(lo.x - x, x - hi.x, 0), max(lo.y - y, y - hi.y, 0)))
+		}
+	}
+	waiting := make([dynamic]Front, 0, 256, context.temp_allocator)
+	for i in 0 ..< total {
+		if r.cost[i] == 0 {
+			x, y := i % plane % r.nx, i % plane / r.nx
+			h := octile(max(lo.x - x, x - hi.x, 0), max(lo.y - y, y - hi.y, 0))
+			if h < least + RING {
+				front_push(r, h, 0, i)
+				open += 1
+			} else {
+				append(&waiting, Front{h, i32(i)})
+			}
 		}
 	}
 	goal := -1
-	VIA_COST :: 160
-	for priority_queue.len(queue) > 0 {
-		f := priority_queue.pop(&queue)
-		i := int(f.cell)
-		if f.cost != r.cost[i] {
-			continue
-		}
-		o := r.owner[i]
-		if o >= 0 && list[o].cluster != first {
-			goal = i
-			break
-		}
-		l, k := i / plane, i % plane
-		x, y := k % r.nx, k / r.nx
-		for dy in -1 ..= 1 {
-			for dx in -1 ..= 1 {
-				if (dx == 0 && dy == 0) || x + dx < 0 || y + dy < 0 || x + dx >= r.nx || y + dy >= r.ny {
-					continue
-				}
-				n := l * plane + (y + dy) * r.nx + x + dx
-				no := r.owner[n]
-				if r.blocked[n] && (no < 0 || list[no].kind != .Pad) {
-					continue
-				}
-				price := f.cost + (14 if dx != 0 && dy != 0 else 10)
-				if price < r.cost[n] {
-					r.cost[n] = price
-					r.from[n] = i32(i)
-					priority_queue.push(&queue, Front{price, i32(n)})
-				}
+	search: for now := least; open > 0 || len(waiting) > 0; now += 1 {
+		for i := 0; i < len(waiting); {
+			if waiting[i].cost < now + RING {
+				front_push(r, waiting[i].cost, 0, int(waiting[i].cell))
+				open += 1
+				unordered_remove(&waiting, i)
+			} else {
+				i += 1
 			}
 		}
-		if r.layers == 2 && !r.via_stop[k] {
-			n := (1 - l) * plane + k
-			price := f.cost + VIA_COST
-			if !r.blocked[n] && price < r.cost[n] {
-				r.cost[n] = price
-				r.from[n] = i32(i)
-				priority_queue.push(&queue, Front{price, i32(n)})
+		bucket := &r.ring[now % RING]
+		for len(bucket) > 0 {
+			f := pop(bucket)
+			open -= 1
+			i := int(f.cell)
+			if f.cost != r.cost[i] {
+				continue
+			}
+			o := r.owner[i]
+			if o >= 0 && list[o].cluster != first {
+				goal = i
+				break search
+			}
+			l := 1 if i >= plane else 0
+			k := i - l * plane
+			y := k / r.nx
+			x := k - y * r.nx
+			for dy in -1 ..= 1 {
+				ny := y + dy
+				if ny < 0 || ny >= r.ny {
+					continue
+				}
+				for dx in -1 ..= 1 {
+					nx := x + dx
+					if (dx == 0 && dy == 0) || nx < 0 || nx >= r.nx {
+						continue
+					}
+					n := l * plane + ny * r.nx + nx
+					price := f.cost + (14 if dx != 0 && dy != 0 else 10)
+					if price >= r.cost[n] {
+						continue
+					}
+					if r.blocked[n] {
+						no := r.owner[n]
+						if no < 0 || list[no].kind != .Pad {
+							continue
+						}
+					}
+					r.cost[n] = price
+					r.from[n] = i32(i)
+					front_push(r, price + octile(max(lo.x - nx, nx - hi.x, 0), max(lo.y - ny, ny - hi.y, 0)), price, n)
+					open += 1
+				}
+			}
+			if r.layers == 2 && !r.via_stop[k] {
+				n := (1 - l) * plane + k
+				price := f.cost + VIA_COST
+				if !r.blocked[n] && price < r.cost[n] {
+					r.cost[n] = price
+					r.from[n] = i32(i)
+					front_push(r, price + octile(max(lo.x - x, x - hi.x, 0), max(lo.y - y, y - hi.y, 0)), price, n)
+					open += 1
+				}
 			}
 		}
 	}
@@ -648,6 +712,8 @@ route_net :: proc(r: ^Router, net: int, width: f32) -> bool {
 		if i > 0 && w == widths[i - 1] {
 			continue
 		}
+		ready := false
+		seen := 0
 		for {
 			list := net_copper(r, net)
 			split := false
@@ -657,7 +723,15 @@ route_net :: proc(r: ^Router, net: int, width: f32) -> bool {
 			if !split {
 				return true
 			}
-			router_obstacles(r, net, w)
+			if !ready {
+				router_obstacles(r, net, w)
+				ready = true
+			} else {
+				for v in r.vias[seen:] {
+					stop_near_via(r, v)
+				}
+			}
+			seen = len(r.vias)
 			mark_copper(r, list)
 			route_join(r, net, w, list) or_break
 		}

@@ -243,6 +243,13 @@ registry_build :: proc() {
 	add_tool(&l, "move_into", "Move a part or shape into another part, group or boolean.", "reparent nest group put inside", run_move_into, true,
 		target("part or shape to move"),
 		plain("parent", .Name, "where it goes, or \"model\" for the top level", true))
+	add_tool(&l, "move_node", "Reorder or reparent an item in the tree, keeping its position fields as written.", "reorder reparent rearrange order before after sequence", run_move_node, true,
+		plain("target", .Name, "item of any kind, by name or #id", true),
+		plain("parent", .Name, "item that will hold it, by name or #id, or \"model\" for the top level", true),
+		plain("before", .Name, "item in that parent it goes in front of; last when omitted"))
+	add_tool(&l, "set_locked", "Lock or unlock an item against edits.", "lock unlock protect freeze pin guard", run_set_locked, true,
+		target("item"),
+		plain("locked", .Bool, "true locks, false unlocks", true))
 	add_tool(&l, "set_visibility", "Hide or show a part, shape, board or component.", "hide show visible invisible reveal unhide isolate", run_set_visibility, true,
 		target("item, or \"all\""),
 		plain("visible", .Bool, "true shows, false hides", true))

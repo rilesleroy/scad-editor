@@ -950,3 +950,69 @@ run_move_into :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
 	choose_only(s, target)
 	return node_result(s, fmt.tprintf("Moved %s into %s.", label, display_name(d, parent)), target)
 }
+
+run_move_node :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
+	c := begin(s, args)
+	d := c.d
+	target := arg_node(&c, "target", EVERYTHING)
+	parent, err := resolve_ref(s, arg_text(&c, "parent"), EVERYTHING + {.Root})
+	complain(&c, err)
+	if c.err != "" {
+		return fail(c.err)
+	}
+	label := display_name(d, target)
+	place := display_name(d, parent)
+	if is_inside(d, parent, target) {
+		return failf("%s cannot go inside itself.", capital(label))
+	}
+	if !core.KINDS[kind_of(d, parent)].children {
+		return failf("%s cannot hold other items. Choose a part, group, boolean, board or \"model\".", capital(place))
+	}
+	before := core.NONE_NODE
+	if has(&c, "before") {
+		before, err = resolve_ref(s, arg_text(&c, "before"), EVERYTHING)
+		complain(&c, err)
+		if c.err != "" {
+			return fail(c.err)
+		}
+		if d.nodes[before].parent != parent {
+			return failf("%s is not directly inside %s, so nothing can go in front of it there.", capital(display_name(d, before)), place)
+		}
+	}
+	stays := d.nodes[target].parent == parent
+	if stays && (before == target || d.nodes[target].next == before) {
+		return answer(fmt.tprintf("%s is already there.", capital(label)), "", target)
+	}
+	if kind_of(d, target) == .Part && !stays && parent != core.ROOT {
+		part_to_group(d, target, parent, before)
+	} else {
+		relocate(d, target, parent, before)
+	}
+	choose_only(s, target)
+	switch {
+	case before != core.NONE_NODE:
+		return node_result(s, fmt.tprintf("Moved %s in front of %s.", label, display_name(d, before)), target)
+	case stays:
+		return node_result(s, fmt.tprintf("Moved %s to the end of %s.", label, place), target)
+	}
+	return node_result(s, fmt.tprintf("Moved %s into %s.", label, place), target)
+}
+
+run_set_locked :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
+	c := begin(s, args)
+	target := arg_node(&c, "target", EVERYTHING)
+	locked := arg_bool(&c, "locked", true)
+	if c.err != "" {
+		return fail(c.err)
+	}
+	label := display_name(c.d, target)
+	if (.Locked in c.d.nodes[target].flags) == locked {
+		return answer(fmt.tprintf("%s is already %s.", capital(label), "locked" if locked else "unlocked"), "", target)
+	}
+	if locked {
+		c.d.nodes[target].flags += {.Locked}
+	} else {
+		c.d.nodes[target].flags -= {.Locked}
+	}
+	return done(fmt.tprintf("%s %s.", "Locked" if locked else "Unlocked", label), target)
+}

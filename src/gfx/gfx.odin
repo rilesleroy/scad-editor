@@ -156,8 +156,8 @@ init :: proc(r: ^Renderer, instance: wgpu.Instance, surface: wgpu.Surface, size:
 	)
 }
 
-init_headless :: proc(r: ^Renderer, size: [2]int) -> bool {
-	init(r, nil, nil, size, nil)
+init_headless :: proc(r: ^Renderer, size: [2]int, instance: wgpu.Instance = nil) -> bool {
+	init(r, instance, nil, size, nil)
 	when ODIN_OS != .JS {
 		for _ in 0 ..< 200 {
 			if r.state != .Starting {
