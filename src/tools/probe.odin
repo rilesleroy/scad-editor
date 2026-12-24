@@ -12,6 +12,7 @@ Mass_Entry :: struct {
 	center:  [3]f64,
 	inertia: [6]f64,
 	bounds:  core.Aabb,
+	rough:   bool,
 }
 
 probe_open :: proc(s: ^core.Session, id: core.Node_Id, inside: bool) -> (^core.Scene, bool) {
@@ -128,17 +129,24 @@ mass_cell :: proc(b: core.Aabb, target := 64) -> f32 {
 	return sdf.auto_cell(b, target)
 }
 
-part_measure :: proc(s: ^core.Session, p: ^core.Part_Out) -> Mass_Entry {
+part_bounds :: proc(s: ^core.Session, p: ^core.Part_Out) -> core.Aabb {
+	return part_measure(s, p, false).bounds
+}
+
+part_measure :: proc(s: ^core.Session, p: ^core.Part_Out, weigh := true) -> Mass_Entry {
 	st := state_of(s)
-	if e, ok := st.masses[p.hash]; ok && p.hash != 0 {
+	if e, ok := st.masses[p.hash]; ok && p.hash != 0 && !(e.rough && weigh) {
 		return e
 	}
 	e := Mass_Entry {
 		bounds = p.tape.bounds,
 	}
 	if len(p.tape.instrs) > 0 && !core.aabb_empty(p.tape.bounds) {
-		props, bounds := sdf.measure(&p.tape, {cell = mass_cell(p.tape.bounds), threads = 1}, 1)
-		if props.volume > 0 && !core.aabb_empty(bounds) {
+		props, bounds, sure := sdf.measure(&p.tape, {cell = mass_cell(p.tape.bounds), threads = 1}, 1, weigh)
+		if !sure {
+			e.rough = true
+			e.bounds = {} if core.aabb_empty(bounds) else bounds
+		} else if props.volume > 0 && !core.aabb_empty(bounds) {
 			e.volume = props.volume
 			e.area = props.area
 			e.center = props.center

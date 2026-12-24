@@ -45,7 +45,7 @@ term_value :: proc(s: ^core.Session, t: core.Check_Term) -> (f64, bool) {
 			}
 			return total, true
 		case:
-			b := part_measure(s, &s.scene.parts[i]).bounds
+			b := part_bounds(s, &s.scene.parts[i])
 			axis := int(t.fn) - int(core.Query_Fn.Size_X)
 			return f64(b.max[axis] - b.min[axis]), true
 		}
@@ -355,7 +355,7 @@ run_measure :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
 			message = fmt.tprintf("The centres of %s and %s are %s mm apart.", p.name, q.name, rounded(r))
 		}
 	case "size":
-		return size_answer(p.name, part_measure(s, p).bounds, p.node)
+		return size_answer(p.name, part_bounds(s, p), p.node)
 	case:
 		volume, area, mass: f64
 		for k in members_of(s.scene, a) {

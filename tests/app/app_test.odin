@@ -6,6 +6,7 @@ import "core:testing"
 import "z:app"
 import "z:brain"
 import "z:core"
+import "z:platform"
 import "z:tools"
 import "z:zcad"
 
@@ -337,7 +338,7 @@ dictation_lands_in_the_prompt :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(source_now(), "sphere("))
 	b.speech = .Unavailable
 	app.voice_toggle(a)
-	testing.expect_value(t, a.sheet, app.Sheet.Settings)
+	testing.expect_value(t, a.sheet, app.Sheet.Settings if platform.SPEECH_KEYED else app.Sheet.None)
 }
 
 @(test)

@@ -63,7 +63,7 @@ sheets_are_measured_from_the_tape :: proc(t: ^testing.T) {
 		}
 		again := sdf.mesher_props(&m, 2)
 		testing.expectf(t, again == got && !near(sdf.mass_props(&m.result, 2).area, area, 0.1), "round %d: a damaged sheet mesh changes the result", round)
-		direct, bounds := sdf.measure(&tape, s, 2)
+		direct, bounds, _ := sdf.measure(&tape, s, 2)
 		testing.expect(t, direct == got && !core.aabb_empty(bounds))
 	}
 }
@@ -79,7 +79,7 @@ measured_inertia_matches_a_plate :: proc(t: ^testing.T) {
 		centre := r.at if round > 0 else [3]f64{3, -2, 1}
 		turn := r.rot if round > 0 else UNIT.rot
 		tape := kit_tape(&k)
-		got, _ := sdf.measure(&tape, {cell = sdf.auto_cell(tape.bounds, MEASURE_CELLS), threads = 1}, 1.5)
+		got, _, _ := sdf.measure(&tape, {cell = sdf.auto_cell(tape.bounds, MEASURE_CELLS), threads = 1}, 1.5)
 		mass := 50 * 30 * 0.02 * 1.5
 		main := [3]f64{mass * (900 + 0.0004) / 12, mass * (2500 + 0.0004) / 12, mass * (2500 + 900) / 12}
 		at := 0
@@ -113,6 +113,29 @@ lost_fins_still_weigh :: proc(t: ^testing.T) {
 		testing.expect(t, m.stats.capped && !m.stats.sheet)
 		got := sdf.mesher_props(&m, 1).volume
 		testing.expectf(t, near(got, 4120, 0.002), "round %d: volume %v want 4120", round, got)
+	}
+}
+
+@(test)
+small_fins_do_not_cost_a_slow_measure :: proc(t: ^testing.T) {
+	seed(t, 114)
+	for round in 0 ..< 4 {
+		k := kit_make({1600, 1600, 1600})
+		defer kit_free(&k)
+		q := placed(&k, random_rigid(20)) if round > 0 else 0
+		join(&k, .Union, shape(&k, .Box, q, 1, 1500, 750, 60, 0), shape(&k, .Box, q, 1, 40, 1, 100, 0))
+		tape := kit_tape(&k)
+		s := sdf.Settings{cell = 24, threads = 1, max_triangles = 30000}
+		m: sdf.Mesher
+		sdf.mesher_init(&m)
+		defer sdf.mesher_free(&m)
+		run_mesher(&m, &k, s)
+		testing.expectf(t, m.stats.capped && !m.stats.sheet, "round %d: %v", round, m.stats)
+		got := sdf.mesher_props(&m, 1)
+		testing.expectf(t, got == sdf.mass_props(&m.result, 1), "round %d: the walls were cast again", round)
+		testing.expectf(t, near(got.volume, 3000 * 1500 * 120, 0.01), "round %d: volume %v", round, got.volume)
+		_, bounds, sure := sdf.measure(&tape, s, 1, false)
+		testing.expect(t, sure && bounds == m.result.bounds)
 	}
 }
 

@@ -10,6 +10,8 @@ MEASURE_PASSES :: 3
 MEASURE_STEPS :: 1 << 13
 MEASURE_WORK :: 1 << 22
 MEASURE_ROOM :: 0.1
+MEASURE_TRUST :: 0.01
+MEASURE_QUICK :: 1 << 13
 MEASURE_LANES :: GRID_BATCHES * W
 
 @(private)
@@ -210,7 +212,7 @@ wall_cast :: proc(p: ^Probe, f: ^Frame, axis, rays: int, relax_step: f32, hits: 
 }
 
 @(private)
-wall_props :: proc(t: ^core.Tape, f: Frame, density: f32) -> (r: core.Mass_Props) {
+wall_props :: proc(t: ^core.Tape, f: Frame, density: f32, rays: int) -> (r: core.Mass_Props) {
 	f := f
 	place := into_frame(&f)
 	p: Probe
@@ -220,7 +222,7 @@ wall_props :: proc(t: ^core.Tape, f: Frame, density: f32) -> (r: core.Mass_Props
 		r.center = f.centre
 		return
 	}
-	return wall_sum(&p, f, 1 / max(t.lipschitz, 1), density)
+	return wall_sum(&p, f, 1 / max(t.lipschitz, 1), density, rays)
 }
 
 @(private)
@@ -279,7 +281,7 @@ shared_volume :: proc(a, b: ^core.Tape, ma, mb: core.Mat4, bounds: core.Aabb) ->
 	if !shared_probe(&fine, a, b, place * ma, place * mb) {
 		return 0
 	}
-	return wall_sum(&fine, f, relax_step, 1).volume
+	return wall_sum(&fine, f, relax_step, 1, MEASURE_RAYS).volume
 }
 
 @(private)
@@ -294,7 +296,7 @@ box_frame :: proc "contextless" (b: core.Aabb) -> (f: Frame) {
 }
 
 @(private)
-wall_sum :: proc(p: ^Probe, f: Frame, relax_step: f32, density: f32) -> (r: core.Mass_Props) {
+wall_sum :: proc(p: ^Probe, f: Frame, relax_step: f32, density: f32, rays: int) -> (r: core.Mass_Props) {
 	f := f
 	r.center = f.centre
 	hits: [dynamic]core.Vec3
@@ -303,7 +305,7 @@ wall_sum :: proc(p: ^Probe, f: Frame, relax_step: f32, density: f32) -> (r: core
 	for pass in 0 ..= MEASURE_PASSES {
 		c = {low = max(f64), high = min(f64)}
 		for axis in 0 ..< 3 {
-			cell := wall_cast(p, &f, axis, MEASURE_RAYS if pass == MEASURE_PASSES else MEASURE_SCOUTS, relax_step, &hits)
+			cell := wall_cast(p, &f, axis, rays if pass == MEASURE_PASSES else MEASURE_SCOUTS, relax_step, &hits)
 			wall_add(p, axis, cell, hits[:], &c)
 		}
 		if pass < MEASURE_PASSES && c.low.x <= c.high.x {
@@ -349,10 +351,28 @@ wall_sum :: proc(p: ^Probe, f: Frame, relax_step: f32, density: f32) -> (r: core
 	return
 }
 
-mesher_props :: proc(m: ^Mesher, density: f32) -> core.Mass_Props {
-	if !m.stats.capped && !m.stats.sheet {
-		return mass_props(&m.result, density)
+@(private)
+mesh_weighs_true :: proc "contextless" (m: ^Mesher, plain: core.Mass_Props) -> bool {
+	if m.stats.sheet {
+		return false
 	}
+	if !m.stats.capped {
+		return true
+	}
+	share := max(f64(m.stats.thin) / f64(max(m.stats.vertices, 1)), f64(m.stats.inward) / f64(max(m.stats.triangles, 1)))
+	return share * plain.area * f64(m.stats.cell) < plain.volume * MEASURE_TRUST
+}
+
+mesher_props :: proc(m: ^Mesher, density: f32, rays := MEASURE_RAYS) -> core.Mass_Props {
+	plain := mass_props(&m.result, density)
+	if mesh_weighs_true(m, plain) {
+		return plain
+	}
+	return walls_weigh(m, density, rays)
+}
+
+@(private)
+walls_weigh :: proc(m: ^Mesher, density: f32, rays: int) -> core.Mass_Props {
 	t := &m.tape
 	if m.stats.sheet {
 		points := make([]core.Vec3, len(m.result.vertices))
@@ -360,17 +380,22 @@ mesher_props :: proc(m: ^Mesher, density: f32) -> core.Mass_Props {
 		for v, i in m.result.vertices {
 			points[i] = v.pos
 		}
-		return wall_props(t, main_axes(points), density)
+		return wall_props(t, main_axes(points), density, rays)
 	}
-	return wall_props(t, box_frame(t.bounds), density)
+	return wall_props(t, box_frame(t.bounds), density, rays)
 }
 
-measure :: proc(t: ^core.Tape, s: Settings, density: f32) -> (r: core.Mass_Props, bounds: core.Aabb) {
+measure :: proc(t: ^core.Tape, s: Settings, density: f32, weigh := true) -> (r: core.Mass_Props, bounds: core.Aabb, sure: bool) {
 	m := new(Mesher)
 	defer free(m)
 	mesher_init(m)
 	defer mesher_free(m)
 	mesh_begin(m, t, s)
 	for !mesh_step(m, 1e9) {}
-	return mesher_props(m, density), m.result.bounds
+	r = mass_props(&m.result, density)
+	sure = mesh_weighs_true(m, r)
+	if !sure && weigh {
+		r, sure = walls_weigh(m, density, MEASURE_RAYS), true
+	}
+	return r, m.result.bounds, sure
 }

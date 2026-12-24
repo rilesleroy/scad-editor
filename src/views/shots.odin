@@ -466,7 +466,7 @@ store_mesh :: proc(v: ^State, s: ^core.Session, env: Env, m: ^core.Mesh, density
 		tris   = len(m.indices) / 3,
 	}
 	if density > 0 {
-		r := sdf.mesher_props(&q.mesher, density)
+		r := sdf.mesher_props(&q.mesher, density, sdf.MEASURE_QUICK)
 		k.volume = r.volume
 		k.area = r.area
 		k.mass = r.mass / 1000

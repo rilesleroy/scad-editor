@@ -1152,6 +1152,19 @@ step_texts_round_lengths :: proc(t: ^T) {
 }
 
 @(test)
+the_size_of_a_sheet_does_not_hide_its_mass :: proc(t: ^T) {
+	s := open_session("part ball(mat=steel) { subtract { sphere(200) sphere(199.98) } }\n")
+	p := &s.scene.parts[0]
+	size := tools.part_bounds(s, p)
+	rough := tools.part_measure(s, p, false)
+	testing.expect(t, rough.rough && rough.volume == 0)
+	full := tools.part_measure(s, p)
+	want := 4.0 / 3 * math.PI * (8e6 - 199.98 * 199.98 * 199.98)
+	testing.expectf(t, !full.rough && full.bounds == size && abs(full.volume - want) < want * 0.01, "volume %v want %v", full.volume, want)
+	testing.expect_value(t, tools.part_measure(s, p, false).volume, full.volume)
+}
+
+@(test)
 thin_parts_weigh_what_they_should :: proc(t: ^T) {
 	s := open_session("part ball(mat=steel) { subtract { sphere(200) sphere(199.98) } }\n")
 	defer tools.session_free(s)

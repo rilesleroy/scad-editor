@@ -134,7 +134,7 @@ place_clear :: proc(s: ^core.Session, id, parent: core.Node_Id, loose: bool) -> 
 			home = s.scene.parts[i].xform
 			own := &s.scene.parts[i]
 			if measurable(own) {
-				b := steady(part_measure(s, own).bounds)
+				b := steady(part_bounds(s, own))
 				if box_holds(b, shape) {
 					mid := (b.min + b.max - shape.min - shape.max) / 2
 					set_position(d, id, {settled(f64(mid.x)), settled(f64(mid.y)), settled(f64(b.max.z - shape.min.z))})
@@ -158,7 +158,7 @@ place_clear :: proc(s: ^core.Session, id, parent: core.Node_Id, loose: bool) -> 
 		if !measurable(&p) {
 			continue
 		}
-		local := p.tape.bounds if p.kind == .Component else part_measure(s, &p).bounds
+		local := p.tape.bounds if p.kind == .Component else part_bounds(s, &p)
 		b := steady(core.aabb_transform(local, p.xform))
 		core.aabb_add(&all, b.min)
 		core.aabb_add(&all, b.max)

@@ -176,7 +176,7 @@ store_write :: proc(name: string, data: []u8) -> bool {
 }
 
 STORE_LOCK :: ".lock"
-STORE_LOCK_TRIES :: 10
+STORE_LOCK_WAIT :: 50 * time.Millisecond
 
 store_lock :: proc() -> (file: ^os.File, lock: Store_Lock) {
 	opened, err := os.open(store_path(STORE_LOCK), {.Read, .Write, .Create}, {.Read_User, .Write_User})
@@ -184,14 +184,13 @@ store_lock :: proc() -> (file: ^os.File, lock: Store_Lock) {
 		return nil, .Unsupported
 	}
 	take := store.take if store.take != nil else store_lock_take
-	for i in 0 ..< STORE_LOCK_TRIES {
-		if i > 0 {
-			time.sleep(5 * time.Millisecond)
-		}
+	began := time.tick_now()
+	for {
 		lock = take(opened)
-		if lock != .Busy {
+		if lock != .Busy || time.tick_since(began) >= STORE_LOCK_WAIT {
 			break
 		}
+		time.sleep(5 * time.Millisecond)
 	}
 	return opened, lock
 }
