@@ -193,14 +193,14 @@ gradient_run :: #force_inline proc "contextless" (code: []Instruction, constants
 			p := point_at(store, ins.b, n, input)
 			for i in 0 ..< n {
 				z := p.z[i]
-				d, _, gz, first := corner2(a.d[i], simd.abs(z) - h, V(0))
+				d, _, gz, first, mixed := corner2(a.d[i], simd.abs(z) - h, V(0))
 				o.d[i] = d
 				o.x[i], o.y[i], o.z[i] = V(0), V(0), gz * unit_sign(z)
-				o.label[i] = simd.select(first, a.label[i], (a.label[i] & VU(0xffffff00)) | simd.select(simd.lanes_lt(z, V(0)), VU(CAP_BOTTOM), VU(CAP_TOP)))
+				o.label[i] = simd.select(first, a.label[i], (a.label[i] & VU(0x7fffff00)) | simd.select(simd.lanes_lt(z, V(0)), VU(CAP_BOTTOM), VU(CAP_TOP))) | mixed
 			}
 			pull_back(code, constants, store, input, ins.b, o, n)
 			for i in 0 ..< n {
-				_, w, _, _ := corner2(a.d[i], simd.abs(p.z[i]) - h, V(0))
+				_, w, _, _, _ := corner2(a.d[i], simd.abs(p.z[i]) - h, V(0))
 				o.x[i] += w * a.x[i]
 				o.y[i] += w * a.y[i]
 				o.z[i] += w * a.z[i]
@@ -242,7 +242,7 @@ gradient_run :: #force_inline proc "contextless" (code: []Instruction, constants
 		case .Offset:
 			r := V(c[0])
 			for i in 0 ..< n {
-				o.d[i], o.x[i], o.y[i], o.z[i], o.label[i] = a.d[i] - r, a.x[i], a.y[i], a.z[i], a.label[i]
+				o.d[i], o.x[i], o.y[i], o.z[i], o.label[i] = a.d[i] - r, a.x[i], a.y[i], a.z[i], a.label[i] & VU(~BLENDED)
 			}
 		case .Negate, .Inner:
 			t := V(c[0]) if ins.op == .Inner else V(0)

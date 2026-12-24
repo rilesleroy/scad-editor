@@ -310,7 +310,7 @@ child_region :: #force_inline proc "contextless" (m: ^Mesher, places: ^[W][3]i32
 			c[i][lane] = (f32(places[lane][i]) + half) * m.grid.cell + m.grid.offset[i]
 		}
 	}
-	e := V(half * m.grid.cell)
+	e := V((half + BRICK_REACH) * m.grid.cell)
 	return {transmute(V)c[0], transmute(V)c[1], transmute(V)c[2], e, e, e}
 }
 

@@ -4,6 +4,7 @@ package sdf
 Cube_Case :: struct {
 	parts:     u8,
 	ambiguous: u8,
+	doubtful:  u8,
 	part:      [12]u8,
 	partner:   [3][12]u8,
 }
@@ -34,7 +35,14 @@ edge_ends :: proc "contextless" (e: int) -> (c0, c1: int) {
 @(init, private)
 cube_cases_init :: proc "contextless" () {
 	for config in 0 ..< 256 {
-		cc := &cube_cases[config]
+		cube_case_make(&cube_cases[config], config, 0)
+	}
+}
+
+@(private)
+cube_case_make :: proc "contextless" (cc: ^Cube_Case, config: int, bridged: u8) {
+	{
+		cc^ = {}
 		group: [12]int
 		crossed: [12]bool
 		for e in 0 ..< 12 {
@@ -63,12 +71,15 @@ cube_cases_init :: proc "contextless" () {
 				if count != 4 {
 					continue
 				}
+				face := u8(1) << uint(axis * 2 + side)
+				cc.doubtful |= face
 				if side == 0 {
 					cc.ambiguous |= 1 << uint(axis)
 				}
+				keyed := config if bridged & face == 0 else ~config
 				for i in 0 ..< 4 {
 					for j in i + 1 ..< 4 {
-						if inner_corner(config, on_face[i]) == inner_corner(config, on_face[j]) {
+						if inner_corner(keyed, on_face[i]) == inner_corner(keyed, on_face[j]) {
 							join(&group, on_face[i], on_face[j])
 							if side == 0 {
 								cc.partner[axis][on_face[i]] = u8(on_face[j])

@@ -99,7 +99,7 @@ eval_label :: proc(t: ^core.Tape, p: core.Vec3) -> (d: f32, material: core.Mater
 		return FAR, 0, 0
 	}
 	f := probe_gradient(&probe, V(p.x), V(p.y), V(p.z))
-	label := probe.builder.labels[simd.extract(f.face, 0) >> 8]
+	label := probe.builder.labels[(simd.extract(f.face, 0) & ~BLENDED) >> 8]
 	return lane0(f.d), label.material, label.node
 }
 
@@ -314,37 +314,3 @@ overlap_bounds :: proc "contextless" (a, b: ^core.Tape, ma, mb: core.Mat4) -> (r
 	return r, !core.aabb_empty(r)
 }
 
-OVERLAP_CELLS :: 48
-
-overlap :: proc(a, b: ^core.Tape, ma, mb: core.Mat4) -> f64 {
-	bounds, meets := overlap_bounds(a, b, ma, mb)
-	if !meets {
-		return 0
-	}
-	m := new(Mesher)
-	defer free(m)
-	mesher_init(m)
-	defer mesher_free(m)
-	settings := Settings {
-		cell    = auto_cell(bounds, OVERLAP_CELLS),
-		threads = 1,
-	}
-	{
-		context.allocator = locked_allocator(&m.locked)
-		prepare(m, settings)
-		g := &m.builder
-		builder_reset(g)
-		first, ok_a := compile_into(g, a, emit_placement(g, ma))
-		if !ok_a {
-			return 0
-		}
-		second, ok_b := compile_into(g, b, emit_placement(g, mb))
-		if !ok_b {
-			return 0
-		}
-		strip(g, emit(g, .Intersect, first, second, add_block(g, {}, .Intersect, 0, 0)))
-		begin(m, bounds, settings)
-	}
-	for !mesh_step(m, 1e9) {}
-	return max(0, mass_props(&m.result, 1).volume)
-}

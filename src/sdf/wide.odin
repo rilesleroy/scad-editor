@@ -104,3 +104,23 @@ sample_pattern_init :: proc "contextless" () {
 		z[i] = f32(s / (SIDE * SIDE))
 	}
 }
+
+@(private)
+any_lane :: #force_inline proc "contextless" (m: VU) -> bool {
+	return simd.reduce_or(m) != 0
+}
+
+@(private)
+highest :: #force_inline proc "contextless" (v: V) -> f32 {
+	lanes := transmute([W]f32)v
+	best := lanes[0]
+	#no_bounds_check for i in 1 ..< W {
+		best = lanes[i] if lanes[i] > best else best
+	}
+	return best
+}
+
+@(private)
+lowest :: #force_inline proc "contextless" (v: V) -> f32 {
+	return -highest(-v)
+}

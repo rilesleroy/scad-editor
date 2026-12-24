@@ -75,12 +75,12 @@ nearest_on :: proc(field, surface: ^Probe, bounds: core.Aabb) -> (best: f32) {
 				region := Box_Batch{vx, vy, vz, V(half), V(half), V(half)}
 				slo, shi := interval_of(surface, &region, raw_data(store))
 				reach := simd.lanes_le(slo, V(1e-4)) & simd.lanes_ge(shi, V(-1e-4))
-				if simd.reduce_max(reach) == 0 {
+				if !any_lane(reach) {
 					continue
 				}
 				flo, _ := interval_of(field, &region, raw_data(store))
 				keep := reach & simd.lanes_le(flo, V(best))
-				if simd.reduce_max(keep) == 0 {
+				if !any_lane(keep) {
 					continue
 				}
 				px, py, pz := project_onto(surface, vx, vy, vz, 3)
@@ -158,12 +158,12 @@ polish_seeds :: proc "contextless" (field, surface: ^Probe, seeds: ^[W]Gap_Seed,
 		ok := simd.lanes_lt(simd.abs(probe_distance(surface, nx, ny, nz)), V(1e-4))
 		px, py, pz = simd.select(ok, nx, px), simd.select(ok, ny, py), simd.select(ok, nz, pz)
 	}
-	lowest := simd.reduce_min(low)
-	if lowest < 0 {
-		return lowest
+	deepest := lowest(low)
+	if deepest < 0 {
+		return deepest
 	}
-	witness := simd.reduce_min(apart)
-	return witness if witness < FAR else lowest
+	witness := lowest(apart)
+	return witness if witness < FAR else deepest
 }
 
 gap :: proc(a, b: ^core.Tape, ma, mb: core.Mat4) -> f32 {

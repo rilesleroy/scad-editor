@@ -11,6 +11,14 @@ Field :: struct {
 	face: VU,
 }
 
+BLENDED :: u32(1 << 31)
+BLEND_EXCESS :: f32(1.0001)
+
+@(private)
+blended :: #force_inline proc "contextless" (m: VU) -> VU {
+	return simd.select(m, VU(BLENDED), VU(0))
+}
+
 @(private)
 Constants :: [12]V
 
@@ -23,7 +31,7 @@ face_if :: #force_inline proc "contextless" (m: VU, face: u32, other: VU) -> VU 
 }
 
 @(private)
-corner2 :: #force_inline proc "contextless" (qx, qy, r: V) -> (d, gx, gy: V, first: VU) {
+corner2 :: #force_inline proc "contextless" (qx, qy, r: V) -> (d, gx, gy: V, first, mixed: VU) {
 	mx, my := positive(qx), positive(qy)
 	l := length2(mx, my)
 	m := simd.max(qx, qy)
@@ -33,6 +41,7 @@ corner2 :: #force_inline proc "contextless" (qx, qy, r: V) -> (d, gx, gy: V, fir
 	outside := simd.lanes_gt(m, V(0))
 	gx = simd.select(outside, mx * inv, simd.select(first, V(1), V(0)))
 	gy = simd.select(outside, my * inv, simd.select(first, V(0), V(1)))
+	mixed = blended(simd.lanes_gt(l, positive(m) * V(BLEND_EXCESS)) & simd.lanes_eq(r, V(0)))
 	return
 }
 
@@ -55,7 +64,7 @@ box_field :: #force_inline proc "contextless" (k: ^Constants, x, y, z: V) -> (f:
 	side := simd.select(is_x, sx, simd.select(is_y, sy, sz))
 	id := simd.select(is_x, VU(1), simd.select(is_y, VU(2), VU(3)))
 	id += simd.select(simd.lanes_lt(side, V(0)), VU(3), VU(0))
-	f.face = simd.select(simd.lanes_gt(k[3], V(0)), VU(0), id)
+	f.face = simd.select(simd.lanes_gt(k[3], V(0)), VU(0), id | blended(simd.lanes_gt(l, positive(m) * V(BLEND_EXCESS))))
 	return
 }
 
@@ -94,11 +103,11 @@ ellipsoid_field :: #force_inline proc "contextless" (k: ^Constants, x, y, z: V) 
 cylinder_field :: #force_inline proc "contextless" (k: ^Constants, x, y, z: V) -> (f: Field) {
 	l := length2(x, y)
 	inv := safe_inverse(l)
-	d, gr, gz, side := corner2(l - k[0], simd.abs(z) - k[1], k[2])
+	d, gr, gz, side, mixed := corner2(l - k[0], simd.abs(z) - k[1], k[2])
 	f.d = d
 	f.x, f.y, f.z = gr * x * inv, gr * y * inv, gz * unit_sign(z)
 	cap := simd.select(simd.lanes_lt(z, V(0)), VU(3), VU(2))
-	f.face = simd.select(simd.lanes_gt(k[2], V(0)) | side, simd.select(simd.lanes_gt(k[2], V(0)), VU(0), VU(1)), cap)
+	f.face = simd.select(simd.lanes_gt(k[2], V(0)) | side, simd.select(simd.lanes_gt(k[2], V(0)), VU(0), VU(1)), cap) | mixed
 	return
 }
 
@@ -131,7 +140,7 @@ cone_field :: #force_inline proc "contextless" (k: ^Constants, x, y, z: V) -> (f
 	bz := simd.select(free, nz, cby * il)
 	gr := simd.select(slope, br, ar)
 	f.x, f.y, f.z = gr * x * inv, gr * y * inv, simd.select(slope, bz, az)
-	f.face = simd.select(slope, VU(1), simd.select(simd.lanes_lt(z, V(0)), VU(3), VU(2)))
+	f.face = simd.select(slope, VU(1), simd.select(simd.lanes_lt(z, V(0)), VU(3), VU(2))) | blended(~simd.select(slope, free, flat))
 	return
 }
 
@@ -190,12 +199,12 @@ prism_field :: #force_inline proc "contextless" (k: ^Constants, x, y, z: V) -> (
 	il := safe_inverse(l) * unit_sign(u)
 	ga := simd.select(free, V(1), u * il)
 	gc := simd.select(free, V(0), v * il)
-	d, gr, gz, first := corner2(side, simd.abs(z) - k[1], V(0))
+	d, gr, gz, first, mixed := corner2(side, simd.abs(z) - k[1], V(0))
 	f.d = d
 	f.x = gr * (ga * s + gc * c)
 	f.y = gr * (ga * c - gc * s)
 	f.z = gz * unit_sign(z)
-	f.face = simd.select(first, cast(VU)(turn + V(100)), simd.select(simd.lanes_lt(z, V(0)), VU(2), VU(1)))
+	f.face = simd.select(first, cast(VU)(turn + V(100)), simd.select(simd.lanes_lt(z, V(0)), VU(2), VU(1))) | mixed | (blended(~free) & simd.select(first, VU(max(u32)), VU(0)))
 	return
 }
 
@@ -223,11 +232,12 @@ wedge_field :: #force_inline proc "contextless" (k: ^Constants, x, y, z: V) -> (
 	free_c := simd.lanes_eq(s, t)
 	gx := simd.select(is_c, simd.select(free_c, k[4], cx * il), simd.select(is_a, simd.select(free_a, V(0), ax * il), simd.select(free_b, V(-1), bx * il)))
 	gz := simd.select(is_c, simd.select(free_c, k[5], cz * il), simd.select(is_a, simd.select(free_a, V(-1), az * il), simd.select(free_b, V(0), bz * il)))
-	d, gr, gy, first := corner2(sign * l, simd.abs(y) - hy, V(0))
+	d, gr, gy, first, mixed := corner2(sign * l, simd.abs(y) - hy, V(0))
 	f.d = d
 	f.x, f.y, f.z = gr * gx, gy * unit_sign(y), gr * gz
 	side := simd.select(is_c, VU(1), simd.select(is_a, VU(2), VU(3)))
-	f.face = simd.select(first, side, simd.select(simd.lanes_lt(y, V(0)), VU(5), VU(4)))
+	free := simd.select(is_c, free_c, simd.select(is_a, free_a, free_b))
+	f.face = simd.select(first, side | blended(~free), simd.select(simd.lanes_lt(y, V(0)), VU(5), VU(4))) | mixed
 	return
 }
 
@@ -240,11 +250,11 @@ plane_field :: #force_inline proc "contextless" (k: ^Constants, x, y, z: V) -> (
 
 @(private)
 rect_field :: #force_inline proc "contextless" (k: ^Constants, x, y, z: V) -> (f: Field) {
-	d, gx, gy, first := corner2(simd.abs(x) - k[0], simd.abs(y) - k[1], k[2])
+	d, gx, gy, first, mixed := corner2(simd.abs(x) - k[0], simd.abs(y) - k[1], k[2])
 	f.d = d
 	f.x, f.y = gx * unit_sign(x), gy * unit_sign(y)
 	id := simd.select(first, simd.select(simd.lanes_lt(x, V(0)), VU(4), VU(1)), simd.select(simd.lanes_lt(y, V(0)), VU(5), VU(2)))
-	f.face = simd.select(simd.lanes_gt(k[2], V(0)), VU(0), id)
+	f.face = simd.select(simd.lanes_gt(k[2], V(0)), VU(0), id) | mixed
 	return
 }
 
@@ -338,7 +348,7 @@ polygon_field :: #force_inline proc "contextless" (p: [^]f32, x, y: V) -> (f: Fi
 	f.d = sign * l - V(p[1])
 	f.x = simd.select(free, bx, bx * il)
 	f.y = simd.select(free, by, by * il)
-	f.face = id & VU(63)
+	f.face = (id & VU(63)) | blended(~free & simd.lanes_eq(V(p[1]), V(0)))
 	return
 }
 

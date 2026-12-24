@@ -55,7 +55,8 @@ volumes_match :: proc(t: ^testing.T) {
 box_corners_are_exact :: proc(t: ^testing.T) {
 	seed(t, 40)
 	worst_axis, worst_turned := f64(0), f64(0)
-	for round in 0 ..< 40 {
+	loose := 0
+	for round in 0 ..< 400 {
 		cell := f32(0.5)
 		k := kit_make({20, 20, 20})
 		defer kit_free(&k)
@@ -78,18 +79,18 @@ box_corners_are_exact :: proc(t: ^testing.T) {
 				worst_axis = max(worst_axis, best / f64(cell))
 			} else {
 				worst_turned = max(worst_turned, best / f64(cell))
+				loose += 1 if best / f64(cell) > 0.01 else 0
 			}
 		}
 	}
 	testing.expectf(t, worst_axis < 0.001, "aligned corner misses by %v cells", worst_axis)
-	testing.expectf(t, worst_turned < 0.05, "turned corner misses by %v cells", worst_turned)
+	testing.expectf(t, worst_turned < 0.05 && loose == 0, "turned corner misses by %v cells, %d of 1600 above 0.01", worst_turned, loose)
 }
 
-@(test)
-random_trees_are_closed :: proc(t: ^testing.T) {
-	seed(t, 41)
+closed_trees :: proc(t: ^testing.T, start: u64, rounds: int) {
+	seed(t, start)
 	bad, meshed := 0, 0
-	for round in 0 ..< 400 {
+	for round in 0 ..< rounds {
 		k := random_tree(rand.int_range(1, 9), false)
 		defer kit_free(&k)
 		m := mesh_of(&k, rand.float32_range(0.25, 0.8))
@@ -105,13 +106,52 @@ random_trees_are_closed :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, sdf.mass_props(&m, 1).volume > 0, "round %d is inside out", round)
 	}
-	testing.expectf(t, bad == 0 && meshed > 300, "%d of %d trees are not closed", bad, meshed)
+	testing.expectf(t, bad == 0 && meshed * 4 > rounds * 3, "%d of %d trees are not closed", bad, meshed)
 }
 
 @(test)
-triangles_face_outward :: proc(t: ^testing.T) {
-	seed(t, 42)
-	wrong, total := 0, 0
+random_trees_are_closed_1 :: proc(t: ^testing.T) {
+	closed_trees(t, 41, 100)
+}
+
+@(test)
+random_trees_are_closed_2 :: proc(t: ^testing.T) {
+	closed_trees(t, 141, 100)
+}
+
+@(test)
+random_trees_are_closed_3 :: proc(t: ^testing.T) {
+	closed_trees(t, 241, 100)
+}
+
+@(test)
+random_trees_are_closed_4 :: proc(t: ^testing.T) {
+	closed_trees(t, 341, 100)
+}
+
+Facing :: struct {
+	wrong, total:       f64,
+	wrong_count, count: int,
+}
+
+count_facing :: proc(f: ^Facing, m: ^core.Mesh, cell: f32) {
+	for i := 0; i < len(m.indices); i += 3 {
+		a, b, c := m.vertices[m.indices[i]], m.vertices[m.indices[i + 1]], m.vertices[m.indices[i + 2]]
+		n := linalg.cross(b.pos - a.pos, c.pos - a.pos)
+		l := linalg.length(n)
+		sizable := l >= cell * cell * 0.02
+		f.total += f64(l)
+		f.count += 1 if sizable else 0
+		if linalg.dot(n, a.normal + b.normal + c.normal) < 0 {
+			f.wrong += f64(l)
+			f.wrong_count += 1 if sizable else 0
+		}
+	}
+}
+
+facing_trees :: proc(t: ^testing.T, start: u64) {
+	seed(t, start)
+	f: Facing
 	far := 0
 	for _ in 0 ..< 60 {
 		k := random_tree(5, false)
@@ -119,26 +159,65 @@ triangles_face_outward :: proc(t: ^testing.T) {
 		m := mesh_of(&k, 0.4)
 		defer core.mesh_destroy(&m)
 		tape := kit_tape(&k)
-		for i := 0; i < len(m.indices); i += 3 {
-			a, b, c := m.vertices[m.indices[i]], m.vertices[m.indices[i + 1]], m.vertices[m.indices[i + 2]]
-			n := linalg.cross(b.pos - a.pos, c.pos - a.pos)
-			l := linalg.length(n)
-			if l < 0.4 * 0.4 * 0.02 {
-				continue
-			}
-			total += 1
-			if linalg.dot(n, a.normal + b.normal + c.normal) < 0 {
-				wrong += 1
-			}
-		}
+		count_facing(&f, &m, 0.4)
 		for i := 0; i < len(m.vertices); i += 17 {
 			if abs(sdf.eval(&tape, m.vertices[i].pos)) > 0.3 {
 				far += 1
 			}
 		}
 	}
-	testing.expectf(t, f64(wrong) < f64(total) * 0.001, "%d of %d triangles face inward", wrong, total)
+	testing.expectf(t, f.wrong < f.total * 0.001, "%v of the area faces inward", f.wrong / f.total)
+	testing.expectf(t, f64(f.wrong_count) < f64(f.count) * 0.001, "%d of %d triangles face inward", f.wrong_count, f.count)
 	testing.expectf(t, far < 20, "%d vertices are off the surface", far)
+}
+
+@(test)
+triangles_face_outward_1 :: proc(t: ^testing.T) {
+	facing_trees(t, 42)
+}
+
+@(test)
+triangles_face_outward_2 :: proc(t: ^testing.T) {
+	facing_trees(t, 1019)
+}
+
+@(test)
+machined_parts_face_outward :: proc(t: ^testing.T) {
+	seed(t, 48)
+	f: Facing
+	for round in 0 ..< 90 {
+		k := kit_make({20, 20, 20})
+		defer kit_free(&k)
+		q := placed(&k, random_rigid(3))
+		switch round % 3 {
+		case 0:
+			shape(&k, .Box, q, 1, 5, 4, 3, 0)
+		case 1:
+			shape(&k, .Cylinder, q, 1, 5, 3, 0)
+		case 2:
+			join(&k, .Subtract, shape(&k, .Box, q, 1, 5, 4, 3, 0), shape(&k, .Cylinder, q, 2, 2, 5, 0))
+		}
+		m := mesh_of(&k, 0.5)
+		defer core.mesh_destroy(&m)
+		count_facing(&f, &m, 0.5)
+	}
+	testing.expectf(t, f.wrong < f.total * 0.0002, "%v of the area faces inward", f.wrong / f.total)
+	testing.expectf(t, f64(f.wrong_count) < f64(f.count) * 0.0002, "%d of %d triangles face inward", f.wrong_count, f.count)
+}
+
+@(test)
+turned_boxes_keep_their_volume :: proc(t: ^testing.T) {
+	seed(t, 49)
+	worst := 0.0
+	for _ in 0 ..< 60 {
+		k := kit_make({20, 20, 20})
+		defer kit_free(&k)
+		shape(&k, .Box, placed(&k, random_rigid(3)), 1, 5, 4, 3, 0)
+		m := mesh_of(&k, 0.5)
+		defer core.mesh_destroy(&m)
+		worst = max(worst, abs(sdf.mass_props(&m, 1).volume / 480 - 1))
+	}
+	testing.expectf(t, worst < 5e-4, "turned box volume is off by %v", worst)
 }
 
 @(test)
@@ -235,14 +314,17 @@ edits_equal_full_remesh :: proc(t: ^testing.T) {
 			tape := kit_tape(&k)
 			sdf.mesh_begin(&warm, &tape, {cell = 0.4, threads = 1 + round % 3})
 			for !sdf.mesh_step(&warm, 1e9) {}
-			if warm.stats.bricks_built < warm.stats.bricks {
+			fresh: sdf.Mesher
+			sdf.mesher_init(&fresh)
+			defer sdf.mesher_free(&fresh)
+			sdf.mesh_begin(&fresh, &tape, {cell = 0.4, threads = 1})
+			for !sdf.mesh_step(&fresh, 1e9) {}
+			if step > 0 && warm.stats.bricks_built < fresh.stats.bricks_built {
 				reused += 1
 			}
-			cold := mesh_of(&k, 0.4)
-			defer core.mesh_destroy(&cold)
-			testing.expectf(t, same_mesh(sdf.mesh_result(&warm), &cold), "round %d step %d: %d and %d vertices", round, step, len(warm.result.vertices), len(cold.vertices))
+			testing.expectf(t, same_mesh(sdf.mesh_result(&warm), sdf.mesh_result(&fresh)), "round %d step %d: %d and %d vertices", round, step, len(warm.result.vertices), len(fresh.result.vertices))
 		}
-		testing.expect(t, reused > 0)
+		testing.expectf(t, reused > 5, "round %d reused bricks in %d of 11 edits", round, reused)
 	}
 }
 

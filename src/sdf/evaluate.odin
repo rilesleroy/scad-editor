@@ -280,7 +280,7 @@ distance_run :: #force_inline proc "contextless" (code: []Instruction, constants
 				z = points[(int(code[ins.b].slot) * 3 + 2) * n:]
 			}
 			for i in 0 ..< n {
-				o[i], _, _, _ = corner2(a[i], simd.abs(z[i]) - h, V(0))
+				o[i], _, _, _, _ = corner2(a[i], simd.abs(z[i]) - h, V(0))
 			}
 		case .Union:
 			if ins.sub == 0 {
