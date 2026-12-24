@@ -579,3 +579,131 @@ the_robot_arm_bends_without_touching :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+step_texts_show_short_numbers :: proc(t: ^testing.T) {
+	b := bench_make()
+	defer bench_free(b)
+	settle(b)
+	for text in ([?]string{"add a 60x40x5 plate and drill a 6mm hole through it", "add a cylinder 12 mm radius 30 mm high", "move it 10 mm left", "hollow it with a 2 mm wall", "round the edges by 1 mm"}) {
+		prompt(b, text)
+	}
+	drilled := false
+	steps := 0
+	for l in app.the_app.thread.lines {
+		if l.kind != .Step {
+			continue
+		}
+		steps += 1
+		drilled |= strings.contains(l.text, "Cut a 6 mm through hole") && strings.contains(l.text, ", 0].")
+		places := -1
+		for r in l.text {
+			switch {
+			case r == '.':
+				places = 0
+			case r >= '0' && r <= '9' && places >= 0:
+				places += 1
+				testing.expectf(t, places <= 2, "%q", l.text)
+			case:
+				places = -1
+			}
+		}
+	}
+	testing.expectf(t, drilled && steps >= 5, "%v steps, drilled %v", steps, drilled)
+	rest := source_now()
+	for {
+		at := strings.index(rest, "at=[")
+		if at < 0 {
+			break
+		}
+		rest = rest[at + 4:]
+		end := strings.index_byte(rest, ']')
+		for part in strings.split(rest[:end], ",", context.temp_allocator) {
+			dot := strings.index_byte(part, '.')
+			testing.expectf(t, dot < 0 || len(part) - dot <= 3, "at=[%s]", rest[:end])
+		}
+	}
+}
+
+toasts :: proc() -> string {
+	out := make([dynamic]string, context.temp_allocator)
+	for &t in app.the_app.gui.toasts {
+		if t.serial != 0 {
+			append(&out, string(t.bytes[:t.len]))
+		}
+	}
+	return strings.join(out[:], " | ", context.temp_allocator)
+}
+
+@(test)
+refusals_are_told :: proc(t: ^testing.T) {
+	b := bench_make()
+	defer bench_free(b)
+	b.refused = {.Store, .File, .Speech, .Keys}
+	b.broken = true
+	settle(b)
+	testing.expect_value(t, toasts(), "")
+	b.input.text = "add a 10x10x10 box"
+	tick(b)
+	key(b, .Enter)
+	told := false
+	for _ in 0 ..< 200 {
+		tick(b)
+		told |= strings.contains(toasts(), "Refused here.")
+	}
+	testing.expect(t, told, "work that is not kept is told")
+	b.clock += 15
+	settle(b)
+	testing.expect_value(t, toasts(), "")
+	prompt(b, "add a 12x12x12 box")
+	b.clock += 15
+	settle(b)
+	testing.expect_value(t, toasts(), "")
+	app.save_project(app.the_app)
+	testing.expectf(t, strings.contains(toasts(), "was sent to your downloads. Refused here.") && !strings.contains(toasts(), "Saved"), "%s", toasts())
+	b.clock += 15
+	settle(b)
+	b.refused = {.Copy}
+	tick(b)
+	testing.expect(t, strings.contains(toasts(), "Refused here."), toasts())
+	b.refused = {}
+	b.clock += 15
+	settle(b)
+	app.save_project(app.the_app)
+	testing.expect(t, strings.contains(toasts(), "Saved "), toasts())
+}
+
+@(test)
+a_clash_is_not_told_as_a_refusal :: proc(t: ^testing.T) {
+	b := bench_make()
+	defer bench_free(b)
+	b.refused = {.Store}
+	settle(b)
+	prompt(b, "add a 10x10x10 box")
+	b.clock += 15
+	settle(b)
+	note(&b.failing, app.AUTOSAVE_NAME, true)
+	note(&b.clashed, app.AUTOSAVE_NAME, true)
+	tick(b)
+	testing.expectf(t, strings.contains(toasts(), "both are kept") && !strings.contains(toasts(), "Refused here."), "%s", toasts())
+}
+
+@(test)
+a_page_without_services_says_so :: proc(t: ^testing.T) {
+	b := bench_make()
+	defer bench_free(b)
+	b.host.secret_set(brain.OPENAI_SECRET, "zq-secret-81")
+	settle(b)
+	testing.expect_value(t, toasts(), "")
+	b.refused = {.Online}
+	tick(b)
+	testing.expect_value(t, toasts(), "Refused here.")
+	b.clock += 15
+	settle(b)
+	prompt(b, "design a walking robot with four legs")
+	_, note := brain.status(&app.the_app.mind)
+	testing.expectf(t, strings.contains(note, "Refused here.") && !strings.contains(note, "key"), "%q", note)
+	testing.expect_value(t, toasts(), "")
+	app.open_sheet(app.the_app, .Settings)
+	settle(b)
+}

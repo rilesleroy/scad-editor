@@ -37,7 +37,7 @@ retry_wait :: proc(tries: int) -> f64 {
 tick_request :: proc(b: ^Brain, s: ^core.Session) -> bool {
 	q := &b.request
 	if q.kind == .None || !online(b) {
-		request_failed(b, s, 0, "", "The connection was lost.")
+		request_failed(b, s, 0, "", b.host.refusal(.Online) if online_refused(b) else "The connection was lost.")
 		return true
 	}
 	if !q.waiting {

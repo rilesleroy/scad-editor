@@ -95,7 +95,7 @@ shift_words :: proc(v: [3]f64) -> string {
 	parts := make([dynamic]string, 0, 3, context.temp_allocator)
 	for x, i in v {
 		if x != 0 {
-			append(&parts, fmt.tprintf("%s mm %s", number_text(abs(x)), DIRECTIONS[i][0 if x > 0 else 1]))
+			append(&parts, fmt.tprintf("%s mm %s", span_text(abs(x)), DIRECTIONS[i][0 if x > 0 else 1]))
 		}
 	}
 	if len(parts) == 0 {
@@ -242,7 +242,7 @@ run_rotate :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
 		}
 		set_rotation(d, target, rot)
 		choose_only(s, target)
-		return node_result(s, fmt.tprintf("Set the rotation of %s to %s degrees.", label, point_text(rot[:])), target)
+		return node_result(s, fmt.tprintf("Set the rotation of %s to %s degrees.", label, place_text(rot[:])), target)
 	}
 	angle := arg_num(&c, "angle")
 	axis := arg_text(&c, "axis", "z")
@@ -271,7 +271,7 @@ run_rotate :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
 		return fail(c.err)
 	}
 	choose_only(s, target)
-	return node_result(s, fmt.tprintf("Turned %s %s degrees about %s.", label, number_text(angle), axis), target)
+	return node_result(s, fmt.tprintf("Turned %s %s degrees about %s.", label, span_text(angle), axis), target)
 }
 
 wrap_degrees :: proc(a: f64) -> f64 {

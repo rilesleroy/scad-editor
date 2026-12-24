@@ -32,6 +32,7 @@ Bench :: struct {
 	clashed:  map[string]bool,
 	seen:     map[string]u64,
 	other:    Window,
+	refused:  bit_set[core.Refusal],
 	opened:   int,
 }
 
@@ -90,6 +91,7 @@ bench_make :: proc(size := core.Vec2{1440, 900}) -> ^Bench {
 		},
 		store_failed = proc(name: string) -> bool {return bench.failing[name]},
 		store_clash = proc(name: string) -> bool {return bench.clashed[name]},
+		refusal = proc(of: core.Refusal) -> string {return "Refused here." if of in bench.refused else ""},
 		speech_start = proc() {bench.speech = .Listening},
 		speech_stop = proc() {bench.speech = .Idle},
 		speech_poll = proc() -> (core.Speech_State, string, string, f32) {

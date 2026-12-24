@@ -280,7 +280,12 @@ secret :: proc(b: ^Brain, name: string) -> string {
 
 @(private)
 online :: proc(b: ^Brain) -> bool {
-	return b.host != nil && b.host.http_start != nil && b.host.http_poll != nil
+	return b.host != nil && b.host.http_start != nil && b.host.http_poll != nil && !online_refused(b)
+}
+
+@(private)
+online_refused :: proc(b: ^Brain) -> bool {
+	return b.host != nil && b.host.refusal != nil && b.host.refusal(.Online) != ""
 }
 
 @(private)
@@ -721,6 +726,10 @@ escalate :: proc(b: ^Brain, s: ^core.Session) {
 	}
 	if g.class == OTHER_CLASS && g.sure {
 		fail_with(b, "That is outside what I can do. I build and edit models, parts, joints and circuit boards.")
+		return
+	}
+	if open_ended && online_refused(b) {
+		offer_tools(b, s, fmt.aprintf("That is an open design, which needs an online service. %s You can also start from one of these.", b.host.refusal(.Online), allocator = scratch(b)))
 		return
 	}
 	offer_tools(b, s, open_ended ? "That is an open design. Add an Anthropic or OpenAI key for it, or start from one of these." : "I am not sure what you mean. Pick one.")

@@ -15,12 +15,14 @@ foreign page {
 	page_fail :: proc(text: string) ---
 	page_http :: proc(id: u32, method, url, headers: string, body: []u8) ---
 	page_secret_load :: proc(name: string, out: ^[]u8) ---
-	page_secret_store :: proc(name, value: string) ---
+	page_secret_store :: proc(name, value: string) -> bool ---
 	page_store_get :: proc(name: string, out: ^[]u8) ---
 	page_store_set :: proc(name: string, data: []u8) -> bool ---
 	page_store_failed :: proc(name: string) -> bool ---
 	page_store_clash :: proc(name: string) -> bool ---
-	page_save :: proc(name: string, data: []u8) ---
+	page_save :: proc(name: string, data: []u8) -> bool ---
+	page_refused :: proc(of: core.Refusal) -> bool ---
+	page_framed :: proc() -> bool ---
 	page_open :: proc() ---
 	page_copy :: proc(text: string) ---
 	page_text_input :: proc(on: bool, x, y, w, h: f32) ---
@@ -64,6 +66,7 @@ run :: proc(app: App_Callbacks, options := Options{}) {
 		store_set     = store_set,
 		store_failed  = store_failed,
 		store_clash   = store_clash,
+		refusal       = refusal,
 	}
 	win.ctx = context
 	win.instance = wgpu.CreateInstance(nil)
@@ -109,8 +112,7 @@ clipboard_set :: proc(s: string) {
 }
 
 file_save :: proc(name: string, data: []u8) -> bool {
-	page_save(name, data)
-	return true
+	return page_save(name, data)
 }
 
 file_open :: proc() {
@@ -121,6 +123,28 @@ text_input :: proc(on: bool, rect: core.Vec4) {
 	page_text_input(on, rect.x, rect.y, rect.z, rect.w)
 }
 
+refusal :: proc(of: core.Refusal) -> string {
+	if !page_refused(of) {
+		return ""
+	}
+	framed := page_framed()
+	switch of {
+	case .Store:
+		return "This page does not let ZCAD keep your work. Save it to a file, or open ZCAD in its own tab." if framed else "This browser is not keeping your work. Save it to a file before you close the page."
+	case .File:
+		return "If it did not arrive, this page blocks downloads: open ZCAD in its own tab."
+	case .Keys:
+		return "This page does not let ZCAD keep keys. Open ZCAD in its own tab." if framed else "This browser does not let ZCAD keep keys. Allow site data for this page."
+	case .Speech:
+		return "This browser has no dictation. Chrome, Edge and Safari have it."
+	case .Online:
+		return "This page does not allow online services. Open ZCAD in its own tab to use them." if framed else "This page does not allow online services."
+	case .Copy:
+		return "This page does not let ZCAD copy text. Open ZCAD in its own tab." if framed else "The browser did not let ZCAD copy the text."
+	}
+	return ""
+}
+
 secret_load :: proc(name: string) -> string {
 	out: []u8
 	page_secret_load(name, &out)
@@ -128,8 +152,7 @@ secret_load :: proc(name: string) -> string {
 }
 
 secret_store :: proc(name, value: string) -> bool {
-	page_secret_store(name, value)
-	return true
+	return page_secret_store(name, value)
 }
 
 store_get :: proc(name: string) -> []u8 {

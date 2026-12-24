@@ -96,6 +96,107 @@
 		call("zcad_resize", width, height, scale, ...insets);
 	};
 
+	const framed = window.self !== window.top;
+	const REFUSED_STORE = 0;
+	const REFUSED_FILE = 1;
+	const REFUSED_KEYS = 2;
+	const REFUSED_SPEECH = 3;
+	const REFUSED_COPY = 4;
+	const REFUSED_ONLINE = 5;
+	const SERVICES = ["api.typesafe.ai", "api.anthropic.com", "api.openai.com"];
+	const PROBE = "https://zcad.invalid/";
+	let onlineRefused = false;
+	let keysRefused = false;
+	let copyRefused = false;
+
+	const downloadsBlocked = () => {
+		try {
+			const holder = window.frameElement;
+			return Boolean(holder) && holder.hasAttribute("sandbox") && !holder.sandbox.contains("allow-downloads");
+		} catch {
+			return false;
+		}
+	};
+
+	const refused = (what) => {
+		switch (what) {
+		case REFUSED_STORE:
+			return !database || unsaved.size > 0;
+		case REFUSED_FILE:
+			return framed;
+		case REFUSED_KEYS:
+			return keysRefused;
+		case REFUSED_SPEECH:
+			return !Recognition;
+		case REFUSED_ONLINE:
+			return onlineRefused;
+		case REFUSED_COPY: {
+			const was = copyRefused;
+			copyRefused = false;
+			return was;
+		}
+		}
+		return false;
+	};
+
+	const allows = (policy, host) => {
+		const rules = policy.split(";").map((rule) => rule.trim().split(/\s+/));
+		const [, ...sources] = rules.find(([name]) => name === "connect-src") || rules.find(([name]) => name === "default-src") || [];
+		return sources.some((source) => {
+			const name = source.replace(/^https:\/\//, "").replace(/[:/].*$/, "");
+			return source === "*" || source === "https:" || name === host || (name.startsWith("*.") && host.endsWith(name.slice(1)));
+		});
+	};
+
+	const onRefusedRequest = (event) => {
+		if (event.disposition !== "enforce" || !event.effectiveDirective.startsWith("connect-src")) {
+			return;
+		}
+		const address = event.blockedURI;
+		const service = SERVICES.some((host) => address.includes(host));
+		const probe = address.startsWith(PROBE.slice(0, -1)) && !SERVICES.some((host) => allows(event.originalPolicy, host));
+		if (service || probe) {
+			onlineRefused = true;
+			wake();
+		}
+	};
+
+	const probeOnline = () => {
+		document.addEventListener("securitypolicyviolation", onRefusedRequest);
+		if (framed) {
+			fetch(PROBE, { mode: "no-cors", credentials: "omit", referrerPolicy: "no-referrer" }).catch(() => {});
+		}
+	};
+
+	const copyByHand = (text) => {
+		const active = document.activeElement;
+		const box = document.createElement("textarea");
+		box.value = text;
+		box.style.cssText = "position:fixed;opacity:0;pointer-events:none";
+		document.body.append(box);
+		box.select();
+		let copied = false;
+		try {
+			copied = document.execCommand("copy");
+		} catch {
+			copied = false;
+		}
+		box.remove();
+		active?.focus?.({ preventScroll: true });
+		return copied;
+	};
+
+	const copy = async (text) => {
+		try {
+			await navigator.clipboard.writeText(text);
+		} catch {
+			if (!copyByHand(text)) {
+				copyRefused = true;
+				wake();
+			}
+		}
+	};
+
 	let recognition = null;
 	let meter = null;
 	const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -108,7 +209,24 @@
 		wake();
 	};
 
-	const meterStart = async (owner) => {
+	const microphoneBlocked = () => framed
+		? "This page does not let ZCAD use the microphone. Allow it, or open ZCAD in its own tab to dictate."
+		: "The microphone is blocked. Allow it for this page in the browser's site settings.";
+
+	const microphoneState = async () => {
+		try {
+			return (await navigator.permissions.query({ name: "microphone" })).state;
+		} catch {
+			return "unknown";
+		}
+	};
+
+	const microphoneOffered = () => {
+		const policy = document.permissionsPolicy || document.featurePolicy;
+		return !policy?.allowsFeature || policy.allowsFeature("microphone");
+	};
+
+	const meterStart = async (owner, refuse) => {
 		try {
 			const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
 			if (recognition !== owner) {
@@ -132,31 +250,70 @@
 				stream.getTracks().forEach((track) => track.stop());
 				audio.close();
 			};
-		} catch {
+		} catch (error) {
 			meter = null;
+			if (error.name === "NotAllowedError") {
+				refuse(microphoneBlocked());
+			} else if (error.name === "NotFoundError") {
+				refuse("No microphone was found.");
+			}
 		}
 	};
 
 	const speechStart = () => {
+		if (!microphoneOffered()) {
+			speechReport(SPEECH_FAILED, microphoneBlocked());
+			return;
+		}
 		const session = new Recognition();
 		let words = "";
 		let failure = "";
+		let started = false;
+		let over = false;
+		const refuse = (reason) => {
+			if (!over) {
+				failure = failure || reason;
+				session.abort();
+				setTimeout(session.onend, 1000);
+			}
+		};
 		session.lang = navigator.language;
 		session.continuous = true;
 		session.interimResults = true;
-		session.onstart = () => meterStart(session);
+		session.onstart = () => {
+			started = true;
+			meterStart(session, refuse);
+		};
+		setTimeout(async () => {
+			if (!started && !over && (await microphoneState()) !== "prompt") {
+				refuse("Dictation did not start. The browser may be blocking it.");
+			}
+		}, 8000);
+		microphoneState().then((state) => {
+			if (state === "denied") {
+				refuse(microphoneBlocked());
+			}
+		});
 		session.onresult = (event) => {
 			words = Array.from(event.results, (result) => result[0].transcript).join("").trim();
 			speechReport(SPEECH_LISTENING, words);
 		};
 		session.onerror = (event) => {
 			if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-				failure = "The microphone is not allowed";
+				failure = microphoneBlocked();
+			} else if (event.error === "audio-capture") {
+				failure = "No microphone was found.";
+			} else if (event.error === "network") {
+				failure = "The browser could not reach its dictation service.";
 			} else if (event.error !== "aborted" && event.error !== "no-speech") {
-				failure = "Speech recognition failed: " + event.error;
+				failure = "Dictation stopped: " + event.error + ".";
 			}
 		};
 		session.onend = () => {
+			if (over) {
+				return;
+			}
+			over = true;
 			recognition = null;
 			if (meter) {
 				meter();
@@ -188,7 +345,8 @@
 			status = response.status;
 			bytes = new Uint8Array(await response.arrayBuffer());
 		} catch (error) {
-			failure = String(error.message || error);
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			failure = onlineRefused ? "This page does not allow online services." : String(error.message || error);
 		}
 		call("zcad_http_done", id, status, ...send(bytes), ...send(failure));
 		wake();
@@ -387,9 +545,12 @@
 				} else {
 					localStorage.removeItem(key);
 				}
+				keysRefused = false;
 			} catch (error) {
 				console.warn("Storage is not available", error);
+				keysRefused = true;
 			}
+			return !keysRefused;
 		},
 		page_store_get: (name, length, out) => {
 			const bytes = storeRead(memory.loadString(name, length));
@@ -400,12 +561,18 @@
 		page_store_set: (name, nameLength, data, length) => storeSet(memory.loadString(name, nameLength), copyOut(data, length)),
 		page_store_failed: (name, length) => unsaved.has(memory.loadString(name, length)),
 		page_store_clash: (name, length) => clashes.has(memory.loadString(name, length)),
+		page_refused: refused,
+		page_framed: () => framed,
 		page_save: (name, nameLength, data, length) => {
+			if (downloadsBlocked()) {
+				return false;
+			}
 			const link = document.createElement("a");
 			link.download = memory.loadString(name, nameLength);
 			link.href = URL.createObjectURL(new Blob([copyOut(data, length)]));
 			link.click();
 			setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+			return true;
 		},
 		page_open: () => {
 			const input = document.createElement("input");
@@ -414,7 +581,7 @@
 			input.click();
 		},
 		page_copy: (text, length) => {
-			navigator.clipboard?.writeText(memory.loadString(text, length)).catch((error) => console.warn("Copy failed", error));
+			copy(memory.loadString(text, length));
 		},
 		page_text_input: (on, x, y, width, height) => {
 			if (on) {
@@ -597,6 +764,7 @@
 			say("ZCAD needs WebGPU. Open this page in a current version of Chrome, Edge, Safari or Firefox.");
 			return;
 		}
+		probeOnline();
 		memory.setIntSize(4);
 		const gpu = new window.odin.WebGPUInterface(memory);
 		const imports = {

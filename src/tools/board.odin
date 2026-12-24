@@ -104,10 +104,10 @@ run_add_board :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
 	}
 	size, ok := prop_vec(d, id, .Size)
 	if r, known := prop_num(d, id, .R); ok && known && r > min(size.x, size.y) / 2 {
-		return failf("A corner radius of %s mm does not fit. The largest that fits is %s mm.", number_text(r), number_text(min(size.x, size.y) / 2))
+		return failf("A corner radius of %s mm does not fit. The largest that fits is %s mm.", number_text(r), limit_text(min(size.x, size.y) / 2))
 	}
 	choose_only(s, id)
-	return node_result(s, fmt.tprintf("Added a %s x %s mm board called %s.", number_text(size.x), number_text(size.y), name), id)
+	return node_result(s, fmt.tprintf("Added a %s x %s mm board called %s.", span_text(size.x), span_text(size.y), name), id)
 }
 
 component_value :: proc(d: ^core.Document, v: core.Value) -> core.Expr_Id {
@@ -333,7 +333,7 @@ run_add_component :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Resul
 		json_close(&j, ']')
 	}
 	json_close(&j, '}')
-	return done(fmt.tprintf("Added %s, %s, to %s at %s%s.", name, article(footprint), display_name(d, board), point_text({at.x, at.y}), placed), id, json_text(&j))
+	return done(fmt.tprintf("Added %s, %s, to %s at %s%s.", name, article(footprint), display_name(d, board), place_text({at.x, at.y}), placed), id, json_text(&j))
 }
 
 split_pin :: proc(text: string) -> (comp, pin: string) {
@@ -518,7 +518,7 @@ arg_net :: proc(c: ^Call, board: core.Node_Id, fallback := "") -> core.Node_Id {
 on_board :: proc(c: ^Call, board: core.Node_Id, at: [3]f64, margin: f64) {
 	size, ok := prop_vec(c.d, board, .Size)
 	if ok && (abs(at.x) + margin > size.x / 2 || abs(at.y) + margin > size.y / 2) {
-		complain(c, fmt.tprintf("%s is off the board. %s spans x -%s to %s and y -%s to %s mm.", point_text({at.x, at.y}), capital(display_name(c.d, board)), number_text(size.x / 2), number_text(size.x / 2), number_text(size.y / 2), number_text(size.y / 2)))
+		complain(c, fmt.tprintf("%s is off the board. %s spans x -%s to %s and y -%s to %s mm.", place_text({at.x, at.y}), capital(display_name(c.d, board)), number_text(size.x / 2), number_text(size.x / 2), number_text(size.y / 2), number_text(size.y / 2)))
 	}
 }
 
@@ -549,7 +549,7 @@ run_add_via :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
 		return fail(c.err)
 	}
 	choose_only(s, id)
-	return node_result(s, fmt.tprintf("Added a via on %s at %s.", name_of(d, net), point_text({at.x, at.y})), id)
+	return node_result(s, fmt.tprintf("Added a via on %s at %s.", name_of(d, net), place_text({at.x, at.y})), id)
 }
 
 run_pour_zone :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
@@ -606,7 +606,7 @@ run_add_mounting_hole :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_R
 		}
 		inset := arg_num(&c, "inset", diameter / 2 + 2)
 		if inset < diameter / 2 || inset * 2 >= min(size.x, size.y) {
-			return failf("An inset of %s mm does not fit. Use %s to %s mm.", number_text(inset), number_text(diameter / 2), number_text(min(size.x, size.y) / 2))
+			return failf("An inset of %s mm does not fit. Use %s to %s mm.", number_text(inset), number_text(diameter / 2), limit_text(min(size.x, size.y) / 2))
 		}
 		for sign in ([4][2]f64{{-1, -1}, {1, -1}, {1, 1}, {-1, 1}}) {
 			append(&points, [3]f64{tidy(sign.x * (size.x / 2 - inset)), tidy(sign.y * (size.y / 2 - inset)), 0})
@@ -630,9 +630,9 @@ run_add_mounting_hole :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_R
 	}
 	choose_only(s, ..ids[:])
 	if len(ids) > 1 {
-		return node_result(s, fmt.tprintf("Drilled %s mm mounting holes in the four corners of %s.", number_text(diameter), display_name(d, board)), board)
+		return node_result(s, fmt.tprintf("Drilled %s mm mounting holes in the four corners of %s.", span_text(diameter), display_name(d, board)), board)
 	}
-	return node_result(s, fmt.tprintf("Drilled a %s mm mounting hole in %s at %s.", number_text(diameter), display_name(d, board), point_text({points[0].x, points[0].y})), ids[0])
+	return node_result(s, fmt.tprintf("Drilled a %s mm mounting hole in %s at %s.", span_text(diameter), display_name(d, board), place_text({points[0].x, points[0].y})), ids[0])
 }
 
 core_default :: proc(k: core.Kind, key: core.Key) -> (f64, bool) {

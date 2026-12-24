@@ -16,7 +16,7 @@ measure_words :: proc(d: ^core.Document, id: core.Node_Id) -> string {
 		if v, ok := prop_vec(d, id, .Size); ok {
 			flat := [3]f64{v.x, v.y, v.z}
 			n := 2 if size_field.type == .Vec2 else 3
-			return fmt.tprintf("%s mm %s", vector_text(flat[:n], " x "), noun)
+			return fmt.tprintf("%s mm %s", spans_text(flat[:n], " x "), noun)
 		}
 		return noun
 	}
@@ -35,7 +35,7 @@ measure_words :: proc(d: ^core.Document, id: core.Node_Id) -> string {
 			continue
 		}
 		if v, ok := prop_num(d, id, w.key); ok {
-			append(&parts, fmt.tprintf("%s %s mm", w.word, number_text(v)))
+			append(&parts, fmt.tprintf("%s %s mm", w.word, span_text(v)))
 		}
 	}
 	if len(parts) == 0 {
@@ -137,7 +137,7 @@ place_clear :: proc(s: ^core.Session, id, parent: core.Node_Id, loose: bool) -> 
 				b := steady(part_measure(s, own).bounds)
 				if box_holds(b, shape) {
 					mid := (b.min + b.max - shape.min - shape.max) / 2
-					set_position(d, id, {f64(mid.x), f64(mid.y), f64(b.max.z - shape.min.z)})
+					set_position(d, id, {settled(f64(mid.x)), settled(f64(mid.y)), settled(f64(b.max.z - shape.min.z))})
 					return fmt.tprintf("on top of %s", display_name(d, parent))
 				}
 			}
@@ -175,7 +175,7 @@ place_clear :: proc(s: ^core.Session, id, parent: core.Node_Id, loose: bool) -> 
 	}
 	shift := core.Vec3{math.ceil(all.max.x) + SIDE_GAP - placed.min.x, (all.min.y + all.max.y - placed.min.y - placed.max.y) / 2, all.min.z - placed.min.z}
 	move := linalg.matrix4_inverse_f32(home) * core.Vec4{shift.x, shift.y, shift.z, 0}
-	set_position(d, id, {math.round(f64(move.x) * 1000) / 1000, math.round(f64(move.y) * 1000) / 1000, math.round(f64(move.z) * 1000) / 1000})
+	set_position(d, id, {settled(f64(move.x)), settled(f64(move.y)), settled(f64(move.z))})
 	return fmt.tprintf("beside %s", name if mains == 1 else "the model")
 }
 
@@ -199,7 +199,7 @@ shape_problem :: proc(d: ^core.Document, id: core.Node_Id) -> string {
 		if ok && rk && r > 0 {
 			least := min(size.x, size.y) if n == 2 else min(size.x, size.y, size.z)
 			if r > least / 2 {
-				return fmt.tprintf("An edge radius of %s mm does not fit. The largest that fits this %s is %s mm.", number_text(r), core.KINDS[k].word, number_text(least / 2))
+				return fmt.tprintf("An edge radius of %s mm does not fit. The largest that fits this %s is %s mm.", number_text(r), core.KINDS[k].word, limit_text(least / 2))
 			}
 		}
 	case .Cylinder:
@@ -207,7 +207,7 @@ shape_problem :: proc(d: ^core.Document, id: core.Node_Id) -> string {
 		h, b := prop_num(d, id, .H)
 		e, x := prop_num(d, id, .K)
 		if a && b && x && e > min(r, h / 2) {
-			return fmt.tprintf("An edge radius of %s mm does not fit. The largest that fits this cylinder is %s mm.", number_text(e), number_text(min(r, h / 2)))
+			return fmt.tprintf("An edge radius of %s mm does not fit. The largest that fits this cylinder is %s mm.", number_text(e), limit_text(min(r, h / 2)))
 		}
 	case .Torus:
 		a, x := prop_num(d, id, .R1)
@@ -363,7 +363,7 @@ run_add_shape :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
 	words := measure_words(d, id)
 	if top != id {
 		h, _ := prop_num(d, top, .H)
-		words = fmt.tprintf("%s mm thick %s", number_text(h), words)
+		words = fmt.tprintf("%s mm thick %s", span_text(h), words)
 	}
 	choose_only(s, top)
 	verb := "Cut" if is_cutter(d, top) else "Added"
@@ -487,7 +487,7 @@ run_cut_hole :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
 		core.set_prop(d, id, .D, core.num(d, diameter))
 		core.set_prop(d, id, .At, core.vec(d, given.x, given.y))
 		choose_only(s, id)
-		return node_result(s, fmt.tprintf("Drilled a %s mm hole in %s at %s.", number_text(diameter), display_name(d, target), point_text({given.x, given.y})), id)
+		return node_result(s, fmt.tprintf("Drilled a %s mm hole in %s at %s.", span_text(diameter), display_name(d, target), place_text({given.x, given.y})), id)
 	}
 	for is_cutter(d, target) {
 		target = d.nodes[target].parent
@@ -538,11 +538,11 @@ run_cut_hole :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
 		}
 	}
 	if !hit {
-		return failf("A hole at %s misses %s, which spans %s to %s mm.", point_text({at[face.u], at[face.v]}), display_name(d, target), point_text(lo[:]), point_text(hi[:]))
+		return failf("A hole at %s misses %s, which spans %s to %s mm.", place_text({at[face.u], at[face.v]}), display_name(d, target), place_text(lo[:]), place_text(hi[:]))
 	}
 	narrow := min(size[face.u], size[face.v])
 	if diameter >= narrow {
-		return failf("A %s mm hole is too wide for %s, which is %s mm across there.", number_text(diameter), display_name(d, target), number_text(tidy(narrow)))
+		return failf("A %s mm hole is too wide for %s, which is %s mm across there.", number_text(diameter), display_name(d, target), limit_text(narrow))
 	}
 	label := display_name(d, target)
 	holder := cutting_node(d, target)
@@ -577,11 +577,11 @@ run_cut_hole :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
 		where_at[face.axis] = middle + sign * (entry + over - (h + over) / 2)
 		set_position(d, cone, where_at)
 		set_rotation(d, cone, face.rot)
-		extra = fmt.tprintf(" with a %s mm countersink", number_text(sink))
+		extra = fmt.tprintf(" with a %s mm countersink", span_text(sink))
 	}
 	choose_only(s, cylinder)
-	deep := "through hole" if through else fmt.tprintf("hole %s mm deep", number_text(depth))
-	return node_result(s, fmt.tprintf("Cut a %s mm %s%s in %s at %s.", number_text(diameter), deep, extra, label, point_text({at[face.u], at[face.v]})), cylinder)
+	deep := "through hole" if through else fmt.tprintf("hole %s mm deep", span_text(depth))
+	return node_result(s, fmt.tprintf("Cut a %s mm %s%s in %s at %s.", span_text(diameter), deep, extra, label, place_text({at[face.u], at[face.v]})), cylinder)
 }
 
 run_add_pattern :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
@@ -656,7 +656,7 @@ run_add_pattern :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result 
 		} else {
 			core.set_prop(d, outer, .Step, core.vec(d, step.x, step.y, step.z))
 		}
-		message = fmt.tprintf("Repeated %s in a %s grid, %s apart.", label, vector_text(n[:3 if n.z > 1 else 2], " x "), fmt.tprintf("%s mm", vector_text(step[:3 if n.z > 1 else 2], " x ")))
+		message = fmt.tprintf("Repeated %s in a %s grid, %s apart.", label, vector_text(n[:3 if n.z > 1 else 2], " x "), fmt.tprintf("%s mm", spans_text(step[:3 if n.z > 1 else 2], " x ")))
 	case .Polar:
 		if !has(&c, "count") {
 			return fail("A polar pattern needs count, the number of copies.")
@@ -925,7 +925,7 @@ run_round_edges :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result 
 	if r == 0 {
 		return node_result(s, fmt.tprintf("Made the edges of %s sharp.", label), target)
 	}
-	return node_result(s, fmt.tprintf("Rounded the edges of %s to %s mm.", label, number_text(r)), target)
+	return node_result(s, fmt.tprintf("Rounded the edges of %s to %s mm.", label, span_text(r)), target)
 }
 
 run_hollow :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
@@ -960,11 +960,11 @@ run_hollow :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
 	size := from_vec3(b.max - b.min)
 	least := min(size.x, size.y, size.z)
 	if thick * 2 >= least {
-		return failf("A %s mm wall leaves no room inside %s. The wall must be under %s mm.", number_text(thick), label, number_text(tidy(least / 2)))
+		return failf("A %s mm wall leaves no room inside %s. The wall must be under %s mm.", number_text(thick), label, limit_text(least / 2))
 	}
 	open := arg_text(&c, "open", "none")
 	if open != "none" && thick * 4 > least {
-		thickest := number_text(tidy(least / 4))
+		thickest := limit_text(least / 4)
 		return failf("With an open face the wall must be %s mm or less for %s.", thickest, label)
 	}
 	shell := wrap_node(d, body, .Shell)
@@ -992,5 +992,5 @@ run_hollow :: proc(s: ^core.Session, args: []core.Arg) -> core.Tool_Result {
 	if c.err != "" {
 		return fail(c.err)
 	}
-	return node_result(s, fmt.tprintf("Hollowed %s to a %s mm wall%s.", label, number_text(thick), tail), focus)
+	return node_result(s, fmt.tprintf("Hollowed %s to a %s mm wall%s.", label, span_text(thick), tail), focus)
 }

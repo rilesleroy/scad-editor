@@ -5,6 +5,7 @@ import "core:strconv"
 import "core:strings"
 import "z:brain"
 import "z:core"
+import "z:platform"
 import "z:tools"
 import "z:ui"
 
@@ -305,7 +306,7 @@ thread_undo_line :: proc(a: ^App) -> int {
 	return -1
 }
 
-SPEECH_FAIL_TEXT :: "Dictation is not available here. Add an ElevenLabs key in settings."
+SPEECH_FAIL_TEXT :: "Dictation is not available here. Add an ElevenLabs key in settings." when platform.SPEECH_KEYED else "Dictation is not available here."
 
 voice_toggle :: proc(a: ^App) {
 	if a.host == nil || a.host.speech_poll == nil {
@@ -317,8 +318,11 @@ voice_toggle :: proc(a: ^App) {
 	}
 	state, _, _, _ := a.host.speech_poll()
 	if state == .Unavailable {
-		ui.toast(&a.gui, SPEECH_FAIL_TEXT, .Warning)
-		open_sheet(a, .Settings)
+		note := refusal(a, .Speech)
+		ui.toast(&a.gui, note if note != "" else SPEECH_FAIL_TEXT, .Warning)
+		if note == "" && platform.SPEECH_KEYED {
+			open_sheet(a, .Settings)
+		}
 		return
 	}
 	a.host.speech_start()

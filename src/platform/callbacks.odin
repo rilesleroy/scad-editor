@@ -23,6 +23,7 @@ Options :: struct {
 VERSION :: #config(ZCAD_VERSION, "0.1.0-dev")
 
 SPEECH_SECRET :: "elevenlabs"
+SPEECH_KEYED :: ODIN_OS == .Linux || ODIN_OS == .Windows
 
 DEFAULT_SIZE :: [2]int{1440, 900}
 

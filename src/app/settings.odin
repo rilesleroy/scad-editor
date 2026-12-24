@@ -1,5 +1,6 @@
 package app
 
+import "core:fmt"
 import "core:strings"
 import "z:brain"
 import "z:platform"
@@ -70,10 +71,29 @@ settings_body :: proc(a: ^App, c: ^ui.Ctx) {
 		keys_refresh(a)
 	}
 	ui.heading(c, 1, "Service keys")
+	refused := refusal(a, .Online)
+	if refused != "" {
+		ui.paragraph(c, fmt.tprintf("%s Everything else works without keys.", refused), .Small, c.theme.muted, w = ui.FILL)
+		for slot, i in KEY_SLOTS {
+			if a.key_known[i] && slot.key == "" {
+				if ui.scope(c, i) {
+					if ui.row(c, {w = ui.FILL, gap = 8, align = .Center}) {
+						ui.label(c, slot.title, .Body)
+						ui.label(c, "Saved, not used here", .Small, c.theme.muted, w = ui.FILL)
+						if ui.button(c, "Remove", .Flat) {
+							key_store(a, i, "")
+						}
+					}
+				}
+			}
+		}
+		looks_body(a, c)
+		return
+	}
 	ui.paragraph(c, "Everything works without keys. Keys stay in this device's secret store and are never shown again.", .Small, c.theme.muted, w = ui.FILL)
 	designer_choice(a, c)
 	for slot, i in KEY_SLOTS {
-		if slot.key != "" && slot.key != designer_secret(a) {
+		if (slot.key != "" && slot.key != designer_secret(a)) || (slot.secret == platform.SPEECH_SECRET && !platform.SPEECH_KEYED) {
 			continue
 		}
 		plain := slot.key != ""
@@ -107,6 +127,10 @@ settings_body :: proc(a: ^App, c: ^ui.Ctx) {
 			}
 		}
 	}
+	looks_body(a, c)
+}
+
+looks_body :: proc(a: ^App, c: ^ui.Ctx) {
 	ui.heading(c, 2, "Appearance")
 	changed := ui.toggle(c, "Reduce motion", &a.gui.reduced_motion)
 	changed = ui.toggle(c, "Reduce transparency", &a.gui.reduced_transparency) || changed
@@ -124,6 +148,7 @@ key_store :: proc(a: ^App, i: int, value: string) {
 	a.host.secret_set(KEY_SLOTS[i].secret, value)
 	keys_refresh(a)
 	if value != "" && !a.key_known[i] {
-		ui.toast(&a.gui, "The key could not be stored.", .Error)
+		note := refusal(a, .Keys)
+		ui.toast(&a.gui, note if note != "" else "The key could not be stored.", .Error)
 	}
 }

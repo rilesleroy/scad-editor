@@ -618,11 +618,10 @@ kept_save_copy :: proc(a: ^App, id: u64) {
 	}
 	data := kept_data(a, a.previous.list[i])
 	defer delete(data)
-	if len(data) == 0 || a.host.file_save == nil || !a.host.file_save("unreadable-project.zcad", data) {
-		ui.toast(&a.gui, "The copy could not be saved.", .Error)
+	if len(data) == 0 || !file_store(a, "unreadable-project.zcad", data, "The copy could not be saved.") {
 		return
 	}
-	ui.toast(&a.gui, "Saved unreadable-project.zcad")
+	file_saved(a, "unreadable-project.zcad")
 }
 
 bring_back :: proc(a: ^App, which: u64 = 0) {

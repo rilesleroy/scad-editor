@@ -1139,6 +1139,19 @@ fuzzed_arguments_never_crash :: proc(t: ^T) {
 }
 
 @(test)
+step_texts_round_lengths :: proc(t: ^T) {
+	testing.expect_value(t, tools.place_text({64, -0.00499916}), "[64, 0]")
+	testing.expect_value(t, tools.place_text({12.3456, -7.501}), "[12.35, -7.5]")
+	testing.expect_value(t, tools.span_text(8.46667), "8.47")
+	testing.expect_value(t, tools.span_text(0.035), "0.035")
+	testing.expect_value(t, tools.limit_text(4.99917), "4.99")
+	testing.expect_value(t, tools.limit_text(15), "15")
+	testing.expect_value(t, tools.settled(-0.005), 0)
+	testing.expect_value(t, tools.settled(-4.51), -4.5)
+	testing.expect_value(t, tools.settled(12.25), 12.25)
+}
+
+@(test)
 thin_parts_weigh_what_they_should :: proc(t: ^T) {
 	s := open_session("part ball(mat=steel) { subtract { sphere(200) sphere(199.98) } }\n")
 	defer tools.session_free(s)

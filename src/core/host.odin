@@ -105,6 +105,15 @@ Speech_State :: enum u8 {
 	Failed,
 }
 
+Refusal :: enum u8 {
+	Store,
+	File,
+	Keys,
+	Speech,
+	Copy,
+	Online,
+}
+
 Host :: struct {
 	http_start:   proc(req: Http_Request) -> u32,
 	http_poll:    proc(id: u32) -> (Http_Response, bool),
@@ -123,4 +132,5 @@ Host :: struct {
 	store_set:    proc(name: string, data: []u8) -> bool,
 	store_failed: proc(name: string) -> bool,
 	store_clash:  proc(name: string) -> bool,
+	refusal:      proc(of: Refusal) -> string,
 }

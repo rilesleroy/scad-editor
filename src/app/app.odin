@@ -113,6 +113,9 @@ App :: struct {
 	autosaved_meshes: int,
 	stored_meshes: u64,
 	guest: bool,
+	store_told: bool,
+	store_toast: u64,
+	online_told: bool,
 	autosave_at:     f64,
 	dirty_chat:      bool,
 	wake_at:         f64,
@@ -254,6 +257,7 @@ frame :: proc(input: ^core.Input) -> ^core.Draw_List {
 	meshes_materials(&a.meshes, a.session.scene)
 	meshes_update(&a.meshes, a.session.scene, a.shown[:], rig_live, budget)
 	fill_view(a, list)
+	refusal_tick(a)
 	previous_tick(a)
 	autosave_tick(a)
 	free_wait := ui.wake_after(c)

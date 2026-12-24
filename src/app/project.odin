@@ -244,24 +244,72 @@ file_name_for :: proc(name, suffix: string) -> string {
 	return strings.concatenate({text, suffix}, context.temp_allocator)
 }
 
+refusal :: proc(a: ^App, of: core.Refusal) -> string {
+	return a.host.refusal(of) if a.host != nil && a.host.refusal != nil else ""
+}
+
+refusal_tick :: proc(a: ^App) {
+	if note := refusal(a, .Copy); note != "" {
+		ui.toast(&a.gui, note, .Warning)
+	}
+	if a.store_toast != 0 && ui.toast_acted(&a.gui, a.store_toast) {
+		a.store_toast = 0
+		save_project(a)
+	}
+	if !a.online_told && refusal(a, .Online) != "" {
+		a.online_told = true
+		if a.host.secret_get != nil {
+			for slot in KEY_SLOTS {
+				if a.host.secret_get(slot.secret) != "" {
+					ui.toast(&a.gui, refusal(a, .Online), .Warning)
+					break
+				}
+			}
+		}
+	}
+	if !a.store_told && unsaved(a) && touched(a) && !store_clashed(a, AUTOSAVE_NAME) {
+		if note := refusal(a, .Store); note != "" {
+			a.store_told = true
+			a.store_toast = ui.toast(&a.gui, note, .Warning, "Save to a file")
+		}
+	}
+}
+
+file_store :: proc(a: ^App, name: string, data: []u8, failed: string) -> bool {
+	sent := a.host != nil && a.host.file_save != nil && a.host.file_save(name, data)
+	note := refusal(a, .File)
+	switch {
+	case !sent && note != "":
+		ui.toast(&a.gui, fmt.tprintf("%s This page blocks downloads: open ZCAD in its own tab.", failed), .Error)
+	case !sent:
+		ui.toast(&a.gui, failed, .Error)
+	case note != "":
+		ui.toast(&a.gui, fmt.tprintf("%s was sent to your downloads. %s", name, note), .Warning)
+	}
+	return sent
+}
+
+file_saved :: proc(a: ^App, name: string) {
+	if refusal(a, .File) == "" {
+		ui.toast(&a.gui, fmt.tprintf("Saved %s", name))
+	}
+}
+
 save_project :: proc(a: ^App) {
 	gesture_close(a)
 	data := project_bytes(a, PROJECT_MESHES)
 	defer delete(data)
-	if a.host == nil || a.host.file_save == nil || !a.host.file_save(file_name_for(a.name, ".zcad"), data) {
-		ui.toast(&a.gui, "The project could not be saved.", .Error)
+	name := file_name_for(a.name, ".zcad")
+	if !file_store(a, name, data, "The project could not be saved.") {
 		return
 	}
 	a.saved_revision = a.session.doc.revision
-	ui.toast(&a.gui, fmt.tprintf("Saved %s", file_name_for(a.name, ".zcad")))
+	file_saved(a, name)
 }
 
 export_to_host :: proc(user: rawptr, name: string, data: []u8) -> (path: string, ok: bool) {
 	a := (^App)(user)
-	if a.host == nil || a.host.file_save == nil {
-		return "", false
-	}
-	return "", a.host.file_save(name, data)
+	return "", file_store(a, name, data, "The export could not be saved.")
 }
 
 autosave_due :: proc(a: ^App) -> bool {

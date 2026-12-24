@@ -154,6 +154,40 @@ vector_text :: proc(v: []f64, sep := ", ") -> string {
 	return strings.to_string(b)
 }
 
+neat :: proc(v: f64) -> f64 {
+	r := math.round(v * 100) / 100
+	return 0 if r == 0 else r
+}
+
+settled :: proc(v: f64) -> f64 {
+	near := math.round(v * 10) / 10
+	return neat(near) if abs(v - near) <= 0.02 else neat(v)
+}
+
+span_text :: proc(v: f64) -> string {
+	return number_text(neat(v) if abs(v) >= 0.1 else v)
+}
+
+spans_text :: proc(v: []f64, sep := ", ") -> string {
+	out := make([]string, len(v), context.temp_allocator)
+	for x, i in v {
+		out[i] = span_text(x)
+	}
+	return strings.join(out, sep, context.temp_allocator)
+}
+
+limit_text :: proc(v: f64) -> string {
+	return number_text(math.floor(v * 100 + 0.01) / 100 if v >= 0.1 else v)
+}
+
+place_text :: proc(v: []f64) -> string {
+	out := make([]f64, len(v), context.temp_allocator)
+	for x, i in v {
+		out[i] = neat(x)
+	}
+	return point_text(out)
+}
+
 point_text :: proc(v: []f64) -> string {
 	return fmt.tprintf("[%s]", vector_text(v))
 }

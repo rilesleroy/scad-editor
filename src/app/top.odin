@@ -176,7 +176,7 @@ top_bar :: proc(a: ^App, c: ^ui.Ctx) {
 			ui.label(c, "ZCAD", .Strong)
 			ui.label(c, "/", .Muted)
 			name_box(a, c)
-			if unsaved(a) {
+			if unsaved(a) && touched(a) {
 				ui.icon_label(c, .Warning, c.theme.alert, 14)
 				ui.label(c, "Not saved", .Small, c.theme.alert)
 			}
@@ -567,7 +567,7 @@ phone_sheet :: proc(a: ^App, c: ^ui.Ctx) {
 						set_name(a, ui.text_string(&a.name_edit))
 					}
 					a.naming = r.focused
-					if unsaved(a) {
+					if unsaved(a) && touched(a) {
 						ui.label(c, "Not saved", .Small, c.theme.alert)
 					}
 				}
