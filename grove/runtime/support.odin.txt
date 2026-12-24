@@ -1,0 +1,19 @@
+package main
+
+// Written next to every generated program. Names end in __ to stay clear of
+// the codebase's own.
+
+import fmt__ "core:fmt"
+import os__ "core:os"
+import strconv__ "core:strconv"
+
+dump_value__ :: proc(buf: []u8, value: any) -> int { return len(fmt__.bprintf(buf, "%#w", value)) }
+
+probe__ :: proc(id: int, value: any) {
+	fmt__.printf("\n\x01%d\x02%v\x02%w\x03\n", id, value.id, value)
+}
+
+probe_index__ :: proc() -> int {
+	n, _ := strconv__.parse_int(os__.args[1])
+	return n
+}
