@@ -1,0 +1,39 @@
+name: grove
+on:
+  push:
+    paths: ["grove/**", ".github/workflows/grove.yml"]
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: grove
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Odin
+        run: brew install odin && odin version
+      - name: Build Grove.app
+        run: macos/demo.sh --build
+      - name: Core tests
+        run: odin test src -out:bin/core_test -define:ODIN_TEST_FANCY=false -define:ODIN_TEST_TRACK_MEMORY=false
+      - name: MCP tests
+        run: python3 tests/mcp_test.py bin/grove
+      - name: Demo compiles, passes its tests and runs headless
+        run: |
+          bin/grove check demo/orchard.grove
+          bin/grove test demo/orchard.grove
+          bin/grove shot demo/orchard.grove bin/program.png 600
+      - name: Editor window
+        run: |
+          bin/Grove.app/Contents/MacOS/grove edit demo/orchard.grove --shot "$PWD/bin/editor.png" 240
+          ls -la bin/*.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: grove-macos
+          path: |
+            grove/bin/*.png
+            grove/bin/Grove.app

@@ -119,6 +119,13 @@ flush_comments :: proc(p: ^Parser, out: ^[dynamic]Id, count := -1) {
 // Entry points. They must run inside a transaction; the caller rolls back when
 // `err` is set.
 
+@(private = "file", rodata)
+CAT_NAMES := [Cat]string{
+	.Decl = "a declaration", .Stmt = "a statement", .Block = "a block", .Else = "a block or an if", .Expr = "an expression", .Type = "a type",
+	.Param = "a parameter", .Params = "a parameter list", .Field = "a field", .Member = "an enum member", .Binding = "a name", .Case = "a case",
+	.Simple = "a simple statement", .Note = "a note", .Body = "a block", .Text = "text",
+}
+
 parse_source :: proc(db: ^DB, src: string, cat: Cat) -> (nodes: []Id, err: string) {
 	p := parser_make(db, src)
 	out := make([dynamic]Id, context.temp_allocator)
@@ -154,7 +161,7 @@ parse_source :: proc(db: ^DB, src: string, cat: Cat) -> (nodes: []Id, err: strin
 	if p.err == "" && !is(&p, .EOF) { fail(&p, "unexpected '%s'", describe(cur(&p))) }
 	if p.err != "" { return nil, p.err }
 	for id in out {
-		if k := get(db, id).kind; !fits(k, cat) { return nil, fmt.tprintf("a %v is not allowed here (expected %v)", k, cat) }
+		if k := get(db, id).kind; !fits(k, cat) { return nil, fmt.tprintf("%s belongs here, not a %s", CAT_NAMES[cat], strings.to_lower(fmt.tprint(k), context.temp_allocator)) }
 	}
 	return out[:], ""
 }

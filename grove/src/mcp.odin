@@ -446,7 +446,7 @@ run_headless :: proc(s: ^Server, db: ^DB, args: json.Object) -> (text: string, p
 	s.loaded = bd.hash
 	if jbool(args, "reset", false) { player_reset(p) }
 
-	in_ := Input{size = {f32(clamp(jint(args, "width", 640), 16, 2048)), f32(clamp(jint(args, "height", 480), 16, 2048))}, dt = 1.0 / 60}
+	in_ := Input{size = {f32(clamp(jint(args, "width", 960), 16, 2048)), f32(clamp(jint(args, "height", 600), 16, 2048))}, dt = 1.0 / 60}
 	if keys, ok := args["keys"].(json.Array); ok { for k in keys { if name, is_s := k.(json.String); is_s { for key in gfx.Key { if strings.equal_fold(fmt.tprint(key), name) { in_.keys += {key} } } } } }
 	if m, ok := args["mouse"].(json.Array); ok && len(m) == 2 { for v, i in m { #partial switch x in v { case json.Integer: in_.mouse[i] = f32(x); case json.Float: in_.mouse[i] = f32(x) } } }
 	in_.button = jbool(args, "button", false)

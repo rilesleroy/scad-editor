@@ -25,7 +25,11 @@ USAGE :: `grove: a structured editor for a codebase that is a binary file
 main :: proc() { os.exit(run_cli(os.args[1:])) }
 
 run_cli :: proc(args: []string) -> int {
-	if len(args) == 0 { fmt.print(USAGE); return 0 }
+	if len(args) == 0 {
+		if path := app_document(); path != "" { return editor_main(path) }
+		fmt.print(USAGE)
+		return 0
+	}
 	cmd := args[0]
 	if strings.has_suffix(cmd, ".grove") { return editor_main(cmd) }
 	if cmd == "help" || cmd == "--help" || cmd == "-h" { fmt.print(USAGE); return 0 }
@@ -35,7 +39,10 @@ run_cli :: proc(args: []string) -> int {
 	switch cmd {
 	case "play": return player_main(path)
 	case "mcp":  return mcp_main(path)
-	case "edit": return editor_main(path)
+	case "edit":
+		// `grove edit file --shot out.png 120` draws 120 frames, saves the window and exits.
+		if arg == "--shot" && len(args) > 3 { n, _ := strconv.parse_int(args[4] if len(args) > 4 else "120"); return editor_main(path, args[3], n) }
+		return editor_main(path)
 	case "new":
 		if e := create_project(path); e != "" { fmt.eprintln(e); return 1 }
 		return 0
@@ -107,4 +114,21 @@ shot :: proc(db: ^DB, out, frames: string) -> int {
 		if !player_step(&p, Input{size = {960, 600}, dt = 1.0 / 60}) || !player_wait_frame(&p, 5 * time.Second) { fmt.eprintln(player_log(&p)); return 1 }
 	}
 	return 0 if os.write_entire_file(out, render_png(player_frame(&p))) == nil else 1
+}
+
+// Double-clicked as Grove.app: open the demo, from a copy that can be edited.
+app_document :: proc() -> string {
+	exe, e := os.get_executable_path(context.temp_allocator)
+	at := strings.index(exe, ".app/Contents/MacOS/")
+	if e != nil || at < 0 { return "" }
+	home, he := os.user_home_dir(context.temp_allocator)
+	if he != nil { return "" }
+	dir := fmt.tprintf("%s/Grove", home)
+	path := fmt.aprintf("%s/orchard.grove", dir)
+	if !os.exists(path) {
+		_ = os.make_directory(dir)
+		data, re := os.read_entire_file(fmt.tprintf("%s.app/Contents/Resources/orchard.grove", exe[:at]), context.temp_allocator)
+		if re != nil || os.write_entire_file(path, data) != nil { return "" }
+	}
+	return path
 }

@@ -273,7 +273,7 @@ print_stmt :: proc(v: ^View, id: Id) {
 	case .Import:
 		put(v, "import ", .Keyword, id)
 		if v.lower || n.name != import_name(n.text) { put(v, n.name, .Package, id); put(v, " ", .Punct, id) }
-		put(v, strings.concatenate({"\"", n.text, "\""}, context.temp_allocator), .String, id)
+		put(v, strings.concatenate({"\"", n.text, "\""}, v.pieces.allocator), .String, id)
 	case .Const:
 		print_notes(v, id)
 		if v.lower && lower_const(v, id) { return }
